@@ -47,7 +47,11 @@ public:
     [[nodiscard]] static std::string ReadTextFile(const std::filesystem::path& path);
     [[nodiscard]] static std::shared_ptr<const ImageAsset> LoadImage(
         const std::filesystem::path& path);
+    [[nodiscard]] static RayTracing::EnvironmentLight LoadEnvironment(
+        const std::filesystem::path& path, float intensity = 1, float rotationRadians = 0);
     [[nodiscard]] static LoadedModel LoadObj(const std::filesystem::path& path);
+    [[nodiscard]] static LoadedModel LoadPly(const std::filesystem::path& path);
+    [[nodiscard]] static LoadedModel LoadModel(const std::filesystem::path& path);
 };
 
 } // namespace Arvo::Editor

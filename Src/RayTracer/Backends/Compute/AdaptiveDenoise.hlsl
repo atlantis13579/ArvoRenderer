@@ -37,16 +37,19 @@ uint AdaptiveFilteredBudget(AdaptivePilotPair p, AdaptiveFilterControls c)
                                   variance * double(c.MinimumVarianceFraction), variance);
     const double threshold = double(c.AbsoluteError) + double(c.RelativeError) * (a + b) / 2;
     const double estimate = residual / (threshold * threshold);
-    if (estimate != estimate) return c.MaximumSamples;
+    if (estimate != estimate)
+        return c.MaximumSamples;
     const double bounded = clamp(estimate, double(c.MinimumSamples), double(c.MaximumSamples));
     // HLSL ceil/isfinite narrow doubles to float. Round only after bounding,
     // using an integer comparison to preserve near-integer budget decisions.
     uint result = uint(bounded);
-    if (double(result) < bounded) ++result;
+    if (double(result) < bounded)
+        ++result;
     if (c.Sequence == AdaptiveSobol || c.Sequence == AdaptiveBlueNoise)
     {
         uint net = 1;
-        while (net < result) net <<= 1;
+        while (net < result)
+            net <<= 1;
         result = min(net, c.MaximumSamples);
     }
     return result;

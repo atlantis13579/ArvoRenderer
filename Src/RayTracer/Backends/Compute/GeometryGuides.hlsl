@@ -42,7 +42,8 @@ cbuffer GuideControls : register(b0)
     float MinimumDistance;
     float3 CameraUp;
     float MaximumDistance;
-    uint4 Reserved;
+    float PixelAspectRatio;
+    uint3 Reserved;
 };
 static const uint Threads = 64, MaximumExtent = 32768, BadConfiguration = 1, BadValue = 2;
 static const uint Surface = 1, Background = 2, Front = 4, InvalidPrimitive = 0xffffffffu;
@@ -75,7 +76,8 @@ bool ValidGuideWindow()
     const float3 forward = GuideUnit(CameraTarget - CameraPosition);
     const float3 right = GuideUnit(cross(forward, CameraUp)), up = cross(right, forward);
     const float halfHeight = tan(Fov * Pi / (2 * HalfTurn));
-    const float2 halfExtent = float2(halfHeight * float(FullWidth) / float(FullHeight), halfHeight);
+    const float2 halfExtent = float2(halfHeight * float(FullWidth) / float(FullHeight) * PixelAspectRatio,
+                                     halfHeight);
     const float2 raster = float2(index % Width + TileX, index / Width + TileY) + Center;
     const float2 screen = float2(2 * raster.x / FullWidth - 1, 1 - 2 * raster.y / FullHeight) * halfExtent;
     const float3 direction = GuideUnit(forward + right * screen.x + up * screen.y);

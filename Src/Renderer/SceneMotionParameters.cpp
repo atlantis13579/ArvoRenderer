@@ -23,7 +23,7 @@ bool HasSceneMotion(const Scene& scene)
 }
 bool ValidateSceneMotionSupport(Algorithm integrator, const Scene& scene, std::string& error)
 {
-    for (const auto& instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
     {
         if (!ValidateRigidMotion(instance.Motion, error))
             return false;
@@ -40,17 +40,24 @@ bool ValidateSceneMotionSupport(Algorithm integrator, const Scene& scene, std::s
             error = "Animated instance references missing geometry.";
             return false;
         }
-        const auto registered = [&](uint32_t material) {
-            return material < scene.Materials.size() && scene.Materials[material].SampledEmitter;
+        struct RegisteredCallable
+        {
+            const Scene& scene;
+
+            bool operator()(uint32_t material) const
+            {
+                return material < scene.Materials.size() && scene.Materials[material].SampledEmitter;
+            }
         };
-        const auto& object = *scene.Geometries[instance.GeometryIndex];
-        for (const auto& triangle : object.Triangles)
+        const RegisteredCallable registered{scene};
+        const Arvo::RayTracing::SceneGeometry& object = *scene.Geometries[instance.GeometryIndex];
+        for (const Arvo::RayTracing::Triangle& triangle : object.Triangles)
             if (registered(triangle.MaterialIndex))
             {
                 error = "A moving registered emitter also needs a synchronized light trajectory.";
                 return false;
             }
-        for (const auto& sphere : object.Spheres)
+        for (const Arvo::RayTracing::Sphere& sphere : object.Spheres)
             if (registered(sphere.MaterialIndex))
             {
                 error = "A moving registered emitter also needs a synchronized light trajectory.";

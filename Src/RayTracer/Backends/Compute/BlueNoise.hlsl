@@ -21,30 +21,40 @@ uint BluePermuteDigit(uint digit, uint rank)
     const uint first = rank % 4u;
     rank /= 4u;
     uint second = rank % 3u;
-    if (second >= first) ++second;
+    if (second >= first)
+        ++second;
     uint third = rank / 3u;
-    if (third >= min(first, second)) ++third;
-    if (third >= max(first, second)) ++third;
-    if (digit == 0u) return first;
-    if (digit == 1u) return second;
-    if (digit == 2u) return third;
+    if (third >= min(first, second))
+        ++third;
+    if (third >= max(first, second))
+        ++third;
+    if (digit == 0u)
+        return first;
+    if (digit == 1u)
+        return second;
+    if (digit == 2u)
+        return third;
     return BlueDigitSum - first - second - third;
 }
 
 uint2 BlueShiftRight(uint2 value, uint count)
 {
-    if (count == 0u) return value;
-    if (count >= BlueWordBits) return uint2(value.y >> (count - BlueWordBits), 0u);
+    if (count == 0u)
+        return value;
+    if (count >= BlueWordBits)
+        return uint2(value.y >> (count - BlueWordBits), 0u);
     return uint2((value.x >> count) | (value.y << (BlueWordBits - count)), value.y >> count);
 }
 
 void BlueInsertDigit(inout uint2 value, uint digit, uint shift)
 {
-    if (shift >= BlueWordBits) value.y |= digit << (shift - BlueWordBits);
+    if (shift >= BlueWordBits)
+        value.y |= digit << (shift - BlueWordBits);
     else
     {
         value.x |= digit << shift;
-        if (shift != 0u) value.y |= digit >> (BlueWordBits - shift);
+        if (shift != 0u)
+            value.y |= digit >> (BlueWordBits - shift);
     }
 }
 
@@ -55,7 +65,11 @@ void BlueInsertDigit(inout uint2 value, uint digit, uint shift)
 float2 BlueNoiseSample(SampleContext context, uint dimension)
 {
     uint sampleBits = 0u, blockSize = 1u;
-    [loop] while (blockSize < context.SampleCount) { blockSize <<= 1u; ++sampleBits; }
+    [loop] while (blockSize < context.SampleCount)
+    {
+        blockSize <<= 1u;
+        ++sampleBits;
+    }
     uint morton = 0u;
     for (uint bit = 0u; bit < BlueCoordinateBits; ++bit)
     {
@@ -63,7 +77,8 @@ float2 BlueNoiseSample(SampleContext context, uint dimension)
         morton |= ((context.PixelY >> bit) & 1u) << (2u * bit + 1u);
     }
     uint2 original = uint2((morton << sampleBits) | context.SampleIndex, 0u);
-    if (sampleBits != 0u) original.y = morton >> (BlueWordBits - sampleBits);
+    if (sampleBits != 0u)
+        original.y = morton >> (BlueWordBits - sampleBits);
     uint2 ordered = uint2(0u, 0u);
     const uint seed = Hash(dimension ^ BlueDimensionScramble ^ context.SamplingSeed);
     const uint oddBit = sampleBits & 1u;
@@ -86,7 +101,8 @@ float2 BlueNoiseSample(SampleContext context, uint dimension)
     uint2 bits = ordered;
     [loop] while ((bits.x | bits.y) != 0u)
     {
-        if ((bits.x & 1u) != 0u) second ^= direction;
+        if ((bits.x & 1u) != 0u)
+            second ^= direction;
         direction ^= direction >> 1u;
         bits = BlueShiftRight(bits, 1u);
     }

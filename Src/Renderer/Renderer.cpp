@@ -206,8 +206,6 @@ namespace Arvo::Renderer
 		rhiCreateInfo.NativeWindow = createInfo.NativeWindow;
 		rhiCreateInfo.Width = createInfo.Width;
 		rhiCreateInfo.Height = createInfo.Height;
-		rhiCreateInfo.EnableValidation = createInfo.EnableValidation;
-		rhiCreateInfo.CaptureDiagnosticBuffers = createInfo.CaptureDiagnosticBuffers;
 		if (!m_RHI->Initialize(rhiCreateInfo))
 		{
 			m_LastError = m_RHI->GetLastError();
@@ -370,7 +368,7 @@ namespace Arvo::Renderer
 			return Fail("A mesh requires an identifier and triangle-list geometry");
 		}
 
-		const auto inserted = m_Meshes.try_emplace(mesh.Id);
+		const std::pair<std::unordered_map<std::string, MeshResource>::iterator, bool> inserted = m_Meshes.try_emplace(mesh.Id);
 		if (!inserted.second)
 		{
 			return Fail("Mesh identifier already exists");
@@ -449,7 +447,7 @@ namespace Arvo::Renderer
 	{
 		if (m_RHI && m_RHI->IsInitialized())
 		{
-			for (auto& pair : m_Meshes)
+			for (std::pair<const std::string, MeshResource>& pair : m_Meshes)
 			{
 				DestroyMeshResources(pair.second);
 			}
@@ -534,6 +532,16 @@ namespace Arvo::Renderer
 		return m_AutomaticViewProjection;
 	}
 
+	bool Renderer::AbortCurrentFrame()
+	{
+		const std::string error = m_LastError.empty()
+			? m_RHI->GetLastError()
+			: m_LastError;
+		m_RHI->AbortFrame();
+		m_LastError = error;
+		return false;
+	}
+
 	bool Renderer::RenderFrame()
 	{
 		if (!m_Initialized)
@@ -542,36 +550,27 @@ namespace Arvo::Renderer
 		}
 		UpdateAutomaticViewProjections();
 		m_RHI->SetDepthCaptureRequired(std::any_of(m_Meshes.begin(), m_Meshes.end(),
-			[](const auto& entry) { return entry.second.Mesh.Visible && entry.second.Outline.Enabled; }));
+			[](const std::pair<const std::string, MeshResource>& entry) { return entry.second.Mesh.Visible && entry.second.Outline.Enabled; }));
 		if (!m_RHI->BeginFrame())
 		{
 			m_LastError = m_RHI->GetLastError();
 			return false;
 		}
 		m_LastError.clear();
-		const auto abortFrame = [this]()
-		{
-			const std::string error = m_LastError.empty()
-				? m_RHI->GetLastError()
-				: m_LastError;
-			m_RHI->AbortFrame();
-			m_LastError = error;
-			return false;
-		};
 		try
 		{
 			if (m_ShadowsEnabled && !RenderShadowPass())
 			{
-				return abortFrame();
+				return AbortCurrentFrame();
 			}
 			if (!RenderColorPass())
 			{
-				return abortFrame();
+				return AbortCurrentFrame();
 			}
 			if (!m_RHI->Present())
 			{
 				m_LastError = m_RHI->GetLastError();
-				return abortFrame();
+				return AbortCurrentFrame();
 			}
 			m_LastFrameCapture = m_RHI->GetLastFrameCapture();
 			ApplyOutlines(m_LastFrameCapture);
@@ -666,13 +665,24 @@ namespace Arvo::Renderer
 				maximum.Z = std::max(maximum.Z, vertex.Position.Z);
 			}
 			candidate.BoundsCenter = Multiply(Add(minimum, maximum), 0.5f);
-			candidate.Translucent = IsMeshTranslucent(mesh);
-			const auto rollback = [this, &candidate](std::string error)
+			candidate.BoundsExtent = Subtract(maximum, minimum);
+			const bool dielectric = GetBackend() == RHIBackend::DX11 &&
+				mesh.Material.Scattering.Model == RayTracing::MaterialModel::Dielectric &&
+				mesh.Material.Scattering.SubsurfaceMeanFreePath == 0;
+			candidate.Translucent = dielectric || IsMeshTranslucent(mesh);
+			struct RollbackCallable
 			{
-				DestroyMeshResources(candidate);
-				m_LastError = std::move(error);
-				return false;
+				Renderer* capturedOwner;
+				MeshResource& candidate;
+
+				bool operator()(std::string error) const
+				{
+					capturedOwner->DestroyMeshResources(candidate);
+					capturedOwner->m_LastError = std::move(error);
+					return false;
+				}
 			};
+			const RollbackCallable rollback{this, candidate};
 
 			BufferDesc vertexBufferDesc;
 			vertexBufferDesc.Usage = BufferUsage::Vertex;
@@ -815,7 +825,7 @@ namespace Arvo::Renderer
 		bool createdNeedsRollback = true;
 		try
 		{
-			const auto inserted = m_TextureCache.emplace(key, std::move(entry));
+			const std::pair<std::unordered_map<TextureCacheKey, TextureCacheEntry, TextureCacheKeyHash>::iterator, bool> inserted = m_TextureCache.emplace(key, std::move(entry));
 			if (!inserted.second)
 			{
 				m_RHI->DestroyTexture(created);
@@ -880,6 +890,14 @@ namespace Arvo::Renderer
 	{
 		const MaterialData& material = mesh.Mesh.Material;
 		pipeline.Scattering = material.Scattering;
+		const Matrix4& world = mesh.Mesh.WorldTransform;
+		const Float3 origin = TransformPoint(world, {0, 0, 0});
+		const Float3 extent = mesh.BoundsExtent;
+		const Float3 x = Subtract(TransformPoint(world, {extent.X, 0, 0}), origin);
+		const Float3 y = Subtract(TransformPoint(world, {0, extent.Y, 0}), origin);
+		const Float3 z = Subtract(TransformPoint(world, {0, 0, extent.Z}), origin);
+		pipeline.TransmissionThickness = std::sqrt(std::max(0.0f,
+			std::min({Dot(x, x), Dot(y, y), Dot(z, z)})));
 		pipeline.MaterialDiffuseColor = material.BaseColor;
 		pipeline.MaterialAmbientColor = material.AmbientColor;
 		pipeline.MaterialSpecularColor = material.SpecularColor;
@@ -907,7 +925,7 @@ namespace Arvo::Renderer
 			return Fail(m_RHI->GetLastError().c_str());
 		}
 
-		for (const auto& pair : m_Meshes)
+		for (const std::pair<const std::string, MeshResource>& pair : m_Meshes)
 		{
 			const MeshResource& mesh = pair.second;
 			if (!mesh.Mesh.Visible || !mesh.Mesh.CastShadow)
@@ -943,13 +961,14 @@ namespace Arvo::Renderer
 		{
 			return Fail(m_RHI->GetLastError().c_str());
 		}
-		if (m_Medium.Enabled && !RenderMediumBackground()) return false;
+		if (m_Medium.Enabled && !RenderMediumBackground())
+			return false;
 
 		std::vector<const MeshResource*> opaqueMeshes;
 		std::vector<const MeshResource*> translucentMeshes;
 		opaqueMeshes.reserve(m_Meshes.size());
 		translucentMeshes.reserve(m_Meshes.size());
-		for (const auto& pair : m_Meshes)
+		for (const std::pair<const std::string, MeshResource>& pair : m_Meshes)
 		{
 			const MeshResource& mesh = pair.second;
 			if (!mesh.Mesh.Visible)
@@ -961,16 +980,22 @@ namespace Arvo::Renderer
 		}
 
 		const Float3 cameraPosition = m_Lighting.CameraPosition;
-		const auto distanceToCamera = [&cameraPosition](
-			const MeshResource* mesh)
+		struct DistanceToCameraCallable
 		{
-			const Float3 center = TransformPoint(
-				mesh->Mesh.WorldTransform,
-				mesh->BoundsCenter);
-			const Float3 offset = Subtract(center, cameraPosition);
-			const float distanceSquared = Dot(offset, offset);
-			return std::isfinite(distanceSquared) ? distanceSquared : 0.0f;
+			const Float3& cameraPosition;
+
+			float operator()(
+				const MeshResource* mesh) const
+			{
+				const Float3 center = TransformPoint(
+					mesh->Mesh.WorldTransform,
+					mesh->BoundsCenter);
+				const Float3 offset = Subtract(center, cameraPosition);
+				const float distanceSquared = Dot(offset, offset);
+				return std::isfinite(distanceSquared) ? distanceSquared : 0.0f;
+			}
 		};
+		const DistanceToCameraCallable distanceToCamera{cameraPosition};
 		std::sort(
 			translucentMeshes.begin(),
 			translucentMeshes.end(),
@@ -987,43 +1012,49 @@ namespace Arvo::Renderer
 				return left->Mesh.Id < right->Mesh.Id;
 			});
 
-		const auto drawForRenderMode = [this](
-			const MeshResource& mesh,
-			bool translucent)
+		struct DrawForRenderModeCallable
 		{
-			PipelineState solid;
-			solid.Fill = FillMode::Solid;
-			solid.DepthWrite = !translucent;
-			solid.BlendEnabled = translucent;
-			solid.SamplesShadowMap = m_ShadowsEnabled;
-			solid.Color = mesh.Mesh.Color;
-			ConfigureMaterialPipeline(mesh, solid);
-			PipelineState wireframe = solid;
-			wireframe.Fill = FillMode::Wireframe;
-			wireframe.Color = { 0.12f, 0.82f, 1.0f, 1.0f };
+			Renderer* capturedOwner;
 
-			if (m_RenderMode == RenderMode::Solid && !DrawMesh(mesh, solid))
+			bool operator()(
+				const MeshResource& mesh,
+				bool translucent) const
 			{
-				return false;
-			}
-			if (m_RenderMode == RenderMode::Wireframe && !DrawMesh(mesh, wireframe))
-			{
-				return false;
-			}
-			if (m_RenderMode == RenderMode::SolidWireframe)
-			{
-				if (!DrawMesh(mesh, solid))
+				PipelineState solid;
+				solid.Fill = FillMode::Solid;
+				solid.DepthWrite = !translucent;
+				solid.BlendEnabled = translucent;
+				solid.SamplesShadowMap = capturedOwner->m_ShadowsEnabled;
+				solid.Color = mesh.Mesh.Color;
+				capturedOwner->ConfigureMaterialPipeline(mesh, solid);
+				PipelineState wireframe = solid;
+				wireframe.Fill = FillMode::Wireframe;
+				wireframe.Color = { 0.12f, 0.82f, 1.0f, 1.0f };
+
+				if (capturedOwner->m_RenderMode == RenderMode::Solid && !capturedOwner->DrawMesh(mesh, solid))
 				{
 					return false;
 				}
-				wireframe.DepthWrite = false;
-				if (!DrawMesh(mesh, wireframe))
+				if (capturedOwner->m_RenderMode == RenderMode::Wireframe && !capturedOwner->DrawMesh(mesh, wireframe))
 				{
 					return false;
 				}
+				if (capturedOwner->m_RenderMode == RenderMode::SolidWireframe)
+				{
+					if (!capturedOwner->DrawMesh(mesh, solid))
+					{
+						return false;
+					}
+					wireframe.DepthWrite = false;
+					if (!capturedOwner->DrawMesh(mesh, wireframe))
+					{
+						return false;
+					}
+				}
+				return true;
 			}
-			return true;
 		};
+		const DrawForRenderModeCallable drawForRenderMode{this};
 
 		for (const MeshResource* mesh : opaqueMeshes)
 		{
@@ -1050,7 +1081,7 @@ namespace Arvo::Renderer
 	bool Renderer::RenderOutlinePass()
 	{
 		bool hasOutline = false;
-		for (const auto& pair : m_Meshes)
+		for (const std::pair<const std::string, MeshResource>& pair : m_Meshes)
 		{
 			hasOutline = hasOutline || (pair.second.Mesh.Visible && pair.second.Outline.Enabled);
 		}
@@ -1069,7 +1100,7 @@ namespace Arvo::Renderer
 			return Fail(m_RHI->GetLastError().c_str());
 		}
 
-		for (const auto& pair : m_Meshes)
+		for (const std::pair<const std::string, MeshResource>& pair : m_Meshes)
 		{
 			const MeshResource& mesh = pair.second;
 			if (!mesh.Mesh.Visible || !mesh.Outline.Enabled)
@@ -1129,42 +1160,50 @@ namespace Arvo::Renderer
 		const bool hasDepth = capture.Depth32.size() == pixelCount;
 		std::uint32_t outlinedMeshCount = 0;
 
-		const auto edge = [](
-			const ProjectedVertex& a,
-			const ProjectedVertex& b,
-			float x,
-			float y)
+		struct EdgeCallable
 		{
-			return (b.X - a.X) * (y - a.Y) -
-				(b.Y - a.Y) * (x - a.X);
-		};
-		const auto sampleImage = [](
-			const std::shared_ptr<const ImageData>& image,
-			float u,
-			float v,
-			std::size_t channel)
-		{
-			if (!image || !image->IsValid())
+			float operator()(
+				const ProjectedVertex& a,
+				const ProjectedVertex& b,
+				float x,
+				float y) const
 			{
-				return 1.0f;
+				return (b.X - a.X) * (y - a.Y) -
+					(b.Y - a.Y) * (x - a.X);
 			}
-			u -= std::floor(u);
-			v -= std::floor(v);
-			const std::uint32_t x = std::min(
-				static_cast<std::uint32_t>(
-					u * static_cast<float>(image->Width)),
-				image->Width - 1U);
-			const std::uint32_t y = std::min(
-				static_cast<std::uint32_t>(
-					v * static_cast<float>(image->Height)),
-				image->Height - 1U);
-			const std::size_t offset =
-				(static_cast<std::size_t>(y) * image->Width + x) * 4U +
-				channel;
-			return static_cast<float>(image->PixelsRGBA8[offset]) / 255.0f;
 		};
+		const EdgeCallable edge{};
+		struct SampleImageCallable
+		{
+			float operator()(
+				const std::shared_ptr<const ImageData>& image,
+				float u,
+				float v,
+				std::size_t channel) const
+			{
+				if (!image || !image->IsValid())
+				{
+					return 1.0f;
+				}
+				u -= std::floor(u);
+				v -= std::floor(v);
+				const std::uint32_t x = std::min(
+					static_cast<std::uint32_t>(
+						u * static_cast<float>(image->Width)),
+					image->Width - 1U);
+				const std::uint32_t y = std::min(
+					static_cast<std::uint32_t>(
+						v * static_cast<float>(image->Height)),
+					image->Height - 1U);
+				const std::size_t offset =
+					(static_cast<std::size_t>(y) * image->Width + x) * 4U +
+					channel;
+				return static_cast<float>(image->PixelsRGBA8[offset]) / 255.0f;
+			}
+		};
+		const SampleImageCallable sampleImage{};
 
-		for (const auto& pair : m_Meshes)
+		for (const std::pair<const std::string, MeshResource>& pair : m_Meshes)
 		{
 			const MeshResource& resource = pair.second;
 			const MeshData& mesh = resource.Mesh;
@@ -1488,25 +1527,33 @@ namespace Arvo::Renderer
 			}
 		}
 
-		const auto srgbToLinear = [](float value)
+		struct SrgbToLinearCallable
 		{
-			value = std::clamp(value, 0.0f, 1.0f);
-			return value <= 0.04045f
-				? value / 12.92f
-				: std::pow(
-					(value + 0.055f) / 1.055f,
-					2.4f);
+			float operator()(float value) const
+			{
+				value = std::clamp(value, 0.0f, 1.0f);
+				return value <= 0.04045f
+					? value / 12.92f
+					: std::pow(
+						(value + 0.055f) / 1.055f,
+						2.4f);
+			}
 		};
-		const auto linearToSrgb = [](float value)
+		const SrgbToLinearCallable srgbToLinear{};
+		struct LinearToSrgbCallable
 		{
-			value = std::max(value, 0.0f);
-			return value <= 0.0031308f
-				? value * 12.92f
-				: 1.055f * std::pow(
-					value,
-					1.0f / 2.4f) -
-					0.055f;
+			float operator()(float value) const
+			{
+				value = std::max(value, 0.0f);
+				return value <= 0.0031308f
+					? value * 12.92f
+					: 1.055f * std::pow(
+						value,
+						1.0f / 2.4f) -
+						0.055f;
+			}
 		};
+		const LinearToSrgbCallable linearToSrgb{};
 		for (std::size_t targetPixel = 0;
 			targetPixel < pixelCount;
 			++targetPixel)
@@ -1568,7 +1615,8 @@ namespace Arvo::Renderer
 			triangle.Vertices[1].Position = {3, -1, 0};
 			triangle.Vertices[2].Position = {-1, 3, 0};
 			triangle.Indices = {0, 1, 2};
-			if (!CreateMeshResources(triangle, m_MediumBackground)) return false;
+			if (!CreateMeshResources(triangle, m_MediumBackground))
+				return false;
 		}
 		Maths::Matrix4 inverse;
 		if (!Maths::Matrix4(m_ViewProjection.Values).Inverse(inverse))
@@ -1603,7 +1651,8 @@ namespace Arvo::Renderer
 
 	void Renderer::UpdateAutomaticViewProjections()
 	{
-		if (!m_AutomaticViewProjection && !m_AutomaticLightViewProjection) return;
+		if (!m_AutomaticViewProjection && !m_AutomaticLightViewProjection)
+			return;
 		Float3 minimum {
 			std::numeric_limits<float>::infinity(),
 			std::numeric_limits<float>::infinity(),
@@ -1613,10 +1662,11 @@ namespace Arvo::Renderer
 			-std::numeric_limits<float>::infinity(),
 			-std::numeric_limits<float>::infinity() };
 		bool hasGeometry = false;
-		for (const auto& pair : m_Meshes)
+		for (const std::pair<const std::string, MeshResource>& pair : m_Meshes)
 		{
 			const MeshResource& resource = pair.second;
-			if (!resource.Mesh.Visible) continue;
+			if (!resource.Mesh.Visible)
+				continue;
 			for (const Vertex& vertex : resource.Mesh.Vertices)
 			{
 				const Float3 world = TransformPoint(resource.Mesh.WorldTransform, vertex.Position);
@@ -1631,8 +1681,10 @@ namespace Arvo::Renderer
 		}
 		if (!hasGeometry)
 		{
-			if (m_AutomaticViewProjection) m_ViewProjection = Matrix4::Identity();
-			if (m_AutomaticLightViewProjection) m_LightViewProjection = Matrix4::Identity();
+			if (m_AutomaticViewProjection)
+				m_ViewProjection = Matrix4::Identity();
+			if (m_AutomaticLightViewProjection)
+				m_LightViewProjection = Matrix4::Identity();
 			return;
 		}
 
@@ -1718,13 +1770,20 @@ namespace Arvo::Renderer
 				lightEye,
 				lightTarget,
 				lightUp);
-			const auto worldCorner = [&minimum, &maximum](int corner)
+			struct WorldCornerCallable
 			{
-				return Float3 {
-					(corner & 1) != 0 ? maximum.X : minimum.X,
-					(corner & 2) != 0 ? maximum.Y : minimum.Y,
-					(corner & 4) != 0 ? maximum.Z : minimum.Z };
+				Float3& maximum;
+				Float3& minimum;
+
+				Float3 operator()(int corner) const
+				{
+					return Float3 {
+						(corner & 1) != 0 ? maximum.X : minimum.X,
+						(corner & 2) != 0 ? maximum.Y : minimum.Y,
+						(corner & 4) != 0 ? maximum.Z : minimum.Z };
+				}
 			};
+			const WorldCornerCallable worldCorner{maximum, minimum};
 			if (finiteShadowLight)
 			{
 				constexpr float minimumNearPlane = 0.01f;

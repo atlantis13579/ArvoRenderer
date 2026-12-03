@@ -22,7 +22,7 @@ bool CanAnimateNode(const SceneSnapshot& scene, SceneNodeId id, std::string& err
     // Cornell's light mesh is paired with an explicit rectangle sampler. Their
     // trajectories must be authored together before either may be animated.
     if (scene.Demo == DemoId::CornellBox && !scene.Lights.empty())
-        for (const auto& section : found->Mesh->Sections)
+        for (const Arvo::Editor::MeshSection& section : found->Mesh->Sections)
             if (section.MaterialName == "light" && section.IndexCount != 0)
             {
                 error = "This emitter needs a synchronized light trajectory";
@@ -63,7 +63,7 @@ void EditorCore::SetNodeMotion(SceneNodeId id, const RayTracing::MotionData::Rig
 void EditorCore::DisableObjectMotion()
 {
     bool changed = false;
-    for (auto& node : Scene_.Nodes)
+    for (Arvo::Editor::SceneNode& node : Scene_.Nodes)
     {
         changed |= node.Motion.Enabled != 0;
         node.Motion.Enabled = 0;

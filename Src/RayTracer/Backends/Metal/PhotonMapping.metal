@@ -98,6 +98,7 @@ void IncrementCounter(thread uint2& value)
         ++value.y;
 }
 #include "TraversalTypes.metal"
+#include "SurfaceTextures.metal"
 #include "Triangle.metal"
 #include "Sphere.metal"
 #include "Bvh.metal"
@@ -307,10 +308,8 @@ float3 PhotonTexel(PhotonScene scene, PackedTextureDescriptor image, int x, int 
 {
     x = (x % int(image.Width) + int(image.Width)) % int(image.Width);
     y = (y % int(image.Height) + int(image.Height)) % int(image.Height);
-    uint color = scene.Texels[image.OffsetTexels + uint(y) * image.Width + uint(x)];
-    const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(PhotonLinear(color & ByteMask), PhotonLinear((color >> GreenShift) & ByteMask),
-                  PhotonLinear((color >> BlueShift) & ByteMask));
+    return TextureReadReflectance(scene.Texels, image.OffsetTexels +
+        (uint(y) * image.Width + uint(x)) * TextureWordStride(image.Format), image.Format);
 }
 float3 PhotonColor(PhotonScene scene, HitData hit)
 {
@@ -320,7 +319,7 @@ float3 PhotonColor(PhotonScene scene, HitData hit)
         return hit.Color;
     PackedTextureDescriptor image = scene.Textures[index];
     if (!image.Width || !image.Height || image.OffsetTexels > scene.Frame->TextureTexelCount ||
-        image.Height > (scene.Frame->TextureTexelCount - image.OffsetTexels) / image.Width)
+        image.Height > (scene.Frame->(TextureTexelCount - image.OffsetTexels) / TextureWordStride(image.Format)) / image.Width)
         return hit.Color;
     float x = fract(hit.TexCoord.x) * image.Width - 0.5f, y = fract(1 - hit.TexCoord.y) * image.Height - 0.5f;
     int column = int(floor(x)), row = int(floor(y));
@@ -378,10 +377,13 @@ PhotonEndpoint PhotonTrace(PhotonScene scene, RayData ray, thread ThreadStatisti
     endpoint.Position = ray.Origin + ray.Direction * (endpoint.Surface ? endpoint.Hit.Distance : closest);
     return endpoint;
 }
-float3 PhotonRadiance(PackedEmitter light, float3 outward)
+float3 PhotonRadiance(EnvironmentMapData environment, PackedEmitter light, float3 outward)
 {
     if (light.Kind == PackedEmitterEnvironment)
-        return mix(float3(light.BackgroundBottom), float3(light.BackgroundTop), (1 - outward.y) / 2);
+    {
+        return EnvironmentRadiance(environment, float3(light.BackgroundBottom),
+                                   float3(light.BackgroundTop), -outward);
+    }
     if (light.Kind == PackedEmitterRectangle)
         return dot(float3(light.Direction), outward) > 0
                    ? float3(light.Strength) / (light.Width * light.Height)
@@ -406,7 +408,7 @@ void PhotonLightPath(PhotonScene scene, uint path, device PhotonRecord* records,
     uint base = path * controls.SlotsPerPath;
     for (uint i = 0; i < controls.SlotsPerPath; ++i)
         records[base + i].Kind = EmptyPhoton;
-    EmitterEndpoint endpoint = SampleEmitterEndpoint(scene.Emitters, controls.Sources, PhotonDomain(controls),
+    EmitterEndpoint endpoint = SampleEmitterEndpoint(scene.Geometry.Object.Surface, scene.Emitters, controls.Sources, PhotonDomain(controls),
                                                      PhotonRandom(controls, path, SourceDimension),
                                                      PhotonPair(controls, path, PositionDimension),
                                                      PhotonPair(controls, path, DirectionDimension));
@@ -438,7 +440,8 @@ void PhotonLightPath(PhotonScene scene, uint path, device PhotonRecord* records,
             break;
         }
         if (depth == 0 && hit.Surface && !hit.Hit.FrontFace &&
-            scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0)
+            (scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0 ||
+             any(scene.Materials[hit.Hit.MaterialIndex].InteriorAbsorption.xyz > float3(0))))
             interiorMaterial = hit.Hit.MaterialIndex;
         if (interiorMaterial != InvalidPhoton)
         {
@@ -447,25 +450,31 @@ void PhotonLightPath(PhotonScene scene, uint path, device PhotonRecord* records,
                 scene.Emitters[hit.Source].Kind == PackedEmitterRectangle;
             float boundary = hit.Surface || finiteSource ? length(hit.Position - ray.Origin)
                 : ray.MaximumDistance;
-            SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                ray.Direction, boundary,
-                PhotonRandom(controls, path, dimension + EventOffset));
+            SubsurfaceFlight flight{float3(1), boundary, 0};
+            if (interior.Optical.w > 0)
+            {
+                flight = SubsurfaceFreeFlight(interior.Optical.w,
+                    interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                    ray.Direction, boundary,
+                    PhotonRandom(controls, path, dimension + EventOffset));
+            }
+            flux *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
             if (flight.Scattered)
                 records[base + depth] = {packed_float3(ray.Origin + flight.Distance * ray.Direction),
                     InvalidPhoton, packed_float3(-ray.Direction), depth, packed_float3(flux),
                     PhotonCategory(depth, allDelta) | VolumePhotonFlag, packed_float3(float3(0)),
                     interiorMaterial};
-            flux *= flight.Weight;
             if (!PhotonFinite(flux))
             {
                 PhotonFail(scene.Failure);
                 break;
             }
-            if (!PhotonPositive(flux)) break;
+            if (!PhotonPositive(flux))
+                break;
             if (flight.Scattered)
             {
-                if (depth == scene.Frame->MaxReflectionBounces) break;
+                if (depth == scene.Frame->MaxReflectionBounces)
+                    break;
                 SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                     interior.ConductorIndex.w, PhotonPair(controls, path, dimension),
                     (scene.Frame->TransportFlags & ImportanceBit) != 0);
@@ -478,7 +487,8 @@ void PhotonLightPath(PhotonScene scene, uint path, device PhotonRecord* records,
                 if ((scene.Frame->TransportFlags & RouletteBit) && depth + 1 >= scene.Frame->RouletteStartDepth)
                 {
                     float survival = RouletteProbability(flux);
-                    if (PhotonRandom(controls, path, dimension + RouletteOffset) >= survival) break;
+                    if (PhotonRandom(controls, path, dimension + RouletteOffset) >= survival)
+                        break;
                     flux /= survival;
                 }
                 allDelta = false;
@@ -487,13 +497,14 @@ void PhotonLightPath(PhotonScene scene, uint path, device PhotonRecord* records,
                 continue;
             }
         }
-        if (!hit.Surface) break;
+        if (!hit.Surface)
+            break;
         PackedMaterial material = scene.Materials[hit.Hit.MaterialIndex];
         bool legacy = material.Model == MaterialLegacy;
         float mirror = legacy ? clamp(material.AlbedoReflectivity.w, 0.0f, 1.0f) : 0;
         if (legacy)
             material.Model = MaterialDiffuse;
-        SurfaceBsdf surface = MakeSurfaceBsdf(material, hit.Hit, -ray.Direction, PhotonColor(scene, hit.Hit),
+        SurfaceBsdf surface = MakeSurfaceBsdf(scene.Geometry.Object.Surface, material, hit.Hit, -ray.Direction, PhotonColor(scene, hit.Hit),
                                               scene.Frame->TransportFlags, TransportImportance);
         if (!SurfaceDelta(surface) && mirror < 1)
             records[base + depth] = {packed_float3(hit.Position),
@@ -530,7 +541,8 @@ void PhotonLightPath(PhotonScene scene, uint path, device PhotonRecord* records,
         }
         ray = {SurfaceOffset(surface, hit.Position, event.Direction), event.Direction, RayEpsilon,
                MaximumRayDistance};
-        if (material.Optical.w > 0 && (event.Event & ScatteringTransmission) != 0)
+        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > float3(0))) &&
+            (event.Event & ScatteringTransmission) != 0)
             interiorMaterial = hit.Hit.FrontFace ? hit.Hit.MaterialIndex : InvalidPhoton;
     }
 }
@@ -626,8 +638,10 @@ float3 PhotonVolumeGather(PhotonScene scene, float3 position, float3 cameraDirec
                         photon.Depth > scene.Frame->MaxReflectionBounces - cameraDepth)
                         continue;
                     uint category = photon.Kind & PhotonClassMask;
-                    if (category == CausticPhoton && !(scene.Controls->Classes & CausticsEnabled)) continue;
-                    if (category == IndirectPhoton && !(scene.Controls->Classes & IndirectEnabled)) continue;
+                    if (category == CausticPhoton && !(scene.Controls->Classes & CausticsEnabled))
+                        continue;
+                    if (category == IndirectPhoton && !(scene.Controls->Classes & IndirectEnabled))
+                        continue;
                     PhotonCell cell;
                     if (!PhotonCellAt(float3(photon.Position), *scene.Controls, scene.Failure, cell) ||
                         !PhotonSameCell(cell, neighbor))
@@ -646,7 +660,8 @@ float3 PhotonVolumeGather(PhotonScene scene, float3 position, float3 cameraDirec
                     }
                     Number weight = PhotonVolumeWeight(PhotonDifference(float3(photon.Position), position),
                         scene.Materials[materialIndex].Optical.w, *scene.Controls);
-                    if (!(weight.High > 0)) continue;
+                    if (!(weight.High > 0))
+                        continue;
                     float phase = SubsurfacePhase(dot(float3(photon.Incoming), cameraDirection),
                         scene.Materials[materialIndex].ConductorIndex.w);
                     weight = Multiply(weight, FromFloat(phase));
@@ -665,7 +680,7 @@ float3 PhotonDirect(PhotonScene scene, PhotonEndpoint hit, SurfaceBsdf surface, 
 {
     using namespace WideMath;
     EmitterEndpoint endpoint =
-        SampleEmitterEndpoint(scene.Emitters, scene.Controls->Sources, PhotonDomain(*scene.Controls),
+        SampleEmitterEndpoint(scene.Geometry.Object.Surface, scene.Emitters, scene.Controls->Sources, PhotonDomain(*scene.Controls),
                               Sample2D(random, domain ^ SourceKey).x, Sample2D(random, domain ^ PositionKey),
                               Sample2D(random, domain ^ DirectionKey));
     EmissionSample sample = endpoint.Emission;
@@ -695,7 +710,7 @@ float3 PhotonDirect(PhotonScene scene, PhotonEndpoint hit, SurfaceBsdf surface, 
     if (!(probability.High > 0))
         return float3(0);
     SurfaceEvaluation scatter = EvaluateSurface(surface, direction);
-    float3 emission = PhotonRadiance(scene.Emitters[endpoint.EmitterIndex], -direction);
+    float3 emission = (IsSurfaceEmitter(scene.Emitters[endpoint.EmitterIndex]) ? sample.Value : PhotonRadiance(ReadEnvironmentMap(scene.Textures, scene.Texels, scene.Frame->TextureCount), scene.Emitters[endpoint.EmitterIndex], -direction));
     if (!PhotonFinite(scatter.Value) || !PhotonFinite(emission))
     {
         PhotonFail(scene.Failure);
@@ -765,7 +780,8 @@ float3 PhotonCameraPath(PhotonScene scene, RayData ray, SampleContext random,
             break;
         }
         if (depth == 0 && hit.Surface && !hit.Hit.FrontFace &&
-            scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0)
+            (scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0 ||
+             any(scene.Materials[hit.Hit.MaterialIndex].InteriorAbsorption.xyz > float3(0))))
             interiorMaterial = hit.Hit.MaterialIndex;
         if (interiorMaterial != InvalidPhoton)
         {
@@ -774,19 +790,25 @@ float3 PhotonCameraPath(PhotonScene scene, RayData ray, SampleContext random,
                 scene.Emitters[hit.Source].Kind == PackedEmitterRectangle;
             float boundary = hit.Surface || finiteSource ? length(hit.Position - ray.Origin)
                 : ray.MaximumDistance;
-            SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                ray.Direction, boundary, Sample2D(random, domain ^ EventKey).x);
-            throughput *= flight.Weight;
+            SubsurfaceFlight flight{float3(1), boundary, 0};
+            if (interior.Optical.w > 0)
+            {
+                flight = SubsurfaceFreeFlight(interior.Optical.w,
+                    interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                    ray.Direction, boundary, Sample2D(random, domain ^ EventKey).x);
+            }
+            throughput *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
             if (!PhotonFinite(throughput))
             {
                 PhotonFail(scene.Failure);
                 break;
             }
-            if (!PhotonPositive(throughput)) break;
+            if (!PhotonPositive(throughput))
+                break;
             if (flight.Scattered)
             {
-                if (depth > scene.Frame->MaxReflectionBounces) break;
+                if (depth > scene.Frame->MaxReflectionBounces)
+                    break;
                 result += throughput * PhotonVolumeGather(scene,
                     ray.Origin + flight.Distance * ray.Direction, ray.Direction, interiorMaterial,
                     depth, records, heads, statistics);
@@ -794,7 +816,7 @@ float3 PhotonCameraPath(PhotonScene scene, RayData ray, SampleContext random,
             }
         }
         if (hit.Source != InvalidPhoton)
-            result += throughput * PhotonRadiance(scene.Emitters[hit.Source], -ray.Direction);
+            result += throughput * (IsSurfaceEmitter(scene.Emitters[hit.Source]) ? EmitterHitValue(scene.Geometry.Object.Surface, scene.Emitters[hit.Source], hit.Hit.TexCoord, hit.Hit.HasTexCoord) : PhotonRadiance(ReadEnvironmentMap(scene.Textures, scene.Texels, scene.Frame->TextureCount), scene.Emitters[hit.Source], -ray.Direction));
         if (!hit.Surface || depth > scene.Frame->MaxReflectionBounces)
             break;
         PackedMaterial material = scene.Materials[hit.Hit.MaterialIndex];
@@ -802,9 +824,10 @@ float3 PhotonCameraPath(PhotonScene scene, RayData ray, SampleContext random,
         float mirror = legacy ? clamp(material.AlbedoReflectivity.w, 0.0f, 1.0f) : 0;
         if (legacy)
             material.Model = MaterialDiffuse;
-        SurfaceBsdf surface = MakeSurfaceBsdf(material, hit.Hit, -ray.Direction, PhotonColor(scene, hit.Hit),
+        SurfaceBsdf surface = MakeSurfaceBsdf(scene.Geometry.Object.Surface, material, hit.Hit, -ray.Direction, PhotonColor(scene, hit.Hit),
                                               scene.Frame->TransportFlags);
-        bool subsurfaceTransmission = material.Optical.w > 0 && !SurfaceDelta(surface);
+        bool subsurfaceTransmission =
+            (material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > float3(0))) && !SurfaceDelta(surface);
         if (!SurfaceDelta(surface) && mirror < 1)
         {
             float3 gathered = PhotonGather(scene, hit, surface, depth, records, heads);
@@ -844,7 +867,8 @@ float3 PhotonCameraPath(PhotonScene scene, RayData ray, SampleContext random,
         }
         ray = {SurfaceOffset(surface, hit.Position, event.Direction), event.Direction, RayEpsilon,
                MaximumRayDistance};
-        if (material.Optical.w > 0 && (event.Event & ScatteringTransmission) != 0)
+        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > float3(0))) &&
+            (event.Event & ScatteringTransmission) != 0)
             interiorMaterial = hit.Hit.FrontFace ? hit.Hit.MaterialIndex : InvalidPhoton;
     }
     return result;
@@ -883,7 +907,8 @@ kernel void ArvoPhotonEmit(
     if (path >= controls.PhotonPaths)
         return;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         traversalError,
@@ -936,7 +961,8 @@ kernel void ArvoPhotonCamera(
     if (pixel >= frame.Width * frame.Height)
         return;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         traversalError,

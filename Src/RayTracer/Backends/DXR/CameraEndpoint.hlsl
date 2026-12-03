@@ -73,7 +73,8 @@ bool CameraInRaster(float2 uv)
 }
 float2 CameraPixelRaster(uint x, uint y, uint width, uint height, float2 offset)
 {
-    if (x >= width || y >= height || !CameraInRaster(offset)) return float2(-1, -1);
+    if (x >= width || y >= height || !CameraInRaster(offset))
+        return float2(-1, -1);
     // Float additions near a large image border may equal the image extent.
     // Repair only coordinates generated from already validated pixel samples.
     static const float FractionSteps = 16777216.0f;

@@ -37,10 +37,10 @@ float SampleSpectralTexture(SpectralTextureDescriptor descriptor, float2 uv, flo
     const uint y1 = y0 + 1 == descriptor.Height ? 0 : y0 + 1;
     const uint upper = descriptor.FirstTexel + y0 * descriptor.Width;
     const uint lower = descriptor.FirstTexel + y1 * descriptor.Width;
-    const float a = EvaluateRgbReflectance(palette[indices[upper + x0]], wavelength);
-    const float b = EvaluateRgbReflectance(palette[indices[upper + x1]], wavelength);
-    const float c = EvaluateRgbReflectance(palette[indices[lower + x0]], wavelength);
-    const float d = EvaluateRgbReflectance(palette[indices[lower + x1]], wavelength);
+    const float a = EvaluateSceneSpectrum(palette[indices[upper + x0]], descriptor.Reserved, wavelength);
+    const float b = EvaluateSceneSpectrum(palette[indices[upper + x1]], descriptor.Reserved, wavelength);
+    const float c = EvaluateSceneSpectrum(palette[indices[lower + x0]], descriptor.Reserved, wavelength);
+    const float d = EvaluateSceneSpectrum(palette[indices[lower + x1]], descriptor.Reserved, wavelength);
     return ((1 - u) * a + u * b) * (1 - v) + ((1 - u) * c + u * d) * v;
 }
 float InterpolateSpectralVertex(RgbSpectrum a, RgbSpectrum b, RgbSpectrum c, float3 barycentric,

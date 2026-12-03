@@ -33,7 +33,7 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
         packed.Sources.push_back({medium.Enabled ? medium.Absorption : Float3(), S::Role::Nonnegative});
         packed.Sources.push_back({medium.Enabled ? medium.Scattering : Float3(), S::Role::Nonnegative});
         packed.References.resize(S::HeaderWords);
-        auto& words = packed.References;
+        std::vector<uint32_t>& words = packed.References;
         words[S::BackgroundTop] = inputs.BackgroundTop;
         words[S::BackgroundBottom] = inputs.BackgroundBottom;
         words[S::Absorption] = packed.SceneSourceCount;
@@ -42,11 +42,11 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
         for (const S::Material& m : inputs.Materials)
         {
             const uint32_t fields[]{m.Albedo,   m.Ambient,        m.Specular,
-                                    m.Emission, m.ConductorIndex, m.ConductorExtinction};
+                                    m.Emission, m.ConductorIndex, m.ConductorExtinction, m.InteriorAbsorption};
             words.insert(words.end(), std::begin(fields), std::end(fields));
         }
         words[S::LightTable] = uint32_t(words.size());
-        for (const auto* lights : {&inputs.DirectionalLights, &inputs.PointLights, &inputs.RectAreaLights})
+        for (const std::vector<unsigned int>* lights : {&inputs.DirectionalLights, &inputs.PointLights, &inputs.RectAreaLights})
             words.insert(words.end(), lights->begin(), lights->end());
         words[S::TextureTable] = uint32_t(words.size());
         for (const S::Texture& texture : inputs.Textures)
@@ -54,7 +54,7 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
             words.push_back(texture.FirstTexel);
             words.push_back(texture.Width);
             words.push_back(texture.Height);
-            words.push_back(0);
+            words.push_back(texture.Reserved);
         }
         words[S::TexelTable] = uint32_t(words.size());
         words.insert(words.end(), inputs.Texels.begin(), inputs.Texels.end());
@@ -65,7 +65,7 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
                 error = "DXR spectral link construction cancelled.";
                 return RenderStatus::Cancelled;
             }
-            const auto& triangle = inputs.Triangles[index];
+            const Arvo::RayTracing::SpectralSceneData::Triangle& triangle = inputs.Triangles[index];
             std::array<float, 9> key{};
             constexpr unsigned Components = 3;
             for (unsigned vertex = 0; vertex < Components; ++vertex)

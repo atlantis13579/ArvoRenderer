@@ -26,16 +26,10 @@ struct MetropolisPath
     Float3 Radiance;
     double Importance = 0;
 };
-struct MetropolisDiagnostics
-{
-    double Normalization = 0;
-    uint64_t Proposals = 0, Accepted = 0, LargeSteps = 0, RejectedPositive = 0;
-};
 using MetropolisDispatcher = std::function<void(uint32_t, const std::function<void(uint32_t)>&)>;
 // Each pass advances all chains by a total of FullWidth*FullHeight mutations.
 // Crop jobs replay the SAME full-image chains and retain only local splats.
 bool RenderMetropolisFrame(const Scene&, const SceneAccelerator&, const CameraFrame&, const RenderSettings&,
                            LinearFilm&, AtomicStatistics&, const CancellationProbe&,
-                           const MetropolisDispatcher&, std::string& error,
-                           MetropolisDiagnostics* diagnostics = nullptr);
+                           const MetropolisDispatcher&, std::string& error);
 } // namespace Arvo::RayTracing::Cpu

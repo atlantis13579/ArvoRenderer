@@ -51,7 +51,7 @@ struct Box
 };
 bool Invert(const GeometryInstance &instance, Matrix &inverse)
 {
-    const auto &m = instance.ObjectToWorld;
+    const std::array<float, 12> &m = instance.ObjectToWorld;
     for (float value : m)
         if (!std::isfinite(value))
             return false;
@@ -144,13 +144,13 @@ bool ValidateInstances(const Scene &scene, std::string &error)
         error = "Scene geometry exceeds 32-bit instance or primitive indexing.";
         return false;
     }
-    for (const auto &geometry : scene.Geometries)
+    for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
         if (!geometry || PrimitiveCount(*geometry) > InvalidRayPrimitiveIndex)
         {
             error = "An instance geometry is null or exceeds 32-bit primitive indexing.";
             return false;
         }
-    for (const auto &instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
     {
         if (!ValidateRigidMotion(instance.Motion, error))
             return false;
@@ -209,8 +209,85 @@ struct InstancedScene::Impl
         Cancelled |= Cancellation && Cancellation();
         return Cancelled;
     }
+    void AddInstance(const SceneGeometry &geometry, const GeometryInstance &source, uint32_t first,
+                     const AccelerationOptions &options,
+                     std::unordered_map<const SceneGeometry *, uint32_t> &objectIndices)
+    {
+        if (Stop() || PrimitiveCount(geometry) == 0)
+            return;
+        auto found = objectIndices.find(&geometry);
+        if (found == objectIndices.end())
+        {
+            Object object;
+            object.PrimitiveCount = size_t(PrimitiveCount(geometry));
+            object.Acceleration = BuildGeometryAccelerator(geometry, Appearance, options, Cancellation);
+            if (object.Acceleration->WasCancelled())
+            {
+                Cancelled = true;
+                return;
+            }
+            size_t processed = 0;
+            for (const Arvo::RayTracing::Triangle &triangle : geometry.Triangles)
+            {
+                if (processed++ % CancellationPeriod == 0 && Stop())
+                    return;
+                for (Float3 p : {triangle.Position0, triangle.Position1, triangle.Position2})
+                    object.Bounds.Include(Coordinates(p));
+            }
+            for (const Arvo::RayTracing::Sphere &sphere : geometry.Spheres)
+            {
+                if (processed++ % CancellationPeriod == 0 && Stop())
+                    return;
+                const Vector center = Coordinates(sphere.Center);
+                Vector low{}, high{};
+                for (uint32_t axis = 0; axis < Dimensions; ++axis)
+                {
+                    low[axis] = center[axis] - sphere.Radius;
+                    high[axis] = center[axis] + sphere.Radius;
+                }
+                object.Bounds.Include(low);
+                object.Bounds.Include(high);
+            }
+            const uint32_t index = uint32_t(Objects.size());
+            Objects.push_back(std::move(object));
+            found = objectIndices.emplace(&geometry, index).first;
+        }
+        Instance instance{};
+        instance.ObjectIndex = found->second;
+        instance.FirstPrimitive = first;
+        Invert(source, instance.WorldToObject);
+        instance.Motion = source.Motion;
+        const Arvo::RayTracing::Cpu::Box &rest = Objects[instance.ObjectIndex].Bounds;
+        Box local;
+        if (!SweptInstanceBounds(source.Motion, rest.Low, rest.High, local.Low, local.High))
+            throw std::invalid_argument("Instance motion has invalid swept bounds.");
+        for (uint32_t row = 0; row < Dimensions; ++row)
+        {
+            double low = source.ObjectToWorld[row * AffineColumns + Dimensions], high = low;
+            for (uint32_t column = 0; column < Dimensions; ++column)
+            {
+                const double coefficient = source.ObjectToWorld[row * AffineColumns + column];
+                const double a = coefficient * local.Low[column], b = coefficient * local.High[column];
+                low += std::min(a, b);
+                high += std::max(a, b);
+            }
+            if (!std::isfinite(low) || !std::isfinite(high) ||
+                std::max(std::abs(low), std::abs(high)) > std::numeric_limits<float>::max())
+                throw std::invalid_argument("Instance world bounds exceed finite float coordinates.");
+            // Include rounding of object-ray and primitive calculations at the
+            // broad phase; exact primitive intervals remain open and unchanged.
+            constexpr double BoundRoundingUlps = 8;
+            const double padding = BoundRoundingUlps * std::numeric_limits<float>::epsilon() *
+                                   std::max({1.0, std::abs(low), std::abs(high)});
+            instance.Bounds.Low[row] = low - padding;
+            instance.Bounds.High[row] = high + padding;
+            instance.Center[row] = (low + high) / 2;
+        }
+        Instances.push_back(instance);
+    }
+    const Scene& Appearance;
     Impl(const Scene &scene, AccelerationOptions options, CancellationProbe cancellation)
-        : Cancellation(std::move(cancellation))
+        : Cancellation(std::move(cancellation)), Appearance(scene)
     {
         std::string error;
         if (!ValidateAcceleration(options, error) || !ValidateInstances(scene, error))
@@ -218,85 +295,12 @@ struct InstancedScene::Impl
         if (Stop())
             return;
         std::unordered_map<const SceneGeometry *, uint32_t> objectIndices;
-        const auto add = [&](const SceneGeometry &geometry, const GeometryInstance &source, uint32_t first) {
-            if (Stop() || PrimitiveCount(geometry) == 0)
-                return;
-            auto found = objectIndices.find(&geometry);
-            if (found == objectIndices.end())
-            {
-                Object object;
-                object.PrimitiveCount = size_t(PrimitiveCount(geometry));
-                object.Acceleration = BuildGeometryAccelerator(geometry, options, Cancellation);
-                if (object.Acceleration->WasCancelled())
-                {
-                    Cancelled = true;
-                    return;
-                }
-                size_t processed = 0;
-                for (const auto &triangle : geometry.Triangles)
-                {
-                    if (processed++ % CancellationPeriod == 0 && Stop())
-                        return;
-                    for (Float3 p : {triangle.Position0, triangle.Position1, triangle.Position2})
-                        object.Bounds.Include(Coordinates(p));
-                }
-                for (const auto &sphere : geometry.Spheres)
-                {
-                    if (processed++ % CancellationPeriod == 0 && Stop())
-                        return;
-                    const Vector center = Coordinates(sphere.Center);
-                    Vector low{}, high{};
-                    for (uint32_t axis = 0; axis < Dimensions; ++axis)
-                    {
-                        low[axis] = center[axis] - sphere.Radius;
-                        high[axis] = center[axis] + sphere.Radius;
-                    }
-                    object.Bounds.Include(low);
-                    object.Bounds.Include(high);
-                }
-                const uint32_t index = uint32_t(Objects.size());
-                Objects.push_back(std::move(object));
-                found = objectIndices.emplace(&geometry, index).first;
-            }
-            Instance instance{};
-            instance.ObjectIndex = found->second;
-            instance.FirstPrimitive = first;
-            Invert(source, instance.WorldToObject);
-            instance.Motion = source.Motion;
-            const auto &rest = Objects[instance.ObjectIndex].Bounds;
-            Box local;
-            if (!SweptInstanceBounds(source.Motion, rest.Low, rest.High, local.Low, local.High))
-                throw std::invalid_argument("Instance motion has invalid swept bounds.");
-            for (uint32_t row = 0; row < Dimensions; ++row)
-            {
-                double low = source.ObjectToWorld[row * AffineColumns + Dimensions], high = low;
-                for (uint32_t column = 0; column < Dimensions; ++column)
-                {
-                    const double coefficient = source.ObjectToWorld[row * AffineColumns + column];
-                    const double a = coefficient * local.Low[column], b = coefficient * local.High[column];
-                    low += std::min(a, b);
-                    high += std::max(a, b);
-                }
-                if (!std::isfinite(low) || !std::isfinite(high) ||
-                    std::max(std::abs(low), std::abs(high)) > std::numeric_limits<float>::max())
-                    throw std::invalid_argument("Instance world bounds exceed finite float coordinates.");
-                // Include rounding of object-ray and primitive calculations at the
-                // broad phase; exact primitive intervals remain open and unchanged.
-                constexpr double BoundRoundingUlps = 8;
-                const double padding = BoundRoundingUlps * std::numeric_limits<float>::epsilon() *
-                                       std::max({1.0, std::abs(low), std::abs(high)});
-                instance.Bounds.Low[row] = low - padding;
-                instance.Bounds.High[row] = high + padding;
-                instance.Center[row] = (low + high) / 2;
-            }
-            Instances.push_back(instance);
-        };
-        add(scene, GeometryInstance{}, 0);
+        AddInstance(scene, GeometryInstance{}, 0, options, objectIndices);
         uint64_t first = PrimitiveCount(scene);
-        for (const auto &instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
         {
             const SceneGeometry &geometry = *scene.Geometries[instance.GeometryIndex];
-            add(geometry, instance, uint32_t(first));
+            AddInstance(geometry, instance, uint32_t(first), options, objectIndices);
             first += PrimitiveCount(geometry);
             if (Stop())
                 break;
@@ -478,7 +482,7 @@ size_t InstancedScene::GeometryBuildCount() const
 size_t InstancedScene::StoredPrimitiveCount() const
 {
     size_t count = 0;
-    for (const auto &object : Implementation->Objects)
+    for (const Arvo::RayTracing::Cpu::InstancedScene::Impl::Object &object : Implementation->Objects)
         count += object.PrimitiveCount;
     return count;
 }

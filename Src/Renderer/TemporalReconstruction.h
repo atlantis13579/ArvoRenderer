@@ -92,7 +92,7 @@ struct alignas(16) Controls
     float MinimumCurrentWeight, AbsoluteDepthTolerance, RelativeDepthTolerance, MinimumNormalCosine;
     float MinimumHistoryWeight, NeighborhoodExpansion, ReservedScales[2]{};
     float EyeX, EyeY, EyeZ, FieldOfView;
-    float TargetX, TargetY, TargetZ, ReservedTarget = 0;
+    float TargetX, TargetY, TargetZ, PixelAspectRatio = 1;
     float UpX, UpY, UpZ, ReservedUp = 0;
 };
 static_assert(sizeof(Controls) == 112 && offsetof(Controls, EyeX) == 64 && offsetof(Controls, UpX) == 96);

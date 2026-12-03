@@ -31,7 +31,8 @@ inline std::filesystem::path ExecutableDirectory()
     {
         std::vector<wchar_t> buffer(capacity);
         const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), capacity);
-        if (!length) break;
+        if (!length)
+            break;
         if (length < capacity)
         {
             executable = std::wstring(buffer.data(), length);
@@ -44,14 +45,16 @@ inline std::filesystem::path ExecutableDirectory()
     if (length)
     {
         std::vector<char> buffer(length);
-        if (_NSGetExecutablePath(buffer.data(), &length) == 0) executable = buffer.data();
+        if (_NSGetExecutablePath(buffer.data(), &length) == 0)
+            executable = buffer.data();
     }
 #else
     for (std::size_t capacity = 512; capacity <= 32768; capacity *= 2)
     {
         std::vector<char> buffer(capacity);
-        const auto length = readlink("/proc/self/exe", buffer.data(), buffer.size());
-        if (length < 0) break;
+        const ssize_t length = readlink("/proc/self/exe", buffer.data(), buffer.size());
+        if (length < 0)
+            break;
         if (static_cast<std::size_t>(length) < capacity)
         {
             executable = std::string(buffer.data(), static_cast<std::size_t>(length));
@@ -62,10 +65,10 @@ inline std::filesystem::path ExecutableDirectory()
     std::error_code error;
     if (!executable.empty())
     {
-        const auto canonical = std::filesystem::weakly_canonical(executable, error);
+        const std::filesystem::path canonical = std::filesystem::weakly_canonical(executable, error);
         return (error ? executable : canonical).parent_path();
     }
-    const auto current = std::filesystem::current_path(error);
+    const std::filesystem::path current = std::filesystem::current_path(error);
     return error ? std::filesystem::path(".") : current;
 }
 
@@ -79,11 +82,12 @@ inline bool HasScenes(const std::filesystem::path& directory)
 inline std::filesystem::path ContentRoot()
 {
     // Support a flat deployment and the repository's Binaries/Release layout.
-    auto directory = ExecutableDirectory();
+    std::filesystem::path directory = ExecutableDirectory();
     for (unsigned level = 0; level < 3 && !directory.empty(); ++level)
     {
-        const auto candidate = directory / "Contents";
-        if (HasScenes(candidate)) return candidate;
+        const std::filesystem::path candidate = directory / "Contents";
+        if (HasScenes(candidate))
+            return candidate;
         directory = directory.parent_path();
     }
 #ifdef ARVO_CONTENT_ROOT
@@ -95,9 +99,10 @@ inline std::filesystem::path ContentRoot()
 
 inline std::filesystem::path BinaryRoot()
 {
-    const auto binaries = ContentRoot().parent_path() / "Binaries";
+    const std::filesystem::path binaries = ContentRoot().parent_path() / "Binaries";
     std::error_code error;
-    if (std::filesystem::is_directory(binaries, error)) return binaries;
+    if (std::filesystem::is_directory(binaries, error))
+        return binaries;
     return ExecutableDirectory();
 }
 

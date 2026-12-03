@@ -9,6 +9,8 @@
 // describe correlated passes and cannot justify independent-sample adaptive stops.
 // No path-tracing or BDPT integrator is included or invoked.
 #include <cuda_runtime.h>
+#include "TextureTexels.cuh"
+#include "EnvironmentMap.cuh"
 #include <math_constants.h>
 #include <cfloat>
 #include "MetropolisLayout.h"
@@ -74,7 +76,7 @@ struct alignas(16) PackedSphere
 #include "MaterialTypes.cuh"
 struct alignas(16) PackedTexture
 {
-    unsigned OffsetTexels, Width, Height, Padding;
+    unsigned OffsetTexels, Width, Height, Format;
 };
 struct alignas(16) FrameConstants
 {
@@ -107,6 +109,9 @@ struct alignas(16) FrameConstants
     float LensRadius, FocusDistance;
     unsigned int SamplingSeed;
     unsigned int SamplingPadding[3];
+        const PackedMaterial* SurfaceMaterials;
+        const PackedTexture* SurfaceTextureDescriptors;
+        const unsigned* SurfaceTextureTexels;
 };
 struct alignas(16) GroupStatistics
 {
@@ -127,8 +132,8 @@ struct Hit
     float TexCoordX, TexCoordY;
     unsigned HasTexCoord, PrimitiveIndex;
 };
-static_assert(sizeof(FrameConstants) == 272 && offsetof(FrameConstants, InstanceRecords) == 224);
-static_assert(sizeof(PackedTriangle) == 192 && sizeof(PackedMaterial) == 128);
+static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224);
+static_assert(sizeof(PackedTriangle) == 192 && sizeof(PackedMaterial) == 176);
 
 __device__ Vec3 Vector(float3 v)
 {
@@ -187,6 +192,8 @@ __device__ bool Positive(Vec3 v)
 {
     return v.X > 0 || v.Y > 0 || v.Z > 0;
 }
+#include "SurfaceTextures.cu"
+#include "EmitterTextures.cu"
 #include "Triangle.cu"
 #include "Sphere.cu"
 #include "Bvh.cu"
@@ -269,14 +276,6 @@ __device__ Vec3 Offset(Vec3 position, Vec3 geometry, Vec3 direction)
 {
     return Add(position, Multiply(geometry, Dot(geometry, direction) >= 0 ? RayEpsilon : -RayEpsilon));
 }
-__device__ float LinearByte(unsigned value)
-{
-    constexpr float ByteMaximum = 255, SrgbThreshold = 0.04045f, SrgbLinearScale = 12.92f;
-    constexpr float SrgbOffset = 0.055f, SrgbScale = 1.055f, SrgbExponent = 2.4f;
-    float encoded = value / ByteMaximum;
-    return encoded <= SrgbThreshold ? encoded / SrgbLinearScale
-                                    : powf((encoded + SrgbOffset) / SrgbScale, SrgbExponent);
-}
 __device__ Vec3 ReadTexel(const SceneView& scene, const PackedTexture& image, long long x, long long y)
 {
     x %= image.Width;
@@ -285,10 +284,9 @@ __device__ Vec3 ReadTexel(const SceneView& scene, const PackedTexture& image, lo
         x += image.Width;
     if (y < 0)
         y += image.Height;
-    unsigned packed = scene.Texels[image.OffsetTexels + y * image.Width + x];
-    constexpr unsigned ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return {LinearByte(packed & ByteMask), LinearByte((packed >> GreenShift) & ByteMask),
-            LinearByte((packed >> BlueShift) & ByteMask)};
+    const float3 linear = ArvoCudaTexture::ReadReflectance(scene.Texels, image.OffsetTexels +
+        (y * image.Width + x) * ArvoCudaTexture::WordStride(image.Format), image.Format);
+    return {linear.x, linear.y, linear.z};
 }
 __device__ Vec3 TexturedColor(const SceneView& scene, const Hit& hit)
 {
@@ -296,10 +294,10 @@ __device__ Vec3 TexturedColor(const SceneView& scene, const Hit& hit)
     if (!hit.HasTexCoord || index >= scene.Frame.TextureCount || !isfinite(hit.TexCoordX) ||
         !isfinite(hit.TexCoordY))
         return hit.Color;
-    const auto& image = scene.Textures[index];
+    const PackedTexture& image = scene.Textures[index];
     unsigned long long count = static_cast<unsigned long long>(image.Width) * image.Height;
     if (!count || image.OffsetTexels >= scene.Frame.TextureTexelCount ||
-        count > scene.Frame.TextureTexelCount - image.OffsetTexels)
+        count > (scene.Frame.TextureTexelCount - image.OffsetTexels) / ArvoCudaTexture::WordStride(image.Format))
         return hit.Color;
     float u = hit.TexCoordX - floorf(hit.TexCoordX), flippedV = 1 - hit.TexCoordY;
     float x = u * image.Width - 0.5f, y = (flippedV - floorf(flippedV)) * image.Height - 0.5f;
@@ -316,13 +314,12 @@ __device__ ArvoCudaEmission::Domain EmissionDomain(const SceneView& scene)
 {
     return {Native(scene.Controls.WorldCenter), scene.Controls.WorldRadius};
 }
-__device__ Vec3 SourceRadiance(const Emitter& source, Vec3 launch)
+__device__ Vec3 SourceRadiance(const SceneView& scene, const Emitter& source, Vec3 launch)
 {
     if (source.Kind == ArvoCudaEndpoint::Environment)
     {
-        float top = (1 - launch.Y) / 2;
-        return Add(Multiply(Vector(source.BackgroundTop), top),
-                   Multiply(Vector(source.BackgroundBottom), 1 - top));
+        return Vector(ArvoCudaEnvironment::Evaluate(ArvoCudaEnvironment::Read(scene.Frame),
+            source.BackgroundBottom, source.BackgroundTop, Native(Multiply(launch, -1))));
     }
     if (source.Kind == ArvoCudaEndpoint::Rectangle)
         return Dot(Vector(source.Direction), launch) > 0
@@ -334,7 +331,7 @@ __device__ unsigned SourceIndex(const SceneView& scene, unsigned primitive, bool
 {
     for (unsigned index = 0; index < scene.Controls.EmitterCount; ++index)
     {
-        const auto& source = scene.Emitters[index];
+        const ArvoCudaEndpoint::PackedEmitter& source = scene.Emitters[index];
         if (sky ? source.Kind == ArvoCudaEndpoint::Environment
                 : primitive != InvalidPrimitiveIndex && source.Primitive == primitive)
             return index;
@@ -406,7 +403,7 @@ __device__ float HitEmissionWeight(const SceneView& scene, unsigned source, Vec3
         return 1;
     if (((flags >> MisShift) & MisMask) == 0)
         return 0;
-    const auto density = ArvoCudaEndpoint::Pdf(scene.Emitters, scene.Controls.EmitterCount,
+    const ArvoCudaEndpoint::Density density = ArvoCudaEndpoint::Pdf(ArvoCudaEnvironment::Read(scene.Frame), scene.Emitters, scene.Controls.EmitterCount,
                                                EmissionDomain(scene), source, Native(normal), Native(launch));
     float lightPdf = density.SelectionProbability * density.Direction;
     if (!sky)
@@ -422,11 +419,11 @@ __device__ Vec3 ConnectSource(const SceneView& scene, const Mlt::PrimaryState& p
                               const PhysicalSurface& surface, Vec3 position, float diffuseFraction,
                               float interiorMeanFreePath, GroupStatistics& statistics)
 {
-    const auto endpoint =
-        ArvoCudaEndpoint::Emit(scene.Emitters, scene.Controls.EmitterCount, EmissionDomain(scene),
+    const ArvoCudaEndpoint::Endpoint endpoint =
+        ArvoCudaEndpoint::Emit(EmitterTextureCoverage{scene.Frame}, scene.Emitters, scene.Controls.EmitterCount, EmissionDomain(scene),
                                Variate(primary, base + LightChoice), Pair(primary, base + LightPosition),
                                Pair(primary, base + LightDirection));
-    const auto& emission = endpoint.Emission;
+    const ArvoCudaEmission::Sample& emission = endpoint.Emission;
     using namespace ArvoCudaEmission;
     if (!(emission.Flags & Valid))
         return {};
@@ -446,13 +443,13 @@ __device__ Vec3 ConnectSource(const SceneView& scene, const Mlt::PrimaryState& p
         direction = Multiply(segment, 1 / distance);
         geometry = (point ? 1 : fabsf(Dot(Vector(emission.Normal), direction))) / distance / distance;
     }
-    auto evaluation = EvaluatePhysical(surface, direction, (flags & ImportanceBit) != 0);
+    PhysicalEvaluation evaluation = EvaluatePhysical(surface, direction, (flags & ImportanceBit) != 0);
     float density = endpoint.SelectionProbability * (infinite ? emission.DirectionPdf : emission.PositionPdf);
     if (!(density > 0))
         return {};
     float angularPdf = infinite || delta ? density : geometry > 0 ? density / geometry : 0;
     float weight = delta ? 1 : MisWeight(angularPdf, evaluation.Pdf * diffuseFraction, flags);
-    Vec3 radiance = SourceRadiance(scene.Emitters[endpoint.EmitterIndex], Multiply(direction, -1));
+    Vec3 radiance = (IsSurfaceEmitter(scene.Emitters[endpoint.EmitterIndex]) ? Vector(emission.Value) : SourceRadiance(scene, scene.Emitters[endpoint.EmitterIndex], Multiply(direction, -1)));
     Vec3 value =
         Multiply(Multiply(evaluation.Value, radiance),
                  diffuseFraction * fabsf(Dot(surface.Normal, direction)) * geometry * weight / density);
@@ -483,46 +480,52 @@ __device__ Vec3 ConnectInteriorSource(const SceneView& scene, const Mlt::Primary
                                      unsigned base, Vec3 position, Vec3 incoming,
                                      const PackedMaterial& interior, GroupStatistics& statistics)
 {
-    const auto endpoint = ArvoCudaEndpoint::Emit(scene.Emitters, scene.Controls.EmitterCount,
+    const ArvoCudaEndpoint::Endpoint endpoint = ArvoCudaEndpoint::Emit(EmitterTextureCoverage{scene.Frame}, scene.Emitters, scene.Controls.EmitterCount,
         EmissionDomain(scene), Variate(primary, base + LightChoice),
         Pair(primary, base + LightPosition), Pair(primary, base + LightDirection));
-    const auto& emission = endpoint.Emission;
+    const ArvoCudaEmission::Sample& emission = endpoint.Emission;
     using namespace ArvoCudaEmission;
-    if (!(emission.Flags & Valid)) return {};
+    if (!(emission.Flags & Valid))
+        return {};
     const bool infinite = (emission.Flags & Infinite) != 0;
     const bool point = (emission.Flags & DeltaPosition) != 0;
     const bool delta = (emission.Flags & (DeltaPosition | DeltaDirection)) != 0;
     const unsigned flags = scene.Frame.TransportFlags;
-    if (!delta && !(flags & NeeBit)) return {};
+    if (!delta && !(flags & NeeBit))
+        return {};
     Vec3 direction = Multiply(Vector(emission.Direction), -1);
     float distance = MaximumRayDistance, geometry = 1;
     if (!infinite)
     {
         const Vec3 segment = Subtract(Vector(emission.Origin), position);
         const float squared = Dot(segment, segment);
-        if (!(squared > 0) || !isfinite(squared)) return {};
+        if (!(squared > 0) || !isfinite(squared))
+            return {};
         distance = sqrtf(squared);
         direction = Multiply(segment, 1 / distance);
         geometry = (point ? 1 : fabsf(Dot(Vector(emission.Normal), direction))) / squared;
     }
     const float density = endpoint.SelectionProbability *
         (infinite ? emission.DirectionPdf : emission.PositionPdf);
-    if (!(density > 0) || !(geometry > 0)) return {};
+    if (!(density > 0) || !(geometry > 0))
+        return {};
     const float sampledPdf = delta ? density : infinite ? density : density / geometry;
     const float phase = SubsurfacePhase(Dot(incoming, direction), interior.ConductorIndex.W);
     const float phasePdf = (flags & ImportanceBit) != 0 ? phase : 1 / (4 * Pi);
     const float mis = delta ? 1 : MisWeight(sampledPdf, phasePdf, flags);
-    const Vec3 radiance = SourceRadiance(scene.Emitters[endpoint.EmitterIndex], Multiply(direction, -1));
+    const Vec3 radiance = (IsSurfaceEmitter(scene.Emitters[endpoint.EmitterIndex]) ? Vector(emission.Value) : SourceRadiance(scene, scene.Emitters[endpoint.EmitterIndex], Multiply(direction, -1)));
     Vec3 value = Multiply(radiance, phase * geometry * mis / density
         * expf(-distance / interior.Optical.W));
-    if (!Finite(value) || !Positive(value)) return value;
+    if (!Finite(value) || !Positive(value))
+        return value;
     if (!infinite)
     {
         const Vec3 target = point ? Vector(emission.Origin)
             : Offset(Vector(emission.Origin), Vector(emission.Normal), Multiply(direction, -1));
         const Vec3 segment = Subtract(target, position);
         distance = norm3df(segment.X, segment.Y, segment.Z);
-        if (!(distance > RayEpsilon)) return {};
+        if (!(distance > RayEpsilon))
+            return {};
         direction = Multiply(segment, 1 / distance);
         distance -= RayEpsilon;
     }
@@ -532,7 +535,7 @@ __device__ Vec3 ConnectInteriorSource(const SceneView& scene, const Mlt::Primary
 __device__ Mlt::PathValue EvaluateCameraPath(const SceneView& scene, const Mlt::PrimaryState& primary,
                                              GroupStatistics& statistics)
 {
-    const auto& frame = scene.Frame;
+    const FrameConstants& frame = scene.Frame;
     ArvoCudaCamera::Frame camera{Native(frame.CameraPosition),
                                  Native(frame.CameraForward),
                                  Native(frame.CameraRight),
@@ -541,7 +544,7 @@ __device__ Mlt::PathValue EvaluateCameraPath(const SceneView& scene, const Mlt::
                                  frame.HalfHeight,
                                  frame.LensRadius,
                                  frame.FocusDistance};
-    const auto initial = ArvoCudaCamera::Emit(camera, Pair(primary, 0), Pair(primary, 2));
+    const ArvoCudaCamera::Sample initial = ArvoCudaCamera::Emit(camera, Pair(primary, 0), Pair(primary, 2));
     Mlt::PathValue result{initial.Raster.x, initial.Raster.y, {}, 0};
     if (!(initial.Flags & ArvoCudaCamera::Valid))
     {
@@ -593,28 +596,41 @@ __device__ Mlt::PathValue EvaluateCameraPath(const SceneView& scene, const Mlt::
                     interior.AlbedoReflectivity.Z * interior.ConductorExtinction.W),
                 Native(ray.Direction), endpoint, Variate(primary, base + InteriorFreeFlight));
             throughput = Multiply(throughput, Vector(flight.Weight));
-            if (!Finite(throughput)) { atomicOr(scene.Error, Mlt::NumericalFailure); return result; }
-            if (!Positive(throughput)) break;
+            if (!Finite(throughput))
+            {
+                atomicOr(scene.Error, Mlt::NumericalFailure);
+                return result;
+            }
+            if (!Positive(throughput))
+                break;
             if (flight.Scattered)
             {
-                if (vertex > frame.MaxReflectionBounces) break;
+                if (vertex > frame.MaxReflectionBounces)
+                    break;
                 const Vec3 position = Add(ray.Origin, Multiply(ray.Direction, flight.Distance));
                 result.Radiance = Add(result.Radiance, Multiply(throughput,
                     ConnectInteriorSource(scene, primary, base, position, ray.Direction, interior, statistics)));
                 const SubsurfaceDirection phase = SubsurfaceSampleDirection(Native(ray.Direction),
                     interior.ConductorIndex.W, Pair(primary, base + InteriorPhaseDirection),
                     (frame.TransportFlags & ImportanceBit) != 0);
-                if (!(phase.Pdf > 0)) break;
+                if (!(phase.Pdf > 0))
+                    break;
                 throughput = Multiply(throughput, phase.Weight);
-                if (!Finite(throughput)) { atomicOr(scene.Error, Mlt::NumericalFailure); return result; }
-                if (!Positive(throughput)) break;
+                if (!Finite(throughput))
+                {
+                    atomicOr(scene.Error, Mlt::NumericalFailure);
+                    return result;
+                }
+                if (!Positive(throughput))
+                    break;
                 if ((frame.TransportFlags & RouletteBit) && vertex + 1 >= frame.RouletteStartDepth)
                 {
                     constexpr float MinimumSurvival = 0.05f, MaximumSurvival = 0.95f;
                     const float survival = fminf(MaximumSurvival,
                         fmaxf(MinimumSurvival, fmaxf(throughput.X,
                             fmaxf(throughput.Y, throughput.Z)) * etaScale));
-                    if (Variate(primary, base + RouletteChoice) >= survival) break;
+                    if (Variate(primary, base + RouletteChoice) >= survival)
+                        break;
                     throughput = Multiply(throughput, 1 / survival);
                 }
                 previous = position;
@@ -639,7 +655,7 @@ __device__ Mlt::PathValue EvaluateCameraPath(const SceneView& scene, const Mlt::
                                                  previousDelta, previousPdf);
                 result.Radiance = Add(
                     result.Radiance,
-                    Multiply(Multiply(throughput, SourceRadiance(scene.Emitters[source], launch)), weight));
+                    Multiply(Multiply(throughput, SourceRadiance(scene, scene.Emitters[source], launch)), weight));
             }
             break;
         }
@@ -652,7 +668,7 @@ __device__ Mlt::PathValue EvaluateCameraPath(const SceneView& scene, const Mlt::
                                                      position, false, previousDelta, previousPdf);
             result.Radiance =
                 Add(result.Radiance,
-                    Multiply(Multiply(throughput, SourceRadiance(scene.Emitters[source], launch)),
+                    Multiply(Multiply(throughput, (IsSurfaceEmitter(scene.Emitters[source]) ? EmitterHitValue(scene.Frame, scene.Emitters[source], make_float2(hit.TexCoordX, hit.TexCoordY), hit.HasTexCoord) : SourceRadiance(scene, scene.Emitters[source], launch))),
                              emissionWeight));
         }
         if (vertex > frame.MaxReflectionBounces)
@@ -661,7 +677,7 @@ __device__ Mlt::PathValue EvaluateCameraPath(const SceneView& scene, const Mlt::
             material.Model == LegacyMaterial ? fminf(1, fmaxf(0, material.AlbedoReflectivity.W)) : 0;
         if (material.Model == LegacyMaterial)
             material.Model = DiffuseMaterial;
-        PhysicalSurface surface = MakePhysicalSurface(material, hit, launch, TexturedColor(scene, hit));
+        PhysicalSurface surface = MakePhysicalSurface(scene.Frame, material, hit, launch, TexturedColor(scene, hit));
         result.Radiance =
             Add(result.Radiance, Multiply(throughput, ConnectSource(scene, primary, base, surface, position,
                 1 - mirror, interiorMaterial == InvalidPrimitiveIndex ? 0 :
@@ -732,7 +748,7 @@ __device__ void Splat(const FrameConstants& frame, const Mlt::PathValue& value, 
         y - frame.TileY >= frame.Height)
         return;
     double weight = normalization * probability / value.Importance;
-    auto& pixel = film[(y - frame.TileY) * frame.Width + x - frame.TileX];
+    Arvo::RayTracing::CudaMlt::PassPixel& pixel = film[(y - frame.TileY) * frame.Width + x - frame.TileX];
     atomicAdd(&pixel.Red, weight * value.Radiance.X);
     atomicAdd(&pixel.Green, weight * value.Radiance.Y);
     atomicAdd(&pixel.Blue, weight * value.Radiance.Z);
@@ -785,7 +801,7 @@ extern "C" __global__ void MetropolisInitializeKernel(const Mlt::Controls* contr
     unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= controls->ChainCount)
         return;
-    auto& chain = chains[index];
+    Arvo::RayTracing::CudaMlt::Chain& chain = chains[index];
     chain = {};
     chain.RandomState = MixWord(ChainDomain ^ controls->Seed ^ (RandomIncrement * (index + 1ull)));
     if (!(distribution->TotalImportance > 0))
@@ -819,7 +835,7 @@ extern "C" __global__ void MetropolisMutateKernel(
     unsigned quota = fullPixels / controls->ChainCount + (index < fullPixels % controls->ChainCount ? 1 : 0);
     SceneView scene{nodes,  references, triangles, spheres,   materials, textures,
                     texels, emitters,   *frame,    *controls, error};
-    auto& chain = chains[index];
+    Arvo::RayTracing::CudaMlt::Chain& chain = chains[index];
     if (distribution->Normalization > 0)
         for (unsigned step = controls->Begin; step < quota && step - controls->Begin < controls->Count;
              ++step)
@@ -851,7 +867,7 @@ extern "C" __global__ void MetropolisCommitKernel(const FrameConstants* frame, c
     unsigned pixel = blockIdx.x * blockDim.x + threadIdx.x;
     if (pixel >= frame->Width * frame->Height)
         return;
-    const auto value = pass[pixel];
+    const Arvo::RayTracing::CudaMlt::PassPixel value = pass[pixel];
     if (!isfinite(value.Red) || !isfinite(value.Green) || !isfinite(value.Blue) || value.Red < 0 ||
         value.Green < 0 || value.Blue < 0 || value.Red > FLT_MAX || value.Green > FLT_MAX ||
         value.Blue > FLT_MAX)

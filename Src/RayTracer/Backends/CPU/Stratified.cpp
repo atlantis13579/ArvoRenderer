@@ -8,7 +8,12 @@ namespace
 {
 uint32_t GreatestCommonDivisor(uint32_t a, uint32_t b)
 {
-    while (b) { const uint32_t remainder = a % b; a = b; b = remainder; }
+    while (b)
+    {
+        const uint32_t remainder = a % b;
+        a = b;
+        b = remainder;
+    }
     return a;
 }
 }
@@ -23,7 +28,8 @@ Float2 StratifiedSample(const SampleContext& context, uint32_t dimension)
     const uint32_t count = context.SampleCount;
     const uint32_t key = Hash(context.PixelSeed ^ dimension);
     uint32_t multiplier = key % count;
-    while (GreatestCommonDivisor(multiplier, count) != 1u) multiplier = (multiplier + 1u) % count;
+    while (GreatestCommonDivisor(multiplier, count) != 1u)
+        multiplier = (multiplier + 1u) % count;
     const uint32_t stratum = (context.SampleIndex * multiplier + Hash(key) % count) % count;
     const uint32_t rows = static_cast<uint32_t>(std::sqrt(static_cast<float>(count)));
     const uint32_t columns = count / rows, wideRows = count % rows;

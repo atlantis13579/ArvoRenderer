@@ -374,8 +374,10 @@ void imguiEndScrollArea()
 	if (barHeight < 1)
 	{
 		float barY = (float)(y - sbot)/(float)sh;
-		if (barY < 0) barY = 0;
-		if (barY > 1) barY = 1;
+		if (barY < 0)
+			barY = 0;
+		if (barY > 1)
+			barY = 1;
 
 		// Handle scroll bar logic.
 		unsigned int hid = g_scrollId;
@@ -398,8 +400,10 @@ void imguiEndScrollArea()
 			if (g_state.dragY != g_state.my)
 			{
 				u = g_state.dragOrig + (g_state.my - g_state.dragY) / (float)range;
-				if (u < 0) u = 0;
-				if (u > 1) u = 1;
+				if (u < 0)
+					u = 0;
+				if (u > 1)
+					u = 1;
 				*g_scrollVal = (int)((1-u) * (sh - h));
 			}
 		}
@@ -418,8 +422,10 @@ void imguiEndScrollArea()
 			if (g_state.scroll)
 			{
 				*g_scrollVal += 20*g_state.scroll;
-				if (*g_scrollVal < 0) *g_scrollVal = 0;
-				if (*g_scrollVal > (sh - h)) *g_scrollVal = (sh - h);
+				if (*g_scrollVal < 0)
+					*g_scrollVal = 0;
+				if (*g_scrollVal > (sh - h))
+					*g_scrollVal = (sh - h);
 			}
 		}
 	}
@@ -650,8 +656,10 @@ bool imguiSlider(const char* text, float* val, float vmin, float vmax, float vin
 	const bool adjustable = vmax > vmin && vinc > 0.0f && range > 0;
 	enabled = enabled && adjustable;
 	float u = adjustable ? (*val - vmin) / (vmax-vmin) : 0.0f;
-	if (u < 0) u = 0;
-	if (u > 1) u = 1;
+	if (u < 0)
+		u = 0;
+	if (u > 1)
+		u = 1;
 	int m = (int)(u * range);
 
 	bool over = enabled && inRect(x+m, y, SLIDER_MARKER_WIDTH, SLIDER_HEIGHT);
@@ -668,8 +676,10 @@ bool imguiSlider(const char* text, float* val, float vmin, float vmax, float vin
 		if (g_state.dragX != g_state.mx)
 		{
 			u = g_state.dragOrig + (float)(g_state.mx - g_state.dragX) / (float)range;
-			if (u < 0) u = 0;
-			if (u > 1) u = 1;
+			if (u < 0)
+				u = 0;
+			if (u > 1)
+				u = 1;
 			*val = vmin + u*(vmax-vmin);
 			*val = floorf(*val/vinc+0.5f)*vinc; // Snap to vinc
 			m = (int)(u * range);
@@ -764,7 +774,8 @@ static std::string g_pendingText;
 bool imguiTextFocused() { return g_textFocus != 0; }
 void imguiTextCharacter(unsigned int character)
 {
-    if (g_textFocus != 0 && character < 128) g_pendingText.push_back(static_cast<char>(character));
+    if (g_textFocus != 0 && character < 128)
+        g_pendingText.push_back(static_cast<char>(character));
 }
 bool imguiInputText(const char* label, std::string& text, bool enabled, bool secret)
 {
@@ -777,26 +788,50 @@ bool imguiInputText(const char* label, std::string& text, bool enabled, bool sec
     const bool over = enabled && inRect(x, y, w, BUTTON_HEIGHT);
     if (g_state.leftPressed)
     {
-        if (over) g_textFocus = id;
-        else if (g_textFocus == id) g_textFocus = 0;
+        if (over)
+            g_textFocus = id;
+        else if (g_textFocus == id)
+            g_textFocus = 0;
     }
-    if (!enabled && g_textFocus == id) g_textFocus = 0;
+    if (!enabled && g_textFocus == id)
+        g_textFocus = 0;
     bool changed = false;
     if (g_textFocus == id)
     {
         for (unsigned char c : g_pendingText)
         {
-            if (c == 13 || c == 27) { g_textFocus = 0; break; }
-            if (c == 1) { text.clear(); changed = true; }
-            else if (c == 8 || c == 127) { if (!text.empty()) { text.pop_back(); changed = true; } }
-            else if (c >= 32 && text.size() < 2048) { text.push_back(static_cast<char>(c)); changed = true; }
+            if (c == 13 || c == 27)
+            {
+                g_textFocus = 0;
+                break;
+            }
+            if (c == 1)
+            {
+                text.clear();
+                changed = true;
+            }
+            else if (c == 8 || c == 127)
+            {
+                if (!text.empty())
+                {
+                    text.pop_back();
+                    changed = true;
+                }
+            }
+            else if (c >= 32 && text.size() < 2048)
+            {
+                text.push_back(static_cast<char>(c));
+                changed = true;
+            }
         }
         g_pendingText.clear();
     }
     std::string display = secret ? std::string(text.size(), '*') : text;
-    if (g_textFocus == id) display += "|";
+    if (g_textFocus == id)
+        display += "|";
     const size_t visible = static_cast<size_t>(w > 24 ? (w - 24) / 8 : 1);
-    if (display.size() > visible) display = display.substr(display.size() - visible);
+    if (display.size() > visible)
+        display = display.substr(display.size() - visible);
     addGfxCmdRoundedRect(static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), BUTTON_HEIGHT, 3,
         imguiRGBA(64, 80, 100, g_textFocus == id ? 240 : 150));
     addGfxCmdText(x + 8, y + BUTTON_HEIGHT / 2 - TEXT_HEIGHT / 2, IMGUI_ALIGN_LEFT,

@@ -51,7 +51,8 @@ float2 EmissionSkyWeights(EmissionSource source)
 {
     float3 maximum = max(source.BackgroundTop,source.BackgroundBottom);
     float scale = max(maximum.x,max(maximum.y,maximum.z));
-    if (!(scale > 0)) return float2(0,0);
+    if (!(scale > 0))
+        return float2(0, 0);
     float bottom = dot(source.BackgroundBottom/scale,EmissionRgbWeights);
     float top = dot(source.BackgroundTop/scale,EmissionRgbWeights);
     return float2(bottom,top)/(bottom+top);
@@ -68,13 +69,15 @@ float2 LightEmissionPdf(EmissionSource source, EmissionDomain domain, float3 dir
     {
     case EmissionPoint: return float2(0,1/(4*EmissionPi));
     case EmissionRectangle:
-        if (!(source.Size.x > 0 && source.Size.y > 0)) return float2(0,0);
+        if (!(source.Size.x > 0 && source.Size.y > 0))
+            return float2(0, 0);
         return float2(1/(source.Size.x*source.Size.y),max(0,dot(normalize(source.Direction),direction))/EmissionPi);
     case EmissionDirectional:
         return domain.Radius > 0 ? float2(1/(EmissionPi*domain.Radius*domain.Radius),0) : float2(0,0);
     case EmissionEnvironment:
-        if (!(domain.Radius > 0)) return float2(0,0);
-        return float2(1/(EmissionPi*domain.Radius*domain.Radius),EmissionSkyDensity(EmissionSkyWeights(source),-direction.y));
+        if (!(domain.Radius > 0))
+            return float2(0, 0);
+        return float2(1/(EmissionPi*domain.Radius*domain.Radius),HasEnvironmentMap() ? EnvironmentMapPdf(-direction) : EmissionSkyDensity(EmissionSkyWeights(source),-direction.y));
     }
     return float2(0,0);
 }
@@ -96,7 +99,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
         return sample;
     case EmissionRectangle:
     {
-        if (!(source.Size.x > 0 && source.Size.y > 0)) return sample;
+        if (!(source.Size.x > 0 && source.Size.y > 0))
+            return sample;
         float3 n = normalize(source.Direction);
         LightEmissionAxes axes=EmissionAxes(n);
         float3 right=axes.Right,up=axes.Up;
@@ -105,7 +109,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
                        + up*((positionU.y-0.5f)*source.Size.y);
         float2 disk = EmissionDiskCoordinates(directionU);
         float cosTheta = sqrt(max(0,1-directionU.x));
-        if (!(cosTheta > 0)) return EmptyLightEmission();
+        if (!(cosTheta > 0))
+            return EmptyLightEmission();
         sample.Direction = right*disk.x+up*disk.y+n*cosTheta;
         sample.PositionPdf = 1/(source.Size.x*source.Size.y); sample.DirectionPdf = cosTheta/EmissionPi;
         sample.Value = source.Strength*sample.PositionPdf;
@@ -114,7 +119,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
         return sample;
     }
     }
-    if (!(domain.Radius > 0)) return sample;
+    if (!(domain.Radius > 0))
+        return sample;
     float3 outward;
     if (source.Kind == EmissionDirectional)
     {
@@ -125,19 +131,30 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
     }
     else if (source.Kind == EmissionEnvironment)
     {
-        float2 weights = EmissionSkyWeights(source);
-        if (!(weights.x+weights.y > 0)) return sample;
-        float u = directionU.x;
-        // Stable inverse of 2*b*q+(t-b)*q^2, with q=(outward.y+1)/2.
-        float root = sqrt((1-u)*weights.x*weights.x+u*weights.y*weights.y);
-        float q = weights.x+root > 0 ? saturate(u/(weights.x+root)) : 0;
-        outward = EmissionSphereDirection(2*q-1,directionU.y);
-        sample.DirectionPdf = EmissionSkyDensity(weights,outward.y);
-        if (!(sample.DirectionPdf > 0)) return EmptyLightEmission();
-        sample.Value = source.BackgroundTop*q+source.BackgroundBottom*(1-q);
+        if (HasEnvironmentMap())
+        {
+            outward = SampleEnvironmentMap(directionU, sample.DirectionPdf);
+            sample.Value = EnvironmentMapRadiance(outward);
+        }
+        else
+        {
+            float2 weights = EmissionSkyWeights(source);
+            if (!(weights.x + weights.y > 0))
+                return sample;
+            float u = directionU.x;
+            // Stable inverse of 2*b*q+(t-b)*q^2, with q=(outward.y+1)/2.
+            float root = sqrt((1-u)*weights.x*weights.x+u*weights.y*weights.y);
+            float q = weights.x+root > 0 ? saturate(u/(weights.x+root)) : 0;
+            outward = EmissionSphereDirection(2*q-1,directionU.y);
+            sample.DirectionPdf = EmissionSkyDensity(weights,outward.y);
+            if (!(sample.DirectionPdf > 0))
+                return EmptyLightEmission();
+            sample.Value = source.BackgroundTop*q+source.BackgroundBottom*(1-q);
+        }
         sample.Flags = EmissionValid|EmissionInfinite;
     }
-    else return sample;
+    else
+        return sample;
     LightEmissionAxes axes=EmissionAxes(outward);
     float3 right=axes.Right,up=axes.Up;
     float2 disk = EmissionDiskCoordinates(positionU);

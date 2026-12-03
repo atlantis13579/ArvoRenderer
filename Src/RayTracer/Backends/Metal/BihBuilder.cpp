@@ -46,7 +46,8 @@ namespace Arvo::RayTracing::MetalBih
 
             bool BuildRange(std::uint32_t start, std::uint32_t finish, std::uint32_t depth)
             {
-                if (Cancelled()) return false;
+                if (Cancelled())
+                    return false;
                 IntervalNode node;
                 node.Lower.fill(std::numeric_limits<float>::max());
                 node.Upper.fill(std::numeric_limits<float>::lowest());
@@ -55,8 +56,9 @@ namespace Arvo::RayTracing::MetalBih
                 centerUpper.fill(std::numeric_limits<double>::lowest());
                 for (std::uint32_t position = start; position < finish; ++position)
                 {
-                    if (Cancelled(position)) return false;
-                    const auto& object = Objects_[Ordering_[position]];
+                    if (Cancelled(position))
+                        return false;
+                    const Arvo::RayTracing::MetalBih::Object& object = Objects_[Ordering_[position]];
                     for (std::uint32_t axis = 0; axis < LeafAxis; ++axis)
                     {
                         node.Lower[axis] = std::min(node.Lower[axis], object.Lower[axis]);
@@ -83,7 +85,8 @@ namespace Arvo::RayTracing::MetalBih
                     std::uint32_t scanEnd = finish;
                     while (boundary < scanEnd)
                     {
-                        if (Cancelled()) return false;
+                        if (Cancelled())
+                            return false;
                         if (Midpoint(Objects_[Ordering_[boundary]], axis) < split)
                             ++boundary;
                         else
@@ -96,16 +99,19 @@ namespace Arvo::RayTracing::MetalBih
                     Nodes_[parent].ReferenceCount = finish - start;
                     for (std::uint32_t position = start; position < finish; ++position)
                     {
-                        if (Cancelled(position)) return false;
+                        if (Cancelled(position))
+                            return false;
                         References_.push_back(Objects_[Ordering_[position]].EncodedIndex);
                     }
                     return true;
                 }
                 Nodes_[parent].Axis = axis;
-                if (!BuildRange(start, boundary, depth + 1u)) return false;
+                if (!BuildRange(start, boundary, depth + 1u))
+                    return false;
                 const std::uint32_t right = static_cast<std::uint32_t>(Nodes_.size());
                 Nodes_[parent].RightChild = right;
-                if (!BuildRange(boundary, finish, depth + 1u)) return false;
+                if (!BuildRange(boundary, finish, depth + 1u))
+                    return false;
                 Nodes_[parent].LeftMaximum = Nodes_[parent + 1u].Upper[axis];
                 Nodes_[parent].RightMinimum = Nodes_[right].Lower[axis];
                 return true;
@@ -149,9 +155,11 @@ namespace Arvo::RayTracing::MetalBih
                 }
             }
         }
-        if (objects.empty()) return true;
+        if (objects.empty())
+            return true;
         Builder builder(objects, cancelled, nodes, references);
-        if (builder.BuildAll()) return true;
+        if (builder.BuildAll())
+            return true;
         nodes.clear();
         references.clear();
         error = "Metal BIH construction was cancelled.";

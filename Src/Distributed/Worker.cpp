@@ -37,11 +37,16 @@ using Clock = std::chrono::steady_clock;
 
 RayTracing::BackendType Backend(const std::string& name)
 {
-    if (name == "cpu") return RayTracing::BackendType::CPU;
-    if (name == "cuda") return RayTracing::BackendType::CUDA;
-    if (name == "compute") return RayTracing::BackendType::ComputeShader;
-    if (name == "metal") return RayTracing::BackendType::Metal;
-    if (name == "dxr") return RayTracing::BackendType::DXR;
+    if (name == "cpu")
+        return RayTracing::BackendType::CPU;
+    if (name == "cuda")
+        return RayTracing::BackendType::CUDA;
+    if (name == "compute")
+        return RayTracing::BackendType::ComputeShader;
+    if (name == "metal")
+        return RayTracing::BackendType::Metal;
+    if (name == "dxr")
+        return RayTracing::BackendType::DXR;
     throw std::runtime_error("Unknown offline backend: " + name);
 }
 
@@ -49,14 +54,16 @@ double CpuSeconds()
 {
 #ifdef _WIN32
     FILETIME creation{}, exit{}, kernel{}, user{};
-    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) return -1.0;
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user))
+        return -1.0;
     ULARGE_INTEGER k{}, u{};
     k.LowPart = kernel.dwLowDateTime; k.HighPart = kernel.dwHighDateTime;
     u.LowPart = user.dwLowDateTime; u.HighPart = user.dwHighDateTime;
     return double(k.QuadPart + u.QuadPart) / 10000000.0;
 #else
     rusage usage{};
-    if (getrusage(RUSAGE_SELF, &usage)) return -1.0;
+    if (getrusage(RUSAGE_SELF, &usage))
+        return -1.0;
     return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec +
         (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000000.0;
 #endif
@@ -72,30 +79,37 @@ public:
 #else
         Library_ = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
 #endif
-        if (!Library_) return;
-        const auto init = reinterpret_cast<int (*)()>(Symbol("nvmlInit_v2"));
-        const auto get = reinterpret_cast<int (*)(unsigned int, void**)>(Symbol("nvmlDeviceGetHandleByIndex_v2"));
+        if (!Library_)
+            return;
+        int (*const init)() = reinterpret_cast<int (*)()>(Symbol("nvmlInit_v2"));
+        int (*const get)(unsigned int, void**) = reinterpret_cast<int (*)(unsigned int, void**)>(Symbol("nvmlDeviceGetHandleByIndex_v2"));
         Utilization_ = reinterpret_cast<int (*)(void*, Rates*)>(Symbol("nvmlDeviceGetUtilizationRates"));
         Shutdown_ = reinterpret_cast<int (*)()>(Symbol("nvmlShutdown"));
-        if (!init || !get || !Utilization_ || init() != 0) return;
+        if (!init || !get || !Utilization_ || init() != 0)
+            return;
         Initialized_ = true;
-        if (get(0, &Device_) != 0) Device_ = nullptr;
+        if (get(0, &Device_) != 0)
+            Device_ = nullptr;
     }
 
     ~GpuMeter()
     {
-        if (Initialized_ && Shutdown_) Shutdown_();
+        if (Initialized_ && Shutdown_)
+            Shutdown_();
 #ifdef _WIN32
-        if (Library_) FreeLibrary(Library_);
+        if (Library_)
+            FreeLibrary(Library_);
 #else
-        if (Library_) dlclose(Library_);
+        if (Library_)
+            dlclose(Library_);
 #endif
     }
 
     double Read() const
     {
         Rates rates{};
-        if (!Device_ || !Utilization_ || Utilization_(Device_, &rates)) return -1.0;
+        if (!Device_ || !Utilization_ || Utilization_(Device_, &rates))
+            return -1.0;
         return rates.Gpu;
     }
 
@@ -136,6 +150,7 @@ struct WorkerState
     using SceneKey = std::pair<std::string, RayTracing::GeometryMode>;
     std::map<SceneKey, std::shared_ptr<const RayTracing::Scene>> Scenes;
     std::map<SceneKey, std::uint64_t> SceneHashes;
+    std::map<SceneKey, std::string> SceneJobs;
     struct EditedVariant
     {
         std::string Key;
@@ -155,10 +170,20 @@ struct WorkerState
     std::atomic<unsigned int> Connections{0};
 };
 
+void FinishRender(WorkerState& state, bool completed)
+{
+    std::lock_guard<std::mutex> lock(state.StatusMutex);
+    state.CurrentJob.clear();
+    state.Status = completed ? "Ready" : "Render stopped";
+    if (completed)
+        ++state.CompletedTiles;
+}
+
 std::shared_ptr<RayTracing::IRayTracingRHI> GetBackend(WorkerState& state, const std::string& name)
 {
-    if (const auto found = state.Backends.find(name); found != state.Backends.end()) return found->second;
-    auto rhi = RayTracing::CreateRayTracingRHI(Backend(name));
+    if (const auto found = state.Backends.find(name); found != state.Backends.end())
+        return found->second;
+    std::shared_ptr<RayTracing::IRayTracingRHI> rhi = RayTracing::CreateRayTracingRHI(Backend(name));
     if (!rhi || !rhi->GetBackendInfo().IsAvailable)
         throw std::runtime_error("The requested native backend is unavailable: " + name);
     state.Backends.emplace(name, rhi);
@@ -168,21 +193,37 @@ std::shared_ptr<RayTracing::IRayTracingRHI> GetBackend(WorkerState& state, const
 void Render(WorkerState& state, Http::Socket socket, const std::map<std::string, std::string>& fields,
             bool planOnly = false)
 {
-    if (fields.at("version") != Protocol::Version) throw std::runtime_error("Unsupported worker protocol version");
-    const auto& sceneName = fields.at("scene");
+    if (fields.at("version") != Protocol::Version)
+        throw std::runtime_error("Unsupported worker protocol version");
+    const std::string& sceneName = fields.at("scene");
+    const std::string& modelPath = fields.at("model");
     Editor::DemoId demo;
-    if (!Editor::ParseDemo(sceneName, demo)) throw std::runtime_error("Unknown scene key");
+    if (!Editor::ParseDemo(sceneName, demo))
+        throw std::runtime_error("Unknown scene key");
+    if (modelPath.size() > 4096 ||
+        (demo == Editor::DemoId::ImportedModel) != !modelPath.empty())
+    {
+        throw std::runtime_error("Imported scenes require one model path");
+    }
     RayTracing::GeometryMode geometry;
     if (!RayTracing::ParseGeometryMode(fields.at("geometry"), geometry))
         throw std::runtime_error("Unknown geometry mode");
-    const WorkerState::SceneKey sceneKey{sceneName, geometry};
-    auto backend = fields.at("backend");
-    if (backend == "auto") backend = state.Config.Backend;
+    std::string assetKey = sceneName;
+    if (demo == Editor::DemoId::ImportedModel)
+    {
+        assetKey += '\n' + modelPath;
+    }
+    const WorkerState::SceneKey sceneKey{assetKey, geometry};
+    std::string backend = fields.at("backend");
+    if (backend == "auto")
+        backend = state.Config.Backend;
     Backend(backend);
     RenderOutput output;
-    if (!ParseRenderOutput(fields.at("output"), output)) throw std::runtime_error("Unknown worker output mode");
-    const auto& jobId = fields.at("job");
-    if (jobId.empty() || jobId.size() > 128) throw std::runtime_error("Invalid job identifier");
+    if (!ParseRenderOutput(fields.at("output"), output))
+        throw std::runtime_error("Unknown worker output mode");
+    const std::string& jobId = fields.at("job");
+    if (jobId.empty() || jobId.size() > 128)
+        throw std::runtime_error("Invalid job identifier");
     RayTracing::RenderSettings settings;
     if (const auto found = fields.find("micropolygons"); found != fields.end())
         settings.Micropolygons = ParseMicropolygons(found->second);
@@ -203,7 +244,7 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
     settings.SamplesPerPixel = Protocol::UInt(fields, "samples", 1, 4096);
     settings.MaxReflectionBounces = Protocol::UInt(fields, "bounces", 0, 32);
     settings.ShadowsEnabled = Protocol::UInt(fields, "shadows", 0, 1) != 0;
-    const auto& algorithm = fields.at("algorithm");
+    const std::string& algorithm = fields.at("algorithm");
     if (!RayTracing::ParseIntegrator(algorithm, settings.Integrator))
         throw std::runtime_error("Unknown rendering algorithm");
     if (!RayTracing::ParseRadiometry(fields.at("radiometry"), settings.Radiometry))
@@ -274,15 +315,20 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
     std::string integratorError;
     if (!RayTracing::ValidateMediumOptions(settings.Integrator, settings.Medium, integratorError))
         throw std::runtime_error(integratorError);
-    if (!RayTracing::ValidateMetropolisOptions(settings.Metropolis, integratorError)) throw std::runtime_error(integratorError);
-    if (!RayTracing::ValidatePhotonMappingOptions(settings.Photons, integratorError)) throw std::runtime_error(integratorError);
-    if (!RayTracing::ValidateProgressivePhotonOptions(settings.ProgressivePhotons, integratorError)) throw std::runtime_error(integratorError);
+    if (!RayTracing::ValidateMetropolisOptions(settings.Metropolis, integratorError))
+        throw std::runtime_error(integratorError);
+    if (!RayTracing::ValidatePhotonMappingOptions(settings.Photons, integratorError))
+        throw std::runtime_error(integratorError);
+    if (!RayTracing::ValidateProgressivePhotonOptions(settings.ProgressivePhotons, integratorError))
+        throw std::runtime_error(integratorError);
     if (!RayTracing::ValidateVertexConnectionMergingOptions(settings.Vcm, integratorError))
         throw std::runtime_error(integratorError);
-    if (!RayTracing::ValidatePointGiOptions(settings.PointGi, integratorError)) throw std::runtime_error(integratorError);
+    if (!RayTracing::ValidatePointGiOptions(settings.PointGi, integratorError))
+        throw std::runtime_error(integratorError);
     if (!RayTracing::ValidateReconstructionOptions(settings.Reconstruction, integratorError))
         throw std::runtime_error(integratorError);
-    if (output != RenderOutput::Png && settings.Reconstruction.Filter != RayTracing::ReconstructionFilter::None &&
+    if (output != RenderOutput::Png && output != RenderOutput::Exr &&
+        settings.Reconstruction.Filter != RayTracing::ReconstructionFilter::None &&
         !settings.Adaptive.DenoiserAware)
         throw std::runtime_error("Raw film jobs reconstruct only after full-frame assembly");
     if (settings.Integrator == RayTracing::Algorithm::MetropolisLightTransport && settings.Sampling != RayTracing::SampleSequence::Independent)
@@ -295,11 +341,18 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
         throw std::runtime_error(integratorError);
     if (!RayTracing::ValidateIntegrator(Backend(backend), settings.Integrator, integratorError))
         throw std::runtime_error(integratorError);
-    const auto materials = Protocol::ParseMaterials(fields.at("materials"));
-    const auto motions = Protocol::ParseInstanceMotions(fields.at("instance_motion"));
+    const std::string environmentPath = fields.at("environment");
+    const float environmentIntensity = Protocol::Float(fields, "environment_intensity");
+    const float environmentRotation = Protocol::Float(fields, "environment_rotation");
+    if (environmentIntensity < 0 || environmentPath.size() > 32768 || environmentPath.find('\0') != std::string::npos)
+    {
+        throw std::runtime_error("Invalid environment light settings");
+    }
+    const std::vector<MaterialOverride> materials = Protocol::ParseMaterials(fields.at("materials"));
+    const std::vector<InstanceMotionOverride> motions = Protocol::ParseInstanceMotions(fields.at("instance_motion"));
     if (!motions.empty() && geometry != RayTracing::GeometryMode::Instanced)
         throw std::runtime_error("Instance motion requires instanced geometry");
-    for (const auto& entry : materials)
+    for (const Arvo::Distributed::MaterialOverride& entry : materials)
         if (!RayTracing::ValidateMaterialSupport(entry.Scattering, Backend(backend), settings.Integrator, integratorError))
             throw std::runtime_error(integratorError);
     RayTracing::Camera camera;
@@ -308,11 +361,17 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
     camera.Motion = Protocol::ParseCameraExposure(fields.at("camera_exposure"));
     if (!RayTracing::ValidateCameraMotionSupport(settings.Integrator, camera.Motion, integratorError))
         throw std::runtime_error(integratorError);
-    if (!RayTracing::ValidateCameraLens(camera.Lens, integratorError)) throw std::runtime_error(integratorError);
+    if (!RayTracing::ValidateCameraLens(camera.Lens, integratorError))
+        throw std::runtime_error(integratorError);
     camera.Position = {Protocol::Float(fields, "px"), Protocol::Float(fields, "py"), Protocol::Float(fields, "pz")};
     camera.Target = {Protocol::Float(fields, "tx"), Protocol::Float(fields, "ty"), Protocol::Float(fields, "tz")};
     camera.Up = {Protocol::Float(fields, "ux"), Protocol::Float(fields, "uy"), Protocol::Float(fields, "uz")};
     camera.VerticalFieldOfViewDegrees = Protocol::Float(fields, "fov");
+    camera.PixelAspectRatio = Protocol::Float(fields, "pixel_aspect");
+    if (!RayTracing::ValidateCameraPixelAspect(camera.PixelAspectRatio, integratorError))
+    {
+        throw std::runtime_error(integratorError);
+    }
     if (camera.VerticalFieldOfViewDegrees <= 1.0f || camera.VerticalFieldOfViewDegrees >= 179.0f ||
         RayTracing::Dot(camera.Target - camera.Position, camera.Target - camera.Position) < 1e-12f ||
         RayTracing::Dot(RayTracing::Cross(camera.Target - camera.Position, camera.Up),
@@ -320,11 +379,19 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
         throw std::runtime_error("Invalid render camera");
 
     std::unique_lock<std::mutex> rendering(state.RenderMutex, std::try_to_lock);
-    if (!rendering.owns_lock()) { Http::Reply(socket, 409, "Worker is busy"); return; }
+    if (!rendering.owns_lock())
+    {
+        Http::Reply(socket, 409, "Worker is busy");
+        return;
+    }
     RayTracing::CancellationToken cancellation;
     {
         std::lock_guard<std::mutex> lock(state.StatusMutex);
-        if (state.CancelledJobs.count(jobId)) { Http::Reply(socket, 409, "Job cancelled"); return; }
+        if (state.CancelledJobs.count(jobId))
+        {
+            Http::Reply(socket, 409, "Job cancelled");
+            return;
+        }
         state.CurrentJob = jobId;
         state.ActiveBackend = backend;
         state.Cancellation = RayTracing::CancellationSource{};
@@ -333,25 +400,50 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
     }
     try
     {
-        if (!state.Scenes.count(sceneKey))
+        if (!state.Scenes.count(sceneKey) ||
+            (demo == Editor::DemoId::ImportedModel && state.SceneJobs[sceneKey] != jobId))
         {
-            const auto snapshot = state.Catalog.Load(demo);
-            auto scene = Editor::BuildOfflineScene(snapshot, geometry);
-            if (!scene) throw std::runtime_error("Cannot prepare worker scene");
+            state.EditedScenes.erase(sceneKey);
+            const Arvo::Editor::SceneSnapshot snapshot = demo == Editor::DemoId::ImportedModel
+                ? state.Catalog.LoadModelFile(modelPath) : state.Catalog.Load(demo);
+            std::shared_ptr<const RayTracing::Scene> scene = Editor::BuildOfflineScene(snapshot, geometry);
+            if (!scene)
+                throw std::runtime_error("Cannot prepare worker scene");
             state.SceneHashes[sceneKey] = Protocol::SceneHash(*scene);
             state.Scenes[sceneKey] = std::move(scene);
+            state.SceneJobs[sceneKey] = jobId;
         }
-        auto scene = state.Scenes.at(sceneKey);
-        auto sceneHash = state.SceneHashes.at(sceneKey);
-        if (!materials.empty() || !motions.empty())
+        std::shared_ptr<const RayTracing::Scene> scene = state.Scenes.at(sceneKey);
+        std::uint64_t sceneHash = state.SceneHashes.at(sceneKey);
+        if (!materials.empty() || !motions.empty() || !environmentPath.empty() ||
+            scene->Environment.Image.IsValid() || scene->Environment.Intensity != environmentIntensity ||
+            scene->Environment.RotationRadians != environmentRotation)
         {
-            const auto key = Protocol::EncodeMaterials(materials) + '\n' + Protocol::EncodeInstanceMotions(motions);
-            auto& variant = state.EditedScenes[sceneKey];
+            std::filesystem::path environmentFile = std::filesystem::u8path(environmentPath);
+            if (!environmentFile.empty() && !environmentFile.is_absolute())
+            {
+                environmentFile = state.Config.ContentRoot / environmentFile;
+            }
+            std::string environmentKey = environmentPath + '\n' + Protocol::Number(environmentIntensity) + '\n' + Protocol::Number(environmentRotation);
+            if (!environmentFile.empty())
+            {
+                environmentKey += '\n' + std::to_string(std::filesystem::file_size(environmentFile));
+                environmentKey += '\n' + std::to_string(std::filesystem::last_write_time(environmentFile).time_since_epoch().count());
+            }
+            const std::string key = Protocol::EncodeMaterials(materials) + '\n' + Protocol::EncodeInstanceMotions(motions) + '\n' + environmentKey;
+            Arvo::Distributed::WorkerState::EditedVariant& variant = state.EditedScenes[sceneKey];
             if (!variant.Scene || variant.Key != key)
             {
-                auto edited = std::make_shared<RayTracing::Scene>(*scene);
+                std::shared_ptr<RayTracing::Scene> edited = std::make_shared<RayTracing::Scene>(*scene);
                 Protocol::ApplyMaterials(*edited, materials);
                 Protocol::ApplyInstanceMotions(*edited, motions);
+                edited->Environment = {};
+                edited->Environment.Intensity = environmentIntensity;
+                edited->Environment.RotationRadians = environmentRotation;
+                if (!environmentFile.empty())
+                {
+                    edited->Environment = Editor::FileResourceLoader::LoadEnvironment(environmentFile, environmentIntensity, environmentRotation);
+                }
                 variant = {key, edited, Protocol::SceneHash(*edited)};
             }
             scene = variant.Scene;
@@ -363,21 +455,21 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
                                                        settings.Reconstruction, settings.Medium,
                                                        integratorError))
             throw std::runtime_error(integratorError);
-        const auto rhi = GetBackend(state, backend);
+        const std::shared_ptr<RayTracing::IRayTracingRHI> rhi = GetBackend(state, backend);
         if (settings.Micropolygons.Enabled)
         {
             std::string key;
             for (const char* field : {"micropolygons", "full_width", "full_height", "px", "py", "pz", "tx",
-                                      "ty", "tz", "ux", "uy", "uz", "fov"})
+                                      "ty", "tz", "ux", "uy", "uz", "fov", "pixel_aspect"})
                 key += fields.at(field) + '\n';
-            auto& cache = state.DicedScene;
+            Arvo::Distributed::WorkerState::DicedVariant& cache = state.DicedScene;
             const std::string planKey =
                 settings.DicingPlan ? EncodeDicingPlan(*settings.DicingPlan) : std::string{};
             const bool reuse =
                 !planOnly && cache.Source == scene && cache.Backend == backend && cache.Key == key + planKey;
             if (!reuse)
             {
-                auto diced = rhi->PrepareMicropolygons(*scene, camera, settings, cancellation);
+                Arvo::RayTracing::MicropolygonResult diced = rhi->PrepareMicropolygons(*scene, camera, settings, cancellation);
                 if (diced.Status != RayTracing::RenderStatus::Completed)
                 {
                     if (diced.Status == RayTracing::RenderStatus::Cancelled)
@@ -396,7 +488,7 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
             }
             if (planOnly)
             {
-                const auto reply = Http::EncodeFields(
+                const std::string reply = Http::EncodeFields(
                     {{"micropolygon_wire", MicropolygonWireVersion},
                      {"scene_hash", std::to_string(sceneHash)},
                      {"dicing_plan", EncodeDicingPlan(*cache.Prepared.Plan)},
@@ -419,16 +511,18 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
             std::lock_guard<std::mutex> lock(state.StatusMutex);
             state.Status = "Rendering " + std::to_string(settings.TileX) + "," + std::to_string(settings.TileY);
         }
-        const auto start = Clock::now();
-        auto job = rhi->RenderAsync(scene, camera, settings);
+        const Clock::time_point start = Clock::now();
+        Arvo::RayTracing::RenderJob job = rhi->RenderAsync(scene, camera, settings);
         while (!job.IsReady())
         {
-            if (cancellation.IsCancellationRequested()) job.Cancel();
+            if (cancellation.IsCancellationRequested())
+                job.Cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        auto result = job.GetResult();
+        Arvo::RayTracing::RenderResult result = job.GetResult();
         RayTracing::GeometryGuideResult guides;
-        if (result.Status == RayTracing::RenderStatus::Completed && output == RenderOutput::GuidedFilm)
+        if (result.Status == RayTracing::RenderStatus::Completed &&
+            (output == RenderOutput::GuidedFilm || output == RenderOutput::Exr))
         {
             guides = rhi->CaptureGeometryGuides(*scene, camera, settings, cancellation);
             if (guides.Status != RayTracing::RenderStatus::Completed)
@@ -437,16 +531,15 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
                 result.Error = std::move(guides.Error);
             }
         }
-        const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-        const auto finish = [&](bool completed) {
-            std::lock_guard<std::mutex> lock(state.StatusMutex);
-            state.CurrentJob.clear();
-            state.Status = completed ? "Ready" : "Render stopped";
-            if (completed) ++state.CompletedTiles;
-        };
+        const std::chrono::milliseconds::rep milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
         if (result.Status == RayTracing::RenderStatus::Cancelled || cancellation.IsCancellationRequested())
-        { finish(false); Http::Reply(socket, 409, "Job cancelled"); return; }
-        if (result.Status != RayTracing::RenderStatus::Completed) throw std::runtime_error(result.Error);
+        {
+            FinishRender(state, false);
+            Http::Reply(socket, 409, "Job cancelled");
+            return;
+        }
+        if (result.Status != RayTracing::RenderStatus::Completed)
+            throw std::runtime_error(result.Error);
         if (result.Output.GetWidth() != settings.Width || result.Output.GetHeight() != settings.Height)
             throw std::runtime_error("Backend returned invalid tile dimensions");
         Http::Bytes bytes;
@@ -454,6 +547,8 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
         {
             FilmTile tile;
             tile.Film = std::move(result.Film);
+            if (output == RenderOutput::Exr)
+                tile.ReconstructedRadiance = std::move(result.ReconstructedRadiance);
             tile.Geometry = std::move(guides.Image);
             tile.FullWidth = settings.FullWidth; tile.FullHeight = settings.FullHeight;
             tile.X = settings.TileX; tile.Y = settings.TileY;
@@ -471,11 +566,16 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
             Protocol::Append32(bytes, settings.Width); Protocol::Append32(bytes, settings.Height);
             Protocol::Append64(bytes, static_cast<std::uint64_t>(milliseconds));
             Protocol::Append64(bytes, sceneHash);
-            const auto& pixels = result.Output.GetPixelsRGBA8();
+            const std::vector<uint8_t>& pixels = result.Output.GetPixelsRGBA8();
             bytes.insert(bytes.end(), pixels.begin(), pixels.end());
         }
-        if (cancellation.IsCancellationRequested()) { finish(false); Http::Reply(socket, 409, "Job cancelled"); return; }
-        finish(true);
+        if (cancellation.IsCancellationRequested())
+        {
+            FinishRender(state, false);
+            Http::Reply(socket, 409, "Job cancelled");
+            return;
+        }
+        FinishRender(state, true);
         Http::Reply(socket, 200, bytes, "application/octet-stream");
     }
     catch (...)
@@ -497,8 +597,9 @@ void Temporal(WorkerState& state, Http::Socket socket, Http::Message& request,
 {
     // The handler acquired RenderMutex before receiving the body. No persistent
     // history is kept here: the caller owns publication and supplies every input.
-    auto packet = DecodeTemporalRequest(request.Body, cancellation);
-    if (packet.Job != request.Headers.at("x-arvo-job")) throw std::runtime_error("Temporal job header mismatch");
+    Arvo::Distributed::TemporalPacket packet = DecodeTemporalRequest(request.Body, cancellation);
+    if (packet.Job != request.Headers.at("x-arvo-job"))
+        throw std::runtime_error("Temporal job header mismatch");
     Http::Bytes{}.swap(request.Body);
     const char* name = nullptr;
     using B = RayTracing::BackendType;
@@ -510,20 +611,23 @@ void Temporal(WorkerState& state, Http::Socket socket, Http::Message& request,
     case B::DXR: name = "dxr"; break;
     case B::Metal: name = "metal"; break;
     }
-    if (!name) throw std::runtime_error("Unknown temporal backend");
+    if (!name)
+        throw std::runtime_error("Unknown temporal backend");
     {
         std::lock_guard<std::mutex> lock(state.StatusMutex);
         state.ActiveBackend = name;
         state.Status = "Reconstructing complete temporal frame";
     }
-    if (cancellation.IsCancellationRequested()) throw RequestFailure(409, "Temporal job cancelled");
-    const auto rhi = GetBackend(state, name);
-    auto result = rhi->ReconstructTemporal(packet.Frame(), packet.Previous ? &*packet.Previous : nullptr,
+    if (cancellation.IsCancellationRequested())
+        throw RequestFailure(409, "Temporal job cancelled");
+    const std::shared_ptr<RayTracing::IRayTracingRHI> rhi = GetBackend(state, name);
+    Arvo::RayTracing::TemporalResult result = rhi->ReconstructTemporal(packet.Frame(), packet.Previous ? &*packet.Previous : nullptr,
                                           packet.Options, cancellation);
     if (result.Status == RayTracing::RenderStatus::Cancelled || cancellation.IsCancellationRequested())
         throw RequestFailure(409, "Temporal job cancelled");
-    if (result.Status != RayTracing::RenderStatus::Completed) throw std::runtime_error(result.Error);
-    auto bytes = EncodeTemporalResponse(packet, result, cancellation);
+    if (result.Status != RayTracing::RenderStatus::Completed)
+        throw std::runtime_error(result.Error);
+    Arvo::Distributed::Http::Bytes bytes = EncodeTemporalResponse(packet, result, cancellation);
     Http::Reply(socket, 200, bytes, "application/octet-stream",
                 [&] { return cancellation.IsCancellationRequested(); });
 }
@@ -536,7 +640,7 @@ void Handle(WorkerState& state, Http::Socket socket)
     try
     {
         constexpr size_t MaximumRenderRequestBytes = 4 * 1024 * 1024;
-        auto request = Http::ReadRequest(socket, MaximumTemporalRequestBytes,
+        Arvo::Distributed::Http::Message request = Http::ReadRequest(socket, MaximumTemporalRequestBytes,
             [&](const Http::Message& headers, size_t bytes, int& bodyTimeout) {
                 if (!state.Config.Token.empty())
                 {
@@ -546,17 +650,20 @@ void Handle(WorkerState& state, Http::Socket socket)
                 }
                 if (headers.FirstLine != "POST /temporal HTTP/1.1")
                 {
-                    if (bytes > MaximumRenderRequestBytes) throw RequestFailure(400, "Worker form exceeds limit");
+                    if (bytes > MaximumRenderRequestBytes)
+                        throw RequestFailure(400, "Worker form exceeds limit");
                     return;
                 }
                 const auto id = headers.Headers.find("x-arvo-job");
                 if (id == headers.Headers.end() || id->second.empty() || id->second.size() > 128)
                     throw RequestFailure(400, "Native upload requires a job identifier");
-                if (!nativeLock.try_lock()) throw RequestFailure(409, "Worker is busy");
+                if (!nativeLock.try_lock())
+                    throw RequestFailure(409, "Worker is busy");
                 constexpr int NativeUploadTimeoutSeconds = 600;
                 bodyTimeout = NativeUploadTimeoutSeconds;
                 std::lock_guard<std::mutex> status(state.StatusMutex);
-                if (state.CancelledJobs.count(id->second)) throw RequestFailure(409, "Native job cancelled");
+                if (state.CancelledJobs.count(id->second))
+                    throw RequestFailure(409, "Native job cancelled");
                 state.Cancellation = RayTracing::CancellationSource{};
                 nativeCancellation = state.Cancellation.GetToken();
                 state.CurrentJob = id->second;
@@ -583,7 +690,8 @@ void Handle(WorkerState& state, Http::Socket socket)
             }
             Http::Reply(socket, 200, Http::EncodeFields(fields));
         }
-        else if (request.FirstLine == "POST /render HTTP/1.1") Render(state, socket, Http::ParseFields(Http::Text(request.Body)));
+        else if (request.FirstLine == "POST /render HTTP/1.1")
+            Render(state, socket, Http::ParseFields(Http::Text(request.Body)));
         else if (request.FirstLine == "POST /micropolygon-plan HTTP/1.1")
             Render(state, socket, Http::ParseFields(Http::Text(request.Body)), true);
         else if (request.FirstLine == "POST /temporal HTTP/1.1")
@@ -593,27 +701,42 @@ void Handle(WorkerState& state, Http::Socket socket)
         }
         else if (request.FirstLine == "POST /cancel HTTP/1.1")
         {
-            const auto fields = Http::ParseFields(Http::Text(request.Body));
-            const auto& job = fields.at("job");
-            if (job.empty() || job.size() > 128) throw std::runtime_error("Invalid cancellation identifier");
+            const std::map<std::string, std::string> fields = Http::ParseFields(Http::Text(request.Body));
+            const std::string& job = fields.at("job");
+            if (job.empty() || job.size() > 128)
+                throw std::runtime_error("Invalid cancellation identifier");
             {
                 std::lock_guard<std::mutex> lock(state.StatusMutex);
-                if (state.CancelledJobs.size() > 2048) state.CancelledJobs.erase(state.CancelledJobs.begin());
+                if (state.CancelledJobs.size() > 2048)
+                    state.CancelledJobs.erase(state.CancelledJobs.begin());
                 state.CancelledJobs.insert(job);
-                if (state.CurrentJob == job) state.Cancellation.Cancel();
+                if (state.CurrentJob == job)
+                    state.Cancellation.Cancel();
             }
             Http::Reply(socket, 200, "Cancelled\n");
         }
-        else Http::Reply(socket, 404, "Unknown worker endpoint");
+        else
+            Http::Reply(socket, 404, "Unknown worker endpoint");
     }
     catch (const RequestFailure& error)
     {
-        try { Http::Reply(socket, error.Status, error.what()); } catch (...) {}
+        try
+        {
+            Http::Reply(socket, error.Status, error.what());
+        }
+        catch (...)
+        {
+        }
     }
     catch (const std::exception& error)
     {
-        try { Http::Reply(socket, nativeCancellation.IsCancellationRequested() ? 409 : 400, error.what()); }
-        catch (...) {}
+        try
+        {
+            Http::Reply(socket, nativeCancellation.IsCancellationRequested() ? 409 : 400, error.what());
+        }
+        catch (...)
+        {
+        }
     }
     if (nativeAdmitted)
     {
@@ -629,21 +752,21 @@ void Handle(WorkerState& state, Http::Socket socket)
 
 int RunWorker(const WorkerConfig& config)
 {
-    const auto stateOwner = std::make_shared<WorkerState>(config);
-    auto& state = *stateOwner;
+    const std::shared_ptr<WorkerState> stateOwner = std::make_shared<WorkerState>(config);
+    Arvo::Distributed::WorkerState& state = *stateOwner;
     GetBackend(state, config.Backend);
-    const auto listener = Http::Listen(config.BindAddress, config.Port);
+    const Arvo::Distributed::Http::Socket listener = Http::Listen(config.BindAddress, config.Port);
     std::cout << "Arvo worker ready at http://" << config.BindAddress << ':' << config.Port
               << " backend=" << config.Backend << " assets=" << config.ContentRoot.string() << std::endl;
     std::thread telemetry([stateOwner] {
-        auto& state = *stateOwner;
+        Arvo::Distributed::WorkerState& state = *stateOwner;
         GpuMeter gpu;
-        auto previousTime = Clock::now();
+        Clock::time_point previousTime = Clock::now();
         double previousCpu = CpuSeconds();
         for (;;)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            const auto now = Clock::now();
+            const Clock::time_point now = Clock::now();
             const double cpu = CpuSeconds();
             const double elapsed = std::chrono::duration<double>(now - previousTime).count();
             const double utilization = cpu < 0 || previousCpu < 0 ? -1.0 :
@@ -660,8 +783,9 @@ int RunWorker(const WorkerConfig& config)
     telemetry.detach();
     for (;;)
     {
-        const auto connection = Http::Accept(listener);
-        if (connection == Http::InvalidSocket) continue;
+        const Arvo::Distributed::Http::Socket connection = Http::Accept(listener);
+        if (connection == Http::InvalidSocket)
+            continue;
         if (state.Connections.fetch_add(1) >= 16)
         {
             --state.Connections;

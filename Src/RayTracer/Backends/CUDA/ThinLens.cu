@@ -5,7 +5,8 @@
 constexpr unsigned int LensSampleDimension = 0x4c454e53u; // "LENS" sample namespace.
 __device__ void ApplyThinLens(Ray& ray, const FrameConstants& frame, float2 variates)
 {
-    if (frame.LensRadius == 0) return;
+    if (frame.LensRadius == 0)
+        return;
     const float u = 2 * variates.x - 1, v = 2 * variates.y - 1;
     float apertureX = 0, apertureY = 0;
     if (u != 0 || v != 0)

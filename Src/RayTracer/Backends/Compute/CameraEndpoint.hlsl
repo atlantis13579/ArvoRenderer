@@ -63,7 +63,8 @@ bool CameraUnitSquare(float2 u)
 }
 float2 CameraPixelRaster(uint x, uint y, uint width, uint height, float2 jitter)
 {
-    if (x >= width || y >= height || !CameraUnitSquare(jitter)) return float2(-1, -1);
+    if (x >= width || y >= height || !CameraUnitSquare(jitter))
+        return float2(-1, -1);
     static const float MantissaRange = 16777216.0f;
     static const float RasterUpper = 1 - 1 / MantissaRange;
     // Form pixel positions in double, then repair a float rounding onto the

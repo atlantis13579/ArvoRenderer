@@ -1,3 +1,4 @@
+#include "PointGiTextures.h"
 #include "PointGiGeometry.h"
 #include "InstancingBuilder.h"
 #include <algorithm>
@@ -68,7 +69,7 @@ struct Affine
     {
         if (!instance)
             return;
-        const auto& m = instance->ObjectToWorld;
+        const std::array<float, 12>& m = instance->ObjectToWorld;
         for (uint32_t column = 0; column < 3; ++column)
             Columns[column] = {m[column], m[column + 4], m[column + 8]};
         Offset = {m[3], m[7], m[11]};
@@ -88,7 +89,7 @@ struct Affine
             largestRow =
                 std::max(largestRow, std::abs(Cofactors[0].Axis(row)) + std::abs(Cofactors[1].Axis(row)) +
                                          std::abs(Cofactors[2].Axis(row)));
-        for (const auto& column : Cofactors)
+        for (const Arvo::RayTracing::DxrPointGi::Wide& column : Cofactors)
             largestColumn =
                 std::max(largestColumn, std::abs(column.X) + std::abs(column.Y) + std::abs(column.Z));
         return std::sqrt(largestRow * largestColumn);
@@ -106,7 +107,7 @@ class CacheBuilder
     {
         if (!AddGeometry(SceneData, Affine(nullptr)))
             return false;
-        for (const auto& instance : SceneData.Instances)
+        for (const Arvo::RayTracing::GeometryInstance& instance : SceneData.Instances)
             if (!AddGeometry(*SceneData.Geometries[instance.GeometryIndex], Affine(&instance)))
                 return false;
         Cache.Indices.resize(Cache.Surfaces.size());
@@ -153,6 +154,13 @@ class CacheBuilder
             Error = "DXR Point GI surface has nonrepresentable attributes";
             return false;
         }
+        surface.Area *= SurfaceOpacity(SceneData, SceneData.Materials[surface.Material],
+                                        {surface.TexCoord[0], surface.TexCoord[1]});
+        if (!(surface.Area > 0))
+        {
+            return true;
+        }
+        surface.RadiusSquared = surface.Area / Pi;
         Cache.Surfaces.push_back(surface);
         return true;
     }
@@ -180,39 +188,60 @@ class CacheBuilder
         const uint32_t count = uint32_t(divisions);
         const Wide geometric = Direction(cross) * transform.Sign;
         uint32_t patchIndex = 0;
-        const auto patch = [&](double baryB, double baryC) {
-            if (!Tick())
-                return false;
-            double baryA = 1 - baryB - baryC;
-            Surface surface{};
-            surface.Position = Pack(worldA + edgeB * baryB + edgeC * baryC);
-            surface.Geometry = Pack(geometric);
-            Wide normal = geometric;
-            if (triangle.SmoothNormals)
-                normal =
-                    transform.Normal(WideOf(triangle.Normal0) * baryA + WideOf(triangle.Normal1) * baryB +
-                                     WideOf(triangle.Normal2) * baryC);
-            if (!(Magnitude(normal) > 0))
-                normal = geometric;
-            if (DotWide(normal, geometric) < 0)
-                normal = normal * -1;
-            surface.Shading = Pack(normal);
-            surface.Color = Pack(WideOf(triangle.Color0) * baryA + WideOf(triangle.Color1) * baryB +
-                                 WideOf(triangle.Color2) * baryC);
-            surface.TexCoord[0] =
-                float(double(triangle.TexCoord0.X) * baryA + double(triangle.TexCoord1.X) * baryB +
-                      double(triangle.TexCoord2.X) * baryC);
-            surface.TexCoord[1] =
-                float(double(triangle.TexCoord0.Y) * baryA + double(triangle.TexCoord1.Y) * baryB +
-                      double(triangle.TexCoord2.Y) * baryC);
-            surface.HasTexCoord = 1;
-            surface.Material = triangle.MaterialIndex;
-            surface.Primitive = uint32_t(Primitive);
-            surface.Patch = patchIndex++;
-            surface.Area = area / (divisions * divisions);
-            surface.RadiusSquared = surface.Area / Pi;
-            return Emit(surface);
+        struct PatchCallable
+        {
+            CacheBuilder& owner;
+            const Wide& worldA;
+            const Wide& edgeB;
+            const Wide& edgeC;
+            const Wide& geometric;
+            const Triangle& triangle;
+            const Affine& transform;
+            uint32_t& patchIndex;
+            const double& area;
+            double& divisions;
+
+            bool operator()(double baryB, double baryC) const
+            {
+                if (!owner.Tick())
+                    return false;
+                double baryA = 1 - baryB - baryC;
+                Surface surface{};
+                surface.Position = Pack(worldA + edgeB * baryB + edgeC * baryC);
+                surface.Geometry = Pack(geometric);
+                Wide normal = geometric;
+                if (triangle.SmoothNormals)
+                    normal =
+                        transform.Normal(WideOf(triangle.Normal0) * baryA + WideOf(triangle.Normal1) * baryB +
+                                         WideOf(triangle.Normal2) * baryC);
+                if (!(Magnitude(normal) > 0))
+                    normal = geometric;
+                if (DotWide(normal, geometric) < 0)
+                    normal = normal * -1;
+                surface.Shading = Pack(normal);
+                surface.Color = Pack(WideOf(triangle.Color0) * baryA + WideOf(triangle.Color1) * baryB +
+                                     WideOf(triangle.Color2) * baryC);
+                surface.TexCoord[0] =
+                    float(double(triangle.TexCoord0.X) * baryA + double(triangle.TexCoord1.X) * baryB +
+                          double(triangle.TexCoord2.X) * baryC);
+                surface.TexCoord[1] =
+                    float(double(triangle.TexCoord0.Y) * baryA + double(triangle.TexCoord1.Y) * baryB +
+                          double(triangle.TexCoord2.Y) * baryC);
+                if (owner.SceneData.Materials[triangle.MaterialIndex].NormalTextureIndex != InvalidRayTextureIndex)
+                {
+                    surface.Shading = Pack(transform.Normal(WideOf(TriangleTextureNormal(owner.SceneData, triangle,
+                        {surface.TexCoord[0], surface.TexCoord[1]}, float(baryA), float(baryB), float(baryC)))));
+                }
+                surface.HasTexCoord = 1;
+                surface.Material = triangle.MaterialIndex;
+                surface.Primitive = uint32_t(owner.Primitive);
+                surface.Patch = patchIndex++;
+                surface.Area = area / (divisions * divisions);
+                surface.RadiusSquared = surface.Area / Pi;
+                return owner.Emit(surface);
+            }
         };
+        const PatchCallable patch{*this, worldA, edgeB, edgeC, geometric, triangle, transform, patchIndex, area, divisions};
         for (uint32_t row = 0; row < count; ++row)
             for (uint32_t column = 0; column < count - row; ++column)
             {
@@ -251,6 +280,12 @@ class CacheBuilder
             Surface surface{};
             surface.Position = Pack(transform.Point(WideOf(sphere.Center) + direction * sphere.Radius));
             surface.Geometry = surface.Shading = Pack(transform.Normal(direction));
+            const Float3 localNormal{float(direction.X), float(direction.Y), float(direction.Z)};
+            const Float2 uv = SphereTextureCoordinates(localNormal);
+            surface.TexCoord[0] = uv.X;
+            surface.TexCoord[1] = uv.Y;
+            surface.HasTexCoord = 1;
+            surface.Shading = Pack(transform.Normal(WideOf(SphereTextureNormal(SceneData, sphere, uv, localNormal))));
             surface.Color = {1, 1, 1};
             surface.Material = sphere.MaterialIndex;
             surface.Primitive = uint32_t(Primitive);
@@ -264,7 +299,7 @@ class CacheBuilder
     }
     bool AddGeometry(const SceneGeometry& geometry, const Affine& transform)
     {
-        for (const auto& triangle : geometry.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
         {
             if (!Tick())
                 return false;
@@ -277,7 +312,7 @@ class CacheBuilder
                 return false;
             ++Primitive;
         }
-        for (const auto& sphere : geometry.Spheres)
+        for (const Arvo::RayTracing::Sphere& sphere : geometry.Spheres)
         {
             if (Primitive >= Invalid || sphere.MaterialIndex >= SceneData.Materials.size())
             {
@@ -304,7 +339,7 @@ class CacheBuilder
         {
             if (!Tick())
                 return Invalid;
-            const auto& surface = Cache.Surfaces[Cache.Indices[cursor]];
+            const Arvo::RayTracing::DxrPointGi::Surface& surface = Cache.Surfaces[Cache.Indices[cursor]];
             const Wide center = WideOf(surface.Position);
             const double radius = std::sqrt(surface.RadiusSquared);
             for (uint32_t axis = 0; axis < 3; ++axis)

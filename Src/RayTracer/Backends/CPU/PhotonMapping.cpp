@@ -1,8 +1,10 @@
+#include "RayTracer/Backends/CPU/EnvironmentMap.h"
 #include "RayTracer/Backends/CPU/PhotonMapping.h"
 #include "RayTracer/Backends/CPU/EmitterEndpoint.h"
 #include "RayTracer/Backends/CPU/PointKdTree.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
+#include "RayTracer/Backends/CPU/InteriorAbsorption.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -147,7 +149,7 @@ Endpoint Trace(const Transport& transport, const Ray& ray)
         endpoint.Position = ray.Origin + ray.Direction * endpoint.Hit.Distance;
     for (uint32_t source = 0; source < transport.Emitters.Sources.size(); ++source)
     {
-        const auto& emitter = transport.Emitters.Sources[source];
+        const Arvo::RayTracing::PackedEmitter& emitter = transport.Emitters.Sources[source];
         if (endpoint.Surface ? emitter.Primitive == endpoint.Hit.PrimitiveIndex
                              : emitter.Kind == EmitterKind::Environment)
         {
@@ -157,10 +159,14 @@ Endpoint Trace(const Transport& transport, const Ray& ray)
     }
     return endpoint;
 }
-Float3 Emission(const PackedEmitter& source, Float3 direction)
+Float3 Emission(const EnvironmentDistribution* environment, const PackedEmitter& source, Float3 direction)
 {
     if (source.Kind == EmitterKind::Environment)
     {
+        if (environment && environment->Light.Image.IsValid())
+        {
+            return EnvironmentRadiance(environment->Light, -direction);
+        }
         const float vertical = (1 - direction.Y) / 2;
         return source.BackgroundBottom * (1 - vertical) + source.BackgroundTop * vertical;
     }
@@ -199,11 +205,11 @@ PhotonClass ClassifyPhoton(uint32_t depth, bool deltaPrefix)
 }
 void EmitPath(const Transport& transport, uint32_t path, PhotonBundle& stored)
 {
-    const auto& settings = transport.Settings;
-    auto options = settings.Photons;
+    const Arvo::RayTracing::RenderSettings& settings = transport.Settings;
+    Arvo::RayTracing::PhotonMappingOptions options = settings.Photons;
     options.Seed ^= settings.SamplingSeed;
-    const auto light =
-        SampleEmitterEndpoint(transport.Emitters, PhotonUniform(options, path, EmissionSourceOffset),
+    const Arvo::RayTracing::Cpu::EmitterEndpoint light =
+        SampleEmitterEndpoint(transport.SceneData, transport.Emitters, PhotonUniform(options, path, EmissionSourceOffset),
                               PhotonPair(options, path, EmissionPositionOffset),
                               PhotonPair(options, path, EmissionDirectionOffset));
     if (!(light.Emission.Flags & EmissionValid))
@@ -225,7 +231,7 @@ void EmitPath(const Transport& transport, uint32_t path, PhotonBundle& stored)
         if (!Positive(flux))
             return;
         transport.Statistics.ReflectionRays.fetch_add(1, std::memory_order_relaxed);
-        const auto endpoint = Trace(transport, ray);
+        const Arvo::RayTracing::Cpu::Endpoint endpoint = Trace(transport, ray);
         const uint32_t dimension = EmissionDimensions + depth * ScatteringDimensions;
         if (endpoint.Surface && endpoint.Hit.MaterialIndex >= transport.SceneData.Materials.size())
         {
@@ -233,23 +239,26 @@ void EmitPath(const Transport& transport, uint32_t path, PhotonBundle& stored)
             return;
         }
         if (depth == 0 && endpoint.Surface && !endpoint.Hit.FrontFace &&
-            transport.SceneData.Materials[endpoint.Hit.MaterialIndex].SubsurfaceMeanFreePath > 0)
+            HasMaterialInterior(transport.SceneData.Materials[endpoint.Hit.MaterialIndex]))
             interiorMaterial = endpoint.Hit.MaterialIndex;
         if (interiorMaterial != InvalidRayPrimitiveIndex)
         {
-            const auto& interior = transport.SceneData.Materials[interiorMaterial];
+            const Arvo::RayTracing::Material& interior = transport.SceneData.Materials[interiorMaterial];
             const float boundary = endpoint.Surface || endpoint.Source != InvalidEmitterIndex
                 ? std::sqrt(LengthSquared(endpoint.Position - ray.Origin)) : ray.MaxDistance;
-            const auto flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
-                interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction, boundary,
-                PhotonUniform(options, path, dimension + InteriorFlightOffset));
-            if (flight.Scattered)
+            Arvo::RayTracing::Cpu::SubsurfaceFlight flight;
+            if (interior.SubsurfaceMeanFreePath > 0)
             {
-                const Float3 position = ray.Origin + ray.Direction * flight.Distance;
-                stored.Values[stored.Count++] = {position, -ray.Direction, flux, {}, depth,
-                                                 ClassifyPhoton(depth, deltaPrefix), interiorMaterial, true};
+                flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
+                    interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction, boundary,
+                    PhotonUniform(options, path, dimension + InteriorFlightOffset));
+            }
+            else
+            {
+                flight.Distance = boundary;
             }
             flux = Multiply(flux, flight.Weight);
+            flux = Multiply(flux, InteriorTransmittance(interior.InteriorAbsorption, flight.Distance));
             if (!Valid(flux))
             {
                 stored.Invalid = true;
@@ -259,8 +268,15 @@ void EmitPath(const Transport& transport, uint32_t path, PhotonBundle& stored)
                 return;
             if (flight.Scattered)
             {
-                if (depth == settings.MaxReflectionBounces) return;
-                const auto phase = SampleSubsurfaceDirection(ray.Direction, interior.SubsurfaceAnisotropy,
+                const Float3 position = ray.Origin + ray.Direction * flight.Distance;
+                stored.Values[stored.Count++] = {position, -ray.Direction, flux, {}, depth,
+                                                 ClassifyPhoton(depth, deltaPrefix), interiorMaterial, true};
+            }
+            if (flight.Scattered)
+            {
+                if (depth == settings.MaxReflectionBounces)
+                    return;
+                const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, interior.SubsurfaceAnisotropy,
                     PhotonPair(options, path, dimension), settings.Transport.ImportanceSampling);
                 if (!(phase.Pdf > 0) || !std::isfinite(phase.Weight))
                 {
@@ -283,7 +299,7 @@ void EmitPath(const Transport& transport, uint32_t path, PhotonBundle& stored)
         }
         if (!endpoint.Surface)
             return;
-        const auto& hit = endpoint.Hit;
+        const Arvo::RayTracing::Cpu::SurfaceHit& hit = endpoint.Hit;
         if (!Finite(endpoint.Position))
         {
             stored.Invalid = true;
@@ -294,7 +310,7 @@ void EmitPath(const Transport& transport, uint32_t path, PhotonBundle& stored)
             material.Model == MaterialModel::Legacy ? std::clamp(material.Reflectivity, 0.0f, 1.0f) : 0;
         if (material.Model == MaterialModel::Legacy)
             material.Model = MaterialModel::Diffuse;
-        const SurfaceBsdf bsdf(material, hit, -ray.Direction, SurfaceColor(transport.SceneData, hit),
+        const SurfaceBsdf bsdf(transport.SceneData, material, hit, -ray.Direction, SurfaceColor(transport.SceneData, hit),
                                TransportMode::Importance);
         if (!bsdf.IsDelta() && mirror < 1)
         {
@@ -328,7 +344,7 @@ void EmitPath(const Transport& transport, uint32_t path, PhotonBundle& stored)
         }
         ray.Origin = bsdf.Offset(endpoint.Position, scatter.Direction);
         ray.Direction = scatter.Direction;
-        if (material.SubsurfaceMeanFreePath > 0 && (scatter.Event & ScatteringTransmission) != 0)
+        if (HasMaterialInterior(material) && (scatter.Event & ScatteringTransmission) != 0)
             interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex;
     }
 }
@@ -340,7 +356,7 @@ bool Visible(const Transport& transport, Ray ray)
     transport.Statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
     float closest = ray.MaxDistance;
     if (!blocked)
-        for (const auto& emitter : transport.Emitters.Sources)
+        for (const Arvo::RayTracing::PackedEmitter& emitter : transport.Emitters.Sources)
             if (RectangleHit(emitter, ray, closest))
             {
                 blocked = true;
@@ -351,10 +367,10 @@ bool Visible(const Transport& transport, Ray ray)
 Float3 Direct(const Transport& transport, const SampleContext& samples, uint32_t dimension, Float3 point,
               const SurfaceBsdf& bsdf, const SurfaceHit* subsurfaceBoundary = nullptr)
 {
-    const auto light = SampleEmitterEndpoint(
+    const Arvo::RayTracing::Cpu::EmitterEndpoint light = SampleEmitterEndpoint(transport.SceneData,
         transport.Emitters, Sample2D(samples, dimension ^ SourceDimension).X,
         Sample2D(samples, dimension ^ PointDimension), Sample2D(samples, dimension ^ DirectionDimension));
-    const auto& emitted = light.Emission;
+    const Arvo::RayTracing::Cpu::EmissionSample& emitted = light.Emission;
     if (!(emitted.Flags & EmissionValid))
         return {};
     const bool infinite = (emitted.Flags & EmissionInfinite) != 0,
@@ -383,9 +399,9 @@ Float3 Direct(const Transport& transport, const SampleContext& samples, uint32_t
         double(light.SelectionProbability) * (infinite ? emitted.DirectionPdf : emitted.PositionPdf);
     if (!(density > 0))
         return {};
-    const auto scattering = bsdf.Evaluate(incoming, transport.Settings.Transport.ImportanceSampling);
+    const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering = bsdf.Evaluate(incoming, transport.Settings.Transport.ImportanceSampling);
     Float3 value =
-        Multiply(scattering.Value, Emission(transport.Emitters.Sources[light.EmitterIndex], -incoming)) *
+        Multiply(scattering.Value, (IsSurfaceEmitter(transport.Emitters.Sources[light.EmitterIndex]) ? emitted.Value : Emission(transport.Emitters.Environment.get(), transport.Emitters.Sources[light.EmitterIndex], -incoming))) *
         float(double(bsdf.Cosine(incoming)) * geometry / density);
     if (transmitted && subsurfaceBoundary->FrontFace && deltaPosition)
         value = value * std::exp(-std::sqrt(LengthSquared(emitted.Origin - point)) /
@@ -411,7 +427,7 @@ Float3 Gather(const Transport& transport, const PointKdTree& index, const std::v
 {
     if (photons.empty())
         return {};
-    const auto& settings = transport.Settings;
+    const Arvo::RayTracing::RenderSettings& settings = transport.Settings;
     const double radiusSquared = radius * radius,
                  normalization = 2 / (KernelPi * radiusSquared * settings.Photons.PhotonPaths);
     double red = 0, green = 0, blue = 0;
@@ -427,7 +443,7 @@ Float3 Gather(const Transport& transport, const PointKdTree& index, const std::v
             return;
         if (photon.Kind == PhotonClass::Indirect && !settings.Photons.Indirect)
             return;
-        const auto& hit = endpoint.Hit;
+        const Arvo::RayTracing::Cpu::SurfaceHit& hit = endpoint.Hit;
         if (transport.SceneData.Materials[hit.MaterialIndex].SubsurfaceMeanFreePath > 0 &&
             (hit.FrontFace ? Dot(photon.Incoming, hit.GeometricNormal) <= 0
                            : Dot(photon.Incoming, hit.GeometricNormal) >= 0))
@@ -443,7 +459,7 @@ Float3 Gather(const Transport& transport, const PointKdTree& index, const std::v
         const double projected = std::abs(Dot(hit.GeometricNormal, photon.Incoming));
         if (!(projected > 0))
             return;
-        const auto scattering = bsdf.Evaluate(photon.Incoming, settings.Transport.ImportanceSampling);
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering = bsdf.Evaluate(photon.Incoming, settings.Transport.ImportanceSampling);
         const double weight =
             normalization * (1 - distanceSquared / radiusSquared) * bsdf.Cosine(photon.Incoming) / projected;
         red += double(photon.Flux.X) * scattering.Value.X * weight;
@@ -458,8 +474,8 @@ Float3 GatherVolume(const Transport& transport, const PointKdTree& index,
 {
     if (photons.empty() || !(radius > 0))
         return {};
-    const auto& settings = transport.Settings;
-    const auto& material = transport.SceneData.Materials[materialIndex];
+    const Arvo::RayTracing::RenderSettings& settings = transport.Settings;
+    const Arvo::RayTracing::Material& material = transport.SceneData.Materials[materialIndex];
     const double radiusSquared = radius * radius;
     // Collision photons have density sigma_t * incident radiance. The camera
     // free-flight sample already applies scattering albedo, so divide the
@@ -502,7 +518,7 @@ Float3 GatherVolume(const Transport& transport, const PointKdTree& index,
 Float3 CameraPath(const Transport& transport, const PointKdTree& index, const std::vector<Photon>& photons,
                   double radius, Ray ray, const SampleContext& samples)
 {
-    const auto& settings = transport.Settings;
+    const Arvo::RayTracing::RenderSettings& settings = transport.Settings;
     Float3 result, throughput(1, 1, 1);
     float etaScale = 1;
     uint32_t interiorMaterial = InvalidRayPrimitiveIndex;
@@ -516,24 +532,35 @@ Float3 CameraPath(const Transport& transport, const PointKdTree& index, const st
             break;
         (depth == 0 ? transport.Statistics.PrimaryRays : transport.Statistics.ReflectionRays)
             .fetch_add(1, std::memory_order_relaxed);
-        const auto endpoint = Trace(transport, ray);
+        const Arvo::RayTracing::Cpu::Endpoint endpoint = Trace(transport, ray);
         if (endpoint.Surface && endpoint.Hit.MaterialIndex >= transport.SceneData.Materials.size())
             return {std::numeric_limits<float>::quiet_NaN(), 0, 0};
         if (depth == 0 && endpoint.Surface && !endpoint.Hit.FrontFace &&
-            transport.SceneData.Materials[endpoint.Hit.MaterialIndex].SubsurfaceMeanFreePath > 0)
+            HasMaterialInterior(transport.SceneData.Materials[endpoint.Hit.MaterialIndex]))
             interiorMaterial = endpoint.Hit.MaterialIndex;
         if (interiorMaterial != InvalidRayPrimitiveIndex)
         {
-            const auto& interior = transport.SceneData.Materials[interiorMaterial];
+            const Arvo::RayTracing::Material& interior = transport.SceneData.Materials[interiorMaterial];
             const float boundary = endpoint.Surface || endpoint.Source != InvalidEmitterIndex
                 ? std::sqrt(LengthSquared(endpoint.Position - ray.Origin)) : ray.MaxDistance;
             const uint32_t dimension = CameraDomain ^ (depth * BounceSeedMultiplier);
-            const auto flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
-                interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction, boundary,
-                Sample2D(samples, dimension ^ SurfaceDimension).X);
+            Arvo::RayTracing::Cpu::SubsurfaceFlight flight;
+            if (interior.SubsurfaceMeanFreePath > 0)
+            {
+                flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
+                    interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction, boundary,
+                    Sample2D(samples, dimension ^ SurfaceDimension).X);
+            }
+            else
+            {
+                flight.Distance = boundary;
+            }
             throughput = Multiply(throughput, flight.Weight);
-            if (!Valid(throughput)) return {std::numeric_limits<float>::quiet_NaN(), 0, 0};
-            if (!Positive(throughput)) break;
+            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, flight.Distance));
+            if (!Valid(throughput))
+                return {std::numeric_limits<float>::quiet_NaN(), 0, 0};
+            if (!Positive(throughput))
+                break;
             if (flight.Scattered)
             {
                 if (depth > settings.MaxReflectionBounces)
@@ -546,17 +573,17 @@ Float3 CameraPath(const Transport& transport, const PointKdTree& index, const st
         }
         if (endpoint.Source != InvalidEmitterIndex)
             result = result + Multiply(throughput,
-                                       Emission(transport.Emitters.Sources[endpoint.Source], -ray.Direction));
+                                       (IsSurfaceEmitter(transport.Emitters.Sources[endpoint.Source]) ? EmitterHitValue(transport.SceneData, transport.Emitters.Sources[endpoint.Source], endpoint.Hit.TexCoord, endpoint.Hit.HasTexCoord) : Emission(transport.Emitters.Environment.get(), transport.Emitters.Sources[endpoint.Source], -ray.Direction)));
         if (!endpoint.Surface || depth > settings.MaxReflectionBounces)
             break;
-        const auto& hit = endpoint.Hit;
+        const Arvo::RayTracing::Cpu::SurfaceHit& hit = endpoint.Hit;
         Material material = transport.SceneData.Materials[hit.MaterialIndex];
         const bool legacy = material.Model == MaterialModel::Legacy;
         const float mirror = legacy ? std::clamp(material.Reflectivity, 0.0f, 1.0f) : 0;
         if (legacy)
             material.Model = MaterialModel::Diffuse;
-        const SurfaceBsdf bsdf(material, hit, -ray.Direction, SurfaceColor(transport.SceneData, hit));
-        const bool subsurfaceTransmission = material.SubsurfaceMeanFreePath > 0 && !bsdf.IsDelta();
+        const SurfaceBsdf bsdf(transport.SceneData, material, hit, -ray.Direction, SurfaceColor(transport.SceneData, hit));
+        const bool subsurfaceTransmission = HasMaterialInterior(material) && !bsdf.IsDelta();
         const uint32_t dimension = CameraDomain ^ (depth * BounceSeedMultiplier);
         if (!bsdf.IsDelta() && mirror < 1)
         {
@@ -595,7 +622,7 @@ Float3 CameraPath(const Transport& transport, const PointKdTree& index, const st
         }
         ray.Origin = bsdf.Offset(endpoint.Position, scatter.Direction);
         ray.Direction = scatter.Direction;
-        if (material.SubsurfaceMeanFreePath > 0 && (scatter.Event & ScatteringTransmission) != 0)
+        if (HasMaterialInterior(material) && (scatter.Event & ScatteringTransmission) != 0)
             interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex;
     }
     return result;
@@ -605,10 +632,8 @@ Float3 CameraPath(const Transport& transport, const PointKdTree& index, const st
 bool RenderPhotonFrame(const Scene& scene, const SceneAccelerator& accelerator, const CameraFrame& camera,
                        const RenderSettings& settings, LinearFilm& film, AtomicStatistics& statistics,
                        const CancellationProbe& cancellation, const PhotonDispatcher& dispatch,
-                       std::string& error, PhotonMappingDiagnostics* diagnostics)
+                       std::string& error)
 {
-    if (diagnostics)
-        *diagnostics = {};
     if (!ValidateTileSettings(settings, error))
         return false;
     if (settings.MaxReflectionBounces > PhotonMaximumReflections || settings.Adaptive.Enabled ||
@@ -619,8 +644,8 @@ bool RenderPhotonFrame(const Scene& scene, const SceneAccelerator& accelerator, 
                 "visibility.";
         return false;
     }
-    const auto emitters = PrepareEmitters(scene);
-    for (const auto& emitter : emitters.Sources)
+    const Arvo::RayTracing::PreparedEmissionScene emitters = PrepareEmitters(scene);
+    for (const Arvo::RayTracing::PackedEmitter& emitter : emitters.Sources)
         if (!(emitter.Flags & EmitterCastsShadows))
         {
             error = "Photon mapping requires shadows on every emitter.";
@@ -634,8 +659,6 @@ bool RenderPhotonFrame(const Scene& scene, const SceneAccelerator& accelerator, 
         error = "Photon domain radius must be finite and nonnegative.";
         return false;
     }
-    if (diagnostics)
-        diagnostics->Radius = radius;
     std::vector<Photon> photons;
     std::vector<PhotonBundle> batch(PhotonBatch);
     for (uint32_t first = 0; first < settings.Photons.PhotonPaths; first += PhotonBatch)
@@ -659,25 +682,14 @@ bool RenderPhotonFrame(const Scene& scene, const SceneAccelerator& accelerator, 
             }
             for (uint32_t entry = 0; entry < batch[lane].Count; ++entry)
             {
-                const auto& photon = batch[lane].Values[entry];
+                const Arvo::RayTracing::Cpu::Photon& photon = batch[lane].Values[entry];
                 photons.push_back(photon);
-                if (diagnostics)
-                {
-                    if (photon.Kind == PhotonClass::Direct)
-                        ++diagnostics->DirectPhotons;
-                    if (photon.Kind == PhotonClass::Caustic)
-                        ++diagnostics->CausticPhotons;
-                    if (photon.Kind == PhotonClass::Indirect)
-                        ++diagnostics->IndirectPhotons;
-                }
             }
         }
-        if (diagnostics)
-            diagnostics->EmittedPaths += count;
     }
     std::vector<Float3> positions;
     positions.reserve(photons.size());
-    for (const auto& photon : photons)
+    for (const Arvo::RayTracing::Cpu::Photon& photon : photons)
         positions.push_back(photon.Position);
     const PointKdTree index(std::move(positions), cancellation);
     if (index.WasCancelled() || transport.Stopped())
@@ -686,12 +698,12 @@ bool RenderPhotonFrame(const Scene& scene, const SceneAccelerator& accelerator, 
     std::atomic<bool> invalid{false};
     dispatch(settings.Width * settings.Height, [&](uint32_t pixel) {
         const uint32_t x = pixel % settings.Width, y = pixel / settings.Width;
-        auto& target = film.Pixels[pixel];
+        Arvo::RayTracing::FilmPixel& target = film.Pixels[pixel];
         for (uint32_t sample = 0; sample < settings.SamplesPerPixel; ++sample)
         {
             if (transport.Stopped() || invalid.load(std::memory_order_relaxed))
                 return;
-            const auto sequence = MakeSampleContext(settings, x, y, sample);
+            const Arvo::RayTracing::Cpu::SampleContext sequence = MakeSampleContext(settings, x, y, sample);
             Ray ray = MakeCameraRay(camera, settings, sequence);
             if (camera.Lens.Radius > 0)
                 ApplyThinLens(ray, camera, Sample2D(sequence, LensSampleDimension));

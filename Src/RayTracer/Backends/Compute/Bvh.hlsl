@@ -17,7 +17,8 @@ PackedBvhNode LoadBvhNode(uint index, uint byteOffset)
 
 bool IntersectBvh(RayData ray, GeometryRange geometry, bool anyHit, inout HitData hit, inout uint2 primitiveTests)
 {
-    if (geometry.NodeCount == 0) return false;
+    if (geometry.NodeCount == 0)
+        return false;
     bool found = false;
     uint nodeIndex = 0;
     [loop] while (nodeIndex < geometry.NodeCount)
@@ -48,7 +49,8 @@ bool IntersectBvh(RayData ray, GeometryRange geometry, bool anyHit, inout HitDat
             if (primitiveHit)
             {
                 found = true;
-                if (anyHit) return true;
+                if (anyHit)
+                    return true;
             }
         }
         ++nodeIndex;

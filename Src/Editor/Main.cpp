@@ -5,7 +5,9 @@
 #include "Editor/RenderPanel.h"
 #include "Editor/Imgui.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <stdexcept>
@@ -14,6 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
+#include <commdlg.h>
 #include <windowsx.h>
 #include <shellapi.h>
 
@@ -29,7 +32,7 @@ constexpr int EditorPanelGap = 10;
 constexpr int EditorViewportMargin = 10;
 std::unique_ptr<EditorCore> CreateEditor()
 {
-    auto editor = std::make_unique<EditorCore>(Arvo::Core::ContentRoot());
+    std::unique_ptr<EditorCore> editor = std::make_unique<EditorCore>(Arvo::Core::ContentRoot());
     Arvo::Editor::RegisterModuleAdapters(*editor);
     editor->SetPickHandler(Arvo::Editor::CreatePickHandler());
     editor->RequestRender();
@@ -54,6 +57,7 @@ struct WindowState
     int MouseWheel = 0;
     unsigned char MouseButtons = 0;
     bool CameraRotateCapture = false;
+    bool ModelOrbitCapture = false;
     bool DrawingFrame = false;
     bool ClosePending = false;
     bool Closing = false;
@@ -172,14 +176,42 @@ Rect EditorViewportBounds(const WindowState& state)
 void DrawEditorImgui(WindowState& state)
 {
     state.Panel.Draw(*state.Editor, state.ClientHeight);
-    if (imguiTextFocused()) state.Editor->ClearCameraInput();
+    if (imguiTextFocused())
+        state.Editor->ClearCameraInput();
+}
+
+std::string ChooseModelFile(HWND owner)
+{
+    std::array<wchar_t, 32768> path{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = L"OBJ and PLY meshes\0*.obj;*.ply\0OBJ meshes\0*.obj\0PLY meshes\0*.ply\0\0";
+    dialog.lpstrFile = path.data();
+    dialog.nMaxFile = static_cast<DWORD>(path.size());
+    dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&dialog))
+    {
+        if (CommDlgExtendedError() != 0)
+            throw std::runtime_error("Could not open the model file picker");
+        return {};
+    }
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, path.data(), -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0)
+        throw std::runtime_error("Could not encode the selected model path");
+    std::string result(static_cast<std::size_t>(bytes), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, path.data(), -1, result.data(), bytes, nullptr, nullptr) <= 0)
+        throw std::runtime_error("Could not encode the selected model path");
+    result.pop_back();
+    return result;
 }
 
 bool DrawEditorFrame(WindowState& state)
 {
     // Native swapchain operations can synchronously dispatch window messages.
     // Never replace a presenter or begin another frame while one is recording.
-    if (state.DrawingFrame) return true;
+    if (state.DrawingFrame)
+        return true;
     state.DrawingFrame = true;
     struct FrameGuard
     {
@@ -194,17 +226,23 @@ bool DrawEditorFrame(WindowState& state)
             }
         }
     } guard{state};
-    const auto resetFailedPresenter = [&state](const std::string& message)
+    struct ResetFailedPresenterCallable
     {
-        state.PresentationError = message;
-        state.PresentationSelection.clear();
-        if (state.Presenter != nullptr)
+        WindowState& state;
+
+        bool operator()(const std::string& message) const
         {
-            state.Presenter->Shutdown();
-            state.Presenter.reset();
+            state.PresentationError = message;
+            state.PresentationSelection.clear();
+            if (state.Presenter != nullptr)
+            {
+                state.Presenter->Shutdown();
+                state.Presenter.reset();
+            }
+            return false;
         }
-        return false;
     };
+    const ResetFailedPresenterCallable resetFailedPresenter{state};
     if (!EnsurePresentationBackend(state) || state.Presenter == nullptr ||
         !state.Presenter->IsInitialized())
     {
@@ -237,6 +275,7 @@ bool DrawEditorFrame(WindowState& state)
         state.MouseWheel);
     state.MouseWheel = 0;
     DrawEditorImgui(state);
+    Arvo::Editor::DrawPreviewFrameRate(*state.Editor, viewport, state.ClientHeight);
     imguiEndFrame();
     state.Presenter->DrawImgui();
     if (!state.Presenter->EndFrame())
@@ -248,7 +287,8 @@ bool DrawEditorFrame(WindowState& state)
 
 void RenderEditorWindow(WindowState& state)
 {
-    if (state.Closing || IsIconic(static_cast<HWND>(state.NativeWindow))) return;
+    if (state.Closing || IsIconic(static_cast<HWND>(state.NativeWindow)))
+        return;
     (void)DrawEditorFrame(state);
 }
 
@@ -267,10 +307,10 @@ void ResizeEditor(WindowState& state, int width, int height)
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    auto* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    WindowState* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE)
     {
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        const CREATESTRUCTW* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
         state = static_cast<WindowState*>(create->lpCreateParams);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
     }
@@ -288,6 +328,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         state->ClientWidth = std::max<LONG>(client.right - client.left, 1);
         state->ClientHeight = std::max<LONG>(client.bottom - client.top, 1);
         state->NativeWindow = window;
+        state->Panel.SetModelFilePicker([window] { return ChooseModelFile(window); });
         if (!EnsurePresentationBackend(*state))
         {
             MessageBoxA(
@@ -310,7 +351,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_DPICHANGED:
     {
-        const auto* bounds = reinterpret_cast<const RECT*>(lParam);
+        const RECT* bounds = reinterpret_cast<const RECT*>(lParam);
         SetWindowPos(window, nullptr, bounds->left, bounds->top,
                      bounds->right - bounds->left, bounds->bottom - bounds->top,
                      SWP_NOACTIVATE | SWP_NOZORDER);
@@ -318,7 +359,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     }
     case WM_TIMER:
     {
-        const auto now = std::chrono::steady_clock::now();
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         const float delta = std::chrono::duration<float>(now - state->LastTick).count();
         state->LastTick = now;
         state->Editor->Tick(std::min(delta, 0.1f));
@@ -331,7 +372,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         state->Editor->HandleCameraPointer(
             static_cast<float>(state->MouseX),
             static_cast<float>(state->MouseY),
-            state->CameraRotateCapture && (wParam & MK_RBUTTON) != 0);
+            (state->CameraRotateCapture && (wParam & MK_RBUTTON) != 0) ||
+            (state->ModelOrbitCapture && (wParam & MK_LBUTTON) != 0));
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN:
@@ -345,6 +387,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
                 static_cast<float>(state->MouseX),
                 static_cast<float>(state->MouseY)))
         {
+            state->ModelOrbitCapture = state->Editor->Scene().Demo == Arvo::Editor::DemoId::ImportedModel;
+            if (state->ModelOrbitCapture)
+                state->Editor->HandleCameraPointer(
+                    static_cast<float>(state->MouseX), static_cast<float>(state->MouseY), true);
             state->Editor->HandleViewportPointer(
                 static_cast<float>(state->MouseX),
                 static_cast<float>(state->MouseY),
@@ -357,6 +403,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         state->MouseX = GET_X_LPARAM(lParam);
         state->MouseY = GET_Y_LPARAM(lParam);
         state->MouseButtons &= static_cast<unsigned char>(~IMGUI_MBUT_LEFT);
+        state->ModelOrbitCapture = false;
+        if (!state->CameraRotateCapture)
+            state->Editor->HandleCameraPointer(0.0f, 0.0f, false);
         if (state->MouseButtons == 0)
         {
             ReleaseCapture();
@@ -382,10 +431,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         state->MouseY = GET_Y_LPARAM(lParam);
         state->MouseButtons &= static_cast<unsigned char>(~IMGUI_MBUT_RIGHT);
         state->CameraRotateCapture = false;
-        state->Editor->HandleCameraPointer(
-            static_cast<float>(state->MouseX),
-            static_cast<float>(state->MouseY),
-            false);
+        if (!state->ModelOrbitCapture)
+            state->Editor->HandleCameraPointer(
+                static_cast<float>(state->MouseX),
+                static_cast<float>(state->MouseY),
+                false);
         if (state->MouseButtons == 0)
         {
             ReleaseCapture();
@@ -395,13 +445,15 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_CAPTURECHANGED:
         state->MouseButtons = 0;
         state->CameraRotateCapture = false;
+        state->ModelOrbitCapture = false;
         state->Editor->HandleCameraPointer(0.0f, 0.0f, false);
         return 0;
     case WM_CHAR:
         imguiTextCharacter(static_cast<unsigned int>(wParam));
         return 0;
     case WM_KEYDOWN:
-        if (!imguiTextFocused()) state->Editor->SetCameraMovementKey(static_cast<char>(wParam), true);
+        if (!imguiTextFocused())
+            state->Editor->SetCameraMovementKey(static_cast<char>(wParam), true);
         return 0;
     case WM_KEYUP:
         state->Editor->SetCameraMovementKey(static_cast<char>(wParam), false);
@@ -409,6 +461,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_KILLFOCUS:
         state->MouseButtons = 0;
         state->CameraRotateCapture = false;
+        state->ModelOrbitCapture = false;
         state->Editor->ClearCameraInput();
         return 0;
     case WM_MOUSEWHEEL:
@@ -522,7 +575,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     {
         int commandCount=0;
         LPWSTR* commandArgs=CommandLineToArgvW(GetCommandLineW(),&commandCount);
-        if(commandArgs && commandCount>1 && std::wstring(commandArgs[1])==L"--bake-lightmap")
+        if (commandArgs && commandCount > 1 && std::wstring(commandArgs[1]) == L"--bake-lightmap")
         {
             std::vector<std::string> strings; std::vector<char*> arguments;
             for(int i=0;i<commandCount;++i)
@@ -533,17 +586,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 value.pop_back(); strings.push_back(std::move(value));
             }
             LocalFree(commandArgs);
-            for(auto& value:strings) arguments.push_back(value.data());
-            return RunLightmap(commandCount,arguments.data());
+            for(std::string& value:strings)
+                arguments.push_back(value.data());
+            return RunLightmap(commandCount, arguments.data());
         }
-        if(commandArgs) LocalFree(commandArgs);
+        if(commandArgs)
+            LocalFree(commandArgs);
         // Keep client coordinates in physical pixels; Windows bitmap scaling
         // would otherwise blur even a full-resolution DXR viewport on HiDPI displays.
         if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
             throw std::runtime_error("Cannot enable native-pixel editor presentation");
         int count = 0;
         LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &count);
-        auto demo = Arvo::Editor::DemoId::CornellBox;
+        Arvo::Editor::DemoId demo = Arvo::Editor::DemoId::CornellBox;
         for (int i = 1; i < count; ++i)
         {
             if (std::wstring(args[i]) == L"--scene" && i + 1 < count)

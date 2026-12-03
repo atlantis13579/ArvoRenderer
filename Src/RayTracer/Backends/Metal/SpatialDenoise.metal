@@ -80,13 +80,17 @@ float DenoiseWeight(float3 a, float3 b, DenoisePixel rawA, DenoisePixel rawB,
 }
 float DenoiseGeometry(DenoisePixel a, DenoisePixel b, constant DenoiseControls& controls)
 {
-    if (!(controls.Flags & DenoiseGeometryBit)) return 1;
+    if (!(controls.Flags & DenoiseGeometryBit))
+        return 1;
     constexpr uint SurfaceFlag = 1;
     const bool firstSurface = (a.GuideFlags & SurfaceFlag) != 0;
     const bool secondSurface = (b.GuideFlags & SurfaceFlag) != 0;
-    if (firstSurface != secondSurface) return 0;
-    if (!firstSurface) return 1;
-    if (a.GuideMaterial != b.GuideMaterial) return 0;
+    if (firstSurface != secondSurface)
+        return 0;
+    if (!firstSurface)
+        return 1;
+    if (a.GuideMaterial != b.GuideMaterial)
+        return 0;
     const float3 firstNormal = float3(a.GuideNormal), secondNormal = float3(b.GuideNormal);
     const float3 dn = (firstNormal - secondNormal) / controls.NormalScale;
     const float3 p = float3(a.GuidePosition), q = float3(b.GuidePosition);
@@ -98,7 +102,8 @@ float DenoiseGeometry(DenoisePixel a, DenoisePixel b, constant DenoiseControls& 
     const float3 displacement = q / scale - p / scale;
     const float plane = max(abs(dot(displacement, firstNormal)), abs(dot(displacement, secondNormal)));
     const float scaledDepth = depth / scale;
-    if (plane > 0 && !(scaledDepth > 0)) return 0;
+    if (plane > 0 && !(scaledDepth > 0))
+        return 0;
     const float normalizedPlane = plane > 0 ? (plane / scaledDepth) / controls.RelativePlaneScale : 0;
     return exp(-(dot(dn, dn) + normalizedPlane * normalizedPlane) / 2);
 }

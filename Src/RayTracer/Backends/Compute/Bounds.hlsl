@@ -10,7 +10,8 @@ bool IntersectBounds(PackedBvhNode node, RayData ray, float closestDistance)
         const float direction = ray.Direction[axis];
         if (direction == 0.0f)
         {
-            if (origin < node.Minimum[axis] || origin > node.Maximum[axis]) return false;
+            if (origin < node.Minimum[axis] || origin > node.Maximum[axis])
+                return false;
             continue;
         }
         float distance0 = (node.Minimum[axis] - origin) / direction;
@@ -23,7 +24,8 @@ bool IntersectBounds(PackedBvhNode node, RayData ray, float closestDistance)
         }
         nearDistance = max(nearDistance, distance0);
         farDistance = min(farDistance, distance1);
-        if (nearDistance > farDistance) return false;
+        if (nearDistance > farDistance)
+            return false;
     }
     return true;
 }

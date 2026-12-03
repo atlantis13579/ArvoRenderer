@@ -1,3 +1,6 @@
+#include "SurfaceTextures.h"
+#include "EnvironmentMap.h"
+#include "EmitterEndpoint.h"
 #include "PointBasedGlobalIllumination.h"
 #include "CpuTransport.h"
 #include "SurfaceEmission.h"
@@ -167,6 +170,11 @@ class Bake
             throw std::runtime_error("Point GI surface budget cannot represent the requested patch area.");
         if (!(surfel.Area > 0) || !std::isfinite(surfel.Area))
             throw std::runtime_error("Point GI surface area is not finite and positive.");
+        surfel.Area *= SurfaceOpacity(SceneData, SceneData.Materials[surfel.Material], surfel.TexCoord);
+        if (!(surfel.Area > 0))
+        {
+            return;
+        }
         surfel.Radius = std::sqrt(surfel.Area / SurfacePi);
         Cache.Surfels.push_back(surfel);
     }
@@ -252,6 +260,11 @@ class Bake
                           float(weights[0] * uv[0].Y + weights[1] * uv[1].Y + weights[2] * uv[2].Y)};
             if (!std::isfinite(s.TexCoord.X) || !std::isfinite(s.TexCoord.Y))
                 throw std::runtime_error("Point GI triangle texture coordinates are not finite.");
+            if (SceneData.Materials[triangle.MaterialIndex].NormalTextureIndex != InvalidRayTextureIndex)
+            {
+                s.ShadingNormal = frame.Normal(V(TriangleTextureNormal(SceneData, triangle, s.TexCoord,
+                    float(weights[0]), float(weights[1]), float(weights[2]))));
+            }
             s.HasTexCoord = true;
             s.Material = triangle.MaterialIndex;
             s.Primitive = primitive;
@@ -296,6 +309,10 @@ class Bake
             PointGiSurfel s;
             s.Position = Stored(frame.Point(Plus(V(sphere.Center), Times(normal, sphere.Radius))));
             s.GeometryNormal = s.ShadingNormal = frame.Normal(normal);
+            const Float3 localNormal = Stored(normal);
+            s.TexCoord = SphereTextureCoordinates(localNormal);
+            s.HasTexCoord = true;
+            s.ShadingNormal = frame.Normal(V(SphereTextureNormal(SceneData, sphere, s.TexCoord, localNormal)));
             s.Color = {1, 1, 1};
             s.Material = sphere.MaterialIndex;
             s.Primitive = primitive;
@@ -308,9 +325,9 @@ class Bake
     {
         if (primitive + geometry.Triangles.size() + geometry.Spheres.size() >= InvalidRayPrimitiveIndex)
             throw std::runtime_error("Point GI primitive identity exceeds its storage.");
-        for (const auto& triangle : geometry.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
             TrianglePatches(triangle, frame, uint32_t(primitive++));
-        for (const auto& sphere : geometry.Spheres)
+        for (const Arvo::RayTracing::Sphere& sphere : geometry.Spheres)
             SpherePoints(sphere, frame, uint32_t(primitive++));
     }
     uint32_t Hierarchy(uint32_t begin, uint32_t count)
@@ -328,7 +345,7 @@ class Bake
         for (uint32_t i = begin; i < begin + count; ++i)
         {
             Poll();
-            const auto& s = Cache.Surfels[Cache.Order[i]];
+            const Arvo::RayTracing::Cpu::PointGiSurfel& s = Cache.Surfels[Cache.Order[i]];
             Vector point = V(s.Position);
             node.Area += s.Area;
             node.Center = Plus(node.Center, Times(Minus(point, anchor), s.Area));
@@ -346,7 +363,7 @@ class Bake
         node.MinimumNormalCosine = 1;
         for (uint32_t i = begin; i < begin + count; ++i)
         {
-            const auto& s = Cache.Surfels[Cache.Order[i]];
+            const Arvo::RayTracing::Cpu::PointGiSurfel& s = Cache.Surfels[Cache.Order[i]];
             node.Radius = std::max(
                 node.Radius, std::nextafter(Length(Minus(V(s.Position), node.Center)) + s.Radius, INFINITY));
             Vector axis = V(node.NormalAxis), normal = V(s.GeometryNormal);
@@ -393,7 +410,7 @@ bool BuildPointGiSurfaceCache(const Scene& scene, const PointGiBakeGeometry& opt
         Bake bake(scene, options, cancelled);
         uint64_t primitive = 0;
         bake.Geometry(scene, {}, primitive);
-        for (const auto& instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
             bake.Geometry(*scene.Geometries[instance.GeometryIndex], InstanceFrame(instance), primitive);
         bake.Cache.Order.resize(bake.Cache.Surfels.size());
         std::iota(bake.Cache.Order.begin(), bake.Cache.Order.end(), 0u);
@@ -489,7 +506,7 @@ PointGiDiskHit DiskHit(const PointGiSurfaceCache& cache, const Ray& ray, uint32_
         uint32_t index = stack[--pending];
         if (index >= cache.Nodes.size() || ++visited > cache.Nodes.size())
             throw std::runtime_error("Point GI hierarchy has an invalid child or cycle.");
-        const auto& node = cache.Nodes[index];
+        const Arvo::RayTracing::Cpu::PointGiNode& node = cache.Nodes[index];
         if (!BoxHit(node, ray, std::min(hit.Distance, double(ray.MaxDistance))))
             continue;
         if (node.Left != InvalidRayPrimitiveIndex)
@@ -510,7 +527,7 @@ PointGiDiskHit DiskHit(const PointGiSurfaceCache& cache, const Ray& ray, uint32_
             if (identity == ignored)
                 continue;
             ++tests;
-            const auto& s = cache.Surfels[identity];
+            const Arvo::RayTracing::Cpu::PointGiSurfel& s = cache.Surfels[identity];
             const Vector normal = V(s.GeometryNormal), direction = V(ray.Direction);
             double denominator = Inner(normal, direction);
             if (denominator == 0)
@@ -539,7 +556,7 @@ RectangleHit FindRectangle(const PreparedEmissionScene& sources, const Ray& ray,
                            uint64_t& tests)
 {
     RectangleHit hit;
-    for (const auto& source : sources.Sources)
+    for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
     {
         if (source.Kind != EmitterKind::Rectangle)
             continue;
@@ -573,7 +590,7 @@ Vector Reflectance(const Scene& scene, const PointGiSurfel& s)
 {
     if (s.Material >= scene.Materials.size())
         throw std::runtime_error("Point GI surface references an invalid material.");
-    const auto& material = scene.Materials[s.Material];
+    const Arvo::RayTracing::Material& material = scene.Materials[s.Material];
     if (material.SampledEmitter)
         return {};
     if (material.Model != MaterialModel::Diffuse &&
@@ -600,7 +617,7 @@ Vector Reflected(Vector rho, Vector irradiance)
     RequireColor(result);
     return result;
 }
-Vector DirectIrradiance(const SceneAccelerator& accelerator, const PreparedEmissionScene& sources,
+Vector DirectIrradiance(const Scene& scene, const SceneAccelerator& accelerator, const PreparedEmissionScene& sources,
                         const PointGiSurfel& receiver, uint32_t identity, bool front,
                         const PointGiLightingOptions& options, AtomicStatistics& statistics, uint64_t& work,
                         const Detail::CancellationProbe& cancelled,
@@ -615,13 +632,13 @@ Vector DirectIrradiance(const SceneAccelerator& accelerator, const PreparedEmiss
     for (uint32_t sample = 0; sample < sampleCount; ++sample)
     {
         PollLighting(work, cancelled);
-        const auto random =
+        const Arvo::RayTracing::Cpu::SampleContext random =
             cameraSample ? *cameraSample : BakeSamples(identity, front, sample, sampleCount, options);
-        const auto selection =
-            SelectEmitter(uint32_t(sources.Sources.size()), Sample2D(random, SourceDomain).X);
+        const Arvo::RayTracing::EmitterSelection selection =
+            SelectEmitter(sources.Sources, Sample2D(random, SourceDomain).X);
         if (!(selection.Probability > 0))
             throw std::runtime_error("Point GI source selection exceeds its representable domain.");
-        const auto& source = sources.Sources[selection.Index];
+        const Arvo::RayTracing::PackedEmitter& source = sources.Sources[selection.Index];
         const Float2 uv = Sample2D(random, PositionDomain);
         Float3 direction, endpoint;
         Vector incoming = V(source.Strength);
@@ -631,15 +648,25 @@ Vector DirectIrradiance(const SceneAccelerator& accelerator, const PreparedEmiss
             direction = Unit(V(source.Direction));
         else if (source.Kind == EmitterKind::Environment)
         {
-            direction = SampleDiffuseDirection(normal, uv.X, uv.Y, options.ImportanceSampling);
-            double cosine = Dot(normal, direction),
-                   pdf = DiffusePdf(float(cosine), options.ImportanceSampling);
+            float pdf = 0;
+            if (sources.Environment && sources.Environment->Light.Image.IsValid())
+            {
+                direction = SampleEnvironment(*sources.Environment, uv, pdf);
+                incoming = V(EnvironmentRadiance(sources.Environment->Light, direction));
+            }
+            else
+            {
+                direction = SampleDiffuseDirection(normal, uv.X, uv.Y, options.ImportanceSampling);
+                pdf = DiffusePdf(Dot(normal, direction), options.ImportanceSampling);
+                const double latitude = std::clamp((double(direction.Y) + 1) / 2, 0.0, 1.0);
+                incoming = Plus(Times(V(source.BackgroundBottom), 1 - latitude),
+                                Times(V(source.BackgroundTop), latitude));
+            }
             if (!(pdf > 0))
+            {
                 continue;
+            }
             weight /= pdf;
-            double latitude = std::clamp((double(direction.Y) + 1) / 2, 0.0, 1.0);
-            incoming = Plus(Times(V(source.BackgroundBottom), 1 - latitude),
-                            Times(V(source.BackgroundTop), latitude));
         }
         else
         {
@@ -662,6 +689,10 @@ Vector DirectIrradiance(const SceneAccelerator& accelerator, const PreparedEmiss
                                                           : SurfaceEmitterKind::Ellipsoid,
                      source.Origin, source.AxisX, source.AxisY, source.AxisZ, source.Strength},
                     uv, {0.5f, 0.5f});
+            if (source.Kind == EmitterKind::Triangle || source.Kind == EmitterKind::Sphere)
+            {
+                point.Value = Multiply(point.Value, EmitterTextureScale(scene, source, uv)) * EmitterOpacity(scene, source, uv);
+            }
             if (source.Kind != EmitterKind::Point &&
                 (!(point.Flags & EmissionValid) || !(point.PositionPdf > 0) ||
                  !std::isfinite(point.PositionPdf)))
@@ -718,7 +749,7 @@ Vector Gather(const PointGiSurfaceCache& cache, const std::vector<PointGiRadianc
     for (uint32_t sample = 0; sample < sampleCount; ++sample)
     {
         PollLighting(work, cancelled);
-        const auto random =
+        const Arvo::RayTracing::Cpu::SampleContext random =
             cameraSample ? *cameraSample : BakeSamples(identity, front, sample, sampleCount, options);
         const Float2 uv = Sample2D(random, GatherDomain);
         Float3 direction = SampleDiffuseDirection(normal, uv.X, uv.Y, options.ImportanceSampling);
@@ -727,13 +758,13 @@ Vector Gather(const PointGiSurfaceCache& cache, const std::vector<PointGiRadianc
             continue;
         Ray ray{receiver.Position + geometric * RayEpsilon, direction, RayEpsilon, MaximumRayDistance};
         uint64_t tests = 0;
-        const auto hit = DiskHit(cache, ray, identity, tests);
+        const Arvo::RayTracing::Cpu::PointGiDiskHit hit = DiskHit(cache, ray, identity, tests);
         bool blocked = RectangleBlocks(sources, ray, std::min(hit.Distance, double(ray.MaxDistance)), tests);
         ++statistics.ReflectionRays;
         statistics.PrimitiveTests += tests;
         if (!blocked && hit.Surfel != InvalidRayPrimitiveIndex)
         {
-            const auto& value = radiance[hit.Surfel];
+            const Arvo::RayTracing::Cpu::PointGiRadiance& value = radiance[hit.Surfel];
             result = Plus(result, Times(hit.Front ? value.Front : value.Back, cosine / (pdf * sampleCount)));
         }
     }
@@ -757,7 +788,7 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
     Float3 throughput{1, 1, 1};
     if (!cameraInside)
     {
-        const SurfaceBsdf interface(material, entry, -ray.Direction, entry.Color);
+        const SurfaceBsdf interface(scene, material, entry, -ray.Direction, entry.Color);
         const SurfaceSample launch = interface.Sample(Sample2D(random, SubsurfaceInterfaceDomain),
             Sample2D(random, SubsurfaceBranchDomain).X, importance);
         if ((launch.Event & ScatteringTransmission) == 0 || launch.Pdf <= 0)
@@ -777,7 +808,7 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
         if (!found || boundary.MaterialIndex != materialIndex)
             return result;
         const uint32_t dimension = (bounce + 1) * BounceSeedMultiplier;
-        const auto flight = SampleSubsurfaceFlight(material.SubsurfaceMeanFreePath,
+        const Arvo::RayTracing::Cpu::SubsurfaceFlight flight = SampleSubsurfaceFlight(material.SubsurfaceMeanFreePath,
             material.Albedo * material.SubsurfaceAlbedoScale, ray.Direction, boundary.Distance,
             Sample2D(random, dimension ^ SubsurfaceFlightDomain).X);
         throughput = Multiply(throughput, flight.Weight);
@@ -785,16 +816,17 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
             return result;
         if (flight.Scattered)
         {
-            const auto phase = SampleSubsurfaceDirection(ray.Direction, material.SubsurfaceAnisotropy,
+            const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, material.SubsurfaceAnisotropy,
                 Sample2D(random, dimension ^ SubsurfacePhaseDomain), importance);
-            if (!(phase.Pdf > 0)) return result;
+            if (!(phase.Pdf > 0))
+                return result;
             throughput = throughput * phase.Weight;
             ray = {ray.Origin + ray.Direction * flight.Distance, phase.Direction,
                    RayEpsilon, MaximumRayDistance};
             continue;
         }
         const Float3 boundaryPosition = ray.Origin + ray.Direction * boundary.Distance;
-        const SurfaceBsdf interface(material, boundary, -ray.Direction, boundary.Color);
+        const SurfaceBsdf interface(scene, material, boundary, -ray.Direction, boundary.Color);
         const SurfaceSample event = interface.Sample(Sample2D(random, dimension ^ SubsurfaceInterfaceDomain),
             Sample2D(random, dimension ^ SubsurfaceBranchDomain).X, importance);
         if (event.Event == ScatteringNone || !(event.Pdf > 0))
@@ -808,7 +840,7 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
                    RayEpsilon, MaximumRayDistance};
             continue;
         }
-        auto& receiver = result.Receiver;
+        Arvo::RayTracing::Cpu::PointGiSurfel& receiver = result.Receiver;
         receiver.Position = boundaryPosition;
         receiver.GeometryNormal = boundary.GeometricNormal;
         receiver.ShadingNormal = Dot(boundary.Normal, receiver.GeometryNormal) >= 0 ?
@@ -845,13 +877,14 @@ Vector SubsurfaceIncident(const Scene& scene, const SceneAccelerator& accelerato
                           const PointGiLightingOptions& options, AtomicStatistics& statistics,
                           uint64_t& work, const Detail::CancellationProbe& cancelled)
 {
-    const auto exit = TraceSubsurface(scene, accelerator, entry, position, ray, cameraInside,
+    const Arvo::RayTracing::Cpu::SubsurfaceExit exit = TraceSubsurface(scene, accelerator, entry, position, ray, cameraInside,
                                       random, options.ImportanceSampling, statistics, work, cancelled);
-    if (!exit.Reached) return {};
+    if (!exit.Reached)
+        return {};
     Vector incident = previous ? Gather(cache, *previous, sources, exit.Receiver,
                                         InvalidRayPrimitiveIndex, true, options, statistics, work,
                                         cancelled, &random) :
-                                 DirectIrradiance(accelerator, sources, exit.Receiver,
+                                 DirectIrradiance(scene, accelerator, sources, exit.Receiver,
                                                   InvalidRayPrimitiveIndex, true, options, statistics,
                                                   work, cancelled, &random);
     Vector outgoing{};
@@ -870,7 +903,7 @@ bool IntersectPointGiDisks(const PointGiSurfaceCache& cache, const Ray& ray, uin
         if (!std::isfinite(Length(V(ray.Origin))) || !std::isfinite(Length(V(ray.Direction))) ||
             !(Length(V(ray.Direction)) > 0) || !(ray.MinDistance >= 0 && ray.MaxDistance > ray.MinDistance))
             throw std::runtime_error("Point GI disk ray is invalid.");
-        auto hit = DiskHit(cache, ray, ignored, diskTests);
+        Arvo::RayTracing::Cpu::PointGiDiskHit hit = DiskHit(cache, ray, ignored, diskTests);
         output = hit;
         error.clear();
         return true;
@@ -898,13 +931,13 @@ bool GatherPointGiIrradiance(const PointGiSurfaceCache& cache, const std::vector
             throw std::runtime_error("Point GI receiver position or normal orientation is invalid.");
         if (radiance.size() != cache.Surfels.size())
             throw std::runtime_error("Point GI radiance and surface cache sizes differ.");
-        for (const auto& value : radiance)
+        for (const Arvo::RayTracing::Cpu::PointGiRadiance& value : radiance)
         {
             RequireColor(value.Front);
             RequireColor(value.Back);
         }
         uint64_t work = 0;
-        auto result =
+        Arvo::RayTracing::Cpu::Vector result =
             Gather(cache, radiance, sources, receiver, identity, front, options, statistics, work, cancelled);
         if (cancelled && cancelled())
             throw std::runtime_error("Point GI lighting gather was cancelled.");
@@ -929,17 +962,17 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
         ValidateLighting(options);
         uint64_t work = 0;
         PollLighting(work, cancelled);
-        const auto sources = PrepareEmitters(scene);
+        const Arvo::RayTracing::PreparedEmissionScene sources = PrepareEmitters(scene);
         if (sources.Sources.size() > MaximumUniformEmitters)
             throw std::runtime_error("Point GI source catalog exceeds uniform selection precision.");
-        for (const auto& source : sources.Sources)
+        for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
             if (!(source.Flags & EmitterCastsShadows))
                 throw std::runtime_error("Point GI requires physical visibility for every source.");
         std::vector<Vector> reflectance;
         std::vector<bool> subsurface;
         reflectance.reserve(cache.Surfels.size());
         subsurface.reserve(cache.Surfels.size());
-        for (const auto& s : cache.Surfels)
+        for (const Arvo::RayTracing::Cpu::PointGiSurfel& s : cache.Surfels)
         {
             PollLighting(work, cancelled);
             RequireNormal(s.GeometryNormal);
@@ -959,31 +992,32 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
                 continue;
             for (bool front : {true, false})
             {
-                auto& side = front ? result.Direct[i].Front : result.Direct[i].Back;
+                std::array<double, 3>& side = front ? result.Direct[i].Front : result.Direct[i].Back;
                 if (subsurface[i])
                 {
-                    if (!front) continue;
-                    const auto& surfel = cache.Surfels[i];
+                    if (!front)
+                        continue;
+                    const Arvo::RayTracing::Cpu::PointGiSurfel& surfel = cache.Surfels[i];
                     const SurfaceHit entry = SurfelHit(surfel);
                     Ray ray{surfel.Position + surfel.GeometryNormal * RayEpsilon,
                             -surfel.GeometryNormal, RayEpsilon, MaximumRayDistance};
                     for (uint32_t sample = 0; sample < options.DirectSamples; ++sample)
                     {
-                        const auto random = BakeSamples(i, true, sample, options.DirectSamples, options);
+                        const Arvo::RayTracing::Cpu::SampleContext random = BakeSamples(i, true, sample, options.DirectSamples, options);
                         side = Plus(side, Times(SubsurfaceIncident(scene, accelerator, cache, sources,
                             nullptr, entry, surfel.Position, ray, false, random, options, statistics,
                             work, cancelled), 1 / double(options.DirectSamples)));
                     }
                 }
                 else
-                    side = Reflected(reflectance[i], DirectIrradiance(accelerator, sources, cache.Surfels[i],
+                    side = Reflected(reflectance[i], DirectIrradiance(scene, accelerator, sources, cache.Surfels[i],
                                                                       i, front, options, statistics, work,
                                                                       cancelled));
             }
         }
         result.Total = result.Direct;
         result.CompletedOrders = 1;
-        auto previous = result.Direct;
+        std::vector<PointGiRadiance> previous = result.Direct;
         for (uint32_t bounce = 0; bounce < options.IndirectBounces; ++bounce)
         {
             std::vector<PointGiRadiance> next(cache.Surfels.size());
@@ -994,17 +1028,18 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
                     continue;
                 for (bool front : {true, false})
                 {
-                    auto& side = front ? next[i].Front : next[i].Back;
+                    std::array<double, 3>& side = front ? next[i].Front : next[i].Back;
                     if (subsurface[i])
                     {
-                        if (!front) continue;
-                        const auto& surfel = cache.Surfels[i];
+                        if (!front)
+                            continue;
+                        const Arvo::RayTracing::Cpu::PointGiSurfel& surfel = cache.Surfels[i];
                         const SurfaceHit entry = SurfelHit(surfel);
                         Ray ray{surfel.Position + surfel.GeometryNormal * RayEpsilon,
                                 -surfel.GeometryNormal, RayEpsilon, MaximumRayDistance};
                         for (uint32_t sample = 0; sample < options.GatherSamples; ++sample)
                         {
-                            const auto random = BakeSamples(i, true, sample, options.GatherSamples, options);
+                            const Arvo::RayTracing::Cpu::SampleContext random = BakeSamples(i, true, sample, options.GatherSamples, options);
                             side = Plus(side, Times(SubsurfaceIncident(scene, accelerator, cache, sources,
                                 &previous, entry, surfel.Position, ray, false, random, options, statistics,
                                 work, cancelled), 1 / double(options.GatherSamples)));
@@ -1013,7 +1048,7 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
                     else
                         side = Reflected(reflectance[i], Gather(cache, previous, sources, cache.Surfels[i], i,
                                                                 front, options, statistics, work, cancelled));
-                    auto& total = front ? result.Total[i].Front : result.Total[i].Back;
+                    std::array<double, 3>& total = front ? result.Total[i].Front : result.Total[i].Back;
                     total = Plus(total, side);
                     RequireColor(total);
                 }
@@ -1050,8 +1085,8 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                 "Point GI requires bounded diffuse orders, fixed camera samples and full visibility.");
         if (!Detail::ValidateMaterialTransport(scene, BackendType::CPU, settings.Integrator, error))
             return false;
-        const auto sources = PrepareEmitters(scene);
-        for (const auto& source : sources.Sources)
+        const Arvo::RayTracing::PreparedEmissionScene sources = PrepareEmitters(scene);
+        for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
             if (!(source.Flags & EmitterCastsShadows))
                 throw std::runtime_error("Point GI requires shadows on every source.");
         PointGiLightingOptions options;
@@ -1077,13 +1112,13 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
         std::atomic<uint32_t> completed{0};
         dispatch(settings.Width * settings.Height, [&](uint32_t pixel) {
             const uint32_t x = pixel % settings.Width, y = pixel / settings.Width;
-            auto& target = film.Pixels[pixel];
+            Arvo::RayTracing::FilmPixel& target = film.Pixels[pixel];
             uint64_t work = 0;
             for (uint32_t sample = 0; sample < settings.SamplesPerPixel; ++sample)
             {
                 if (cancelled && cancelled())
                     return;
-                auto random = MakeSampleContext(settings, x, y, sample);
+                Arvo::RayTracing::Cpu::SampleContext random = MakeSampleContext(settings, x, y, sample);
                 Ray ray = MakeCameraRay(camera, settings, random);
                 if (camera.Lens.Radius > 0)
                     ApplyThinLens(ray, camera, Sample2D(random, LensSampleDimension));
@@ -1099,7 +1134,7 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                 double limit = surface ? std::min(double(ray.MaxDistance), double(hit.Distance) +
                                                                          (sampledProxy ? RayEpsilon : 0))
                                        : ray.MaxDistance;
-                const auto rectangle = FindRectangle(sources, ray, limit, tests);
+                const Arvo::RayTracing::Cpu::RectangleHit rectangle = FindRectangle(sources, ray, limit, tests);
                 statistics.PrimitiveTests += tests;
                 Vector value{};
                 if (rectangle.Source)
@@ -1112,8 +1147,8 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                     value = V(Background(scene, ray));
                 else
                 {
-                    const auto& material = scene.Materials.at(hit.MaterialIndex);
-                    value = V(material.Emission);
+                    const Arvo::RayTracing::Material& material = scene.Materials.at(hit.MaterialIndex);
+                    value = V(SurfaceEmissionValue(scene, material, hit.TexCoord, hit.HasTexCoord));
                     PointGiSurfel receiver;
                     receiver.Position = ray.Origin + ray.Direction * hit.Distance;
                     receiver.GeometryNormal = hit.FrontFace ? hit.GeometricNormal : -hit.GeometricNormal;
@@ -1129,12 +1164,12 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                     receiver.TexCoord = hit.TexCoord;
                     if (material.SubsurfaceMeanFreePath > 0)
                     {
-                        const auto exit = TraceSubsurface(scene, accelerator, hit, receiver.Position,
+                        const Arvo::RayTracing::Cpu::SubsurfaceExit exit = TraceSubsurface(scene, accelerator, hit, receiver.Position,
                             ray, !hit.FrontFace, random, options.ImportanceSampling, statistics,
                             work, cancelled);
                         if (exit.Reached)
                         {
-                            Vector irradiance = DirectIrradiance(accelerator, sources, exit.Receiver,
+                            Vector irradiance = DirectIrradiance(scene, accelerator, sources, exit.Receiver,
                                 InvalidRayPrimitiveIndex, true, options, statistics, work, cancelled, &random);
                             if (settings.MaxReflectionBounces)
                                 irradiance = Plus(irradiance, Gather(cache, lighting.Total, sources,
@@ -1152,7 +1187,7 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                         if (rho != Vector{} && Dot(receiver.ShadingNormal, -ray.Direction) > 0)
                         {
                             Vector irradiance =
-                                DirectIrradiance(accelerator, sources, receiver, InvalidRayPrimitiveIndex,
+                                DirectIrradiance(scene, accelerator, sources, receiver, InvalidRayPrimitiveIndex,
                                                  true, options, statistics, work, cancelled, &random);
                             if (settings.MaxReflectionBounces)
                                 irradiance = Plus(irradiance, Gather(cache, lighting.Total, sources, receiver,

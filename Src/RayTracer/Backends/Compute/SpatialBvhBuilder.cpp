@@ -128,7 +128,7 @@ class Builder
             return true;
         std::vector<Piece> pieces;
         pieces.reserve(input.size());
-        for (const auto &primitive : input)
+        for (const Arvo::RayTracing::ComputeAcceleration::SpatialPrimitive &primitive : input)
         {
             if (Poll())
                 return false;

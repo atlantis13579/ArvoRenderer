@@ -15,16 +15,21 @@ bool IntersectTriangle(uint primitive, float3 origin, float3 direction,
     float3 perpendicular = cross(conditionedDirection, edgeV);
     float determinant = dot(edgeU, perpendicular);
     // No fixed epsilon: rescaling a valid ray must not change its hits.
-    if (determinant == 0.0 || !isfinite(determinant)) return false;
+    if (determinant == 0.0 || !isfinite(determinant))
+        return false;
     float3 offset = origin - first;
     float inverseDeterminant = 1.0 / determinant;
     float u = dot(offset, perpendicular) * inverseDeterminant;
-    if (u < 0.0 || u > 1.0) return false;
+    if (u < 0.0 || u > 1.0)
+        return false;
     float3 offsetCross = cross(offset, edgeU);
     float v = dot(conditionedDirection, offsetCross) * inverseDeterminant;
-    if (v < 0.0 || u + v > 1.0) return false;
+    if (v < 0.0 || u + v > 1.0)
+        return false;
     distance = (dot(edgeV, offsetCross) * inverseDeterminant) / directionScale;
-    if (!isfinite(distance) || distance <= minimumDistance || distance >= maximumDistance) return false;
+    if (!isfinite(distance) || distance <= minimumDistance || distance >= maximumDistance)
+        return false;
     barycentrics = float2(u, v);
-    return true;
+    return SurfaceCovered(Triangles[primitive].MaterialIndex, TriangleCoordinates(primitive, barycentrics),
+                          origin, direction, distance);
 }

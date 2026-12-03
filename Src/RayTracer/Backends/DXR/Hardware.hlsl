@@ -6,7 +6,8 @@ RaytracingAccelerationStructure SceneAcceleration : register(t0);
 Payload CastHardwareRay(EncodedRay input)
 {
     Payload payload = MissEncodedPayload(input.Maximum);
-    if (PrimitiveCount == 0 || input.Minimum >= input.Maximum) return payload;
+    if (PrimitiveCount == 0 || input.Minimum >= input.Maximum)
+        return payload;
     RayDesc ray;
     ray.Origin = asfloat(input.Origin);
     ray.Direction = asfloat(input.Direction);
@@ -26,12 +27,13 @@ Payload CastHardwareRay(EncodedRay input)
         conditioned.Maximum = asuint(ray.TMax);
         bool valid;
         DispatchSoftwareTraversal(conditioned, true, valid);
-        if (!valid) return payload;
+        if (!valid)
+            return payload;
         payload.DistanceBits = conditioned.Maximum;
     }
     // Each BLAS contains one geometry type. The TLAS contribution selects its
     // triangle/sphere hit group, while InstanceID addresses shared metadata.
-    TraceRay(SceneAcceleration, RAY_FLAG_FORCE_OPAQUE, 0xff, 0, 1, 0, ray, payload);
+    TraceRay(SceneAcceleration, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, 0, 1, 0, ray, payload);
     if (InstanceCount != 0 && (payload.Flags & SurfaceHitFlag) != 0u)
     {
         // Visit the closest representable layer again without accepting any hit.
@@ -47,12 +49,13 @@ Payload CastHardwareRay(EncodedRay input)
         if (payload.DistanceBits <= input.Minimum || payload.DistanceBits >= input.Maximum)
             return MissEncodedPayload(input.Maximum);
     }
-    if ((payload.Flags & SurfaceHitFlag) == 0u) return MissEncodedPayload(input.Maximum);
+    if ((payload.Flags & SurfaceHitFlag) == 0u)
+        return MissEncodedPayload(input.Maximum);
     return payload;
 }
 
-[shader("miss")]
-void Miss(inout Payload payload)
+[shader("miss")] void Miss(inout Payload payload)
 {
-    if ((payload.Flags & TieSearchFlag) == 0u) payload.Flags = 0;
+    if ((payload.Flags & TieSearchFlag) == 0u)
+        payload.Flags = 0;
 }

@@ -15,7 +15,7 @@ float RepeatSpectralCoordinate(float value)
 }
 uint32_t WrapSpectralTexel(int64_t value, uint32_t extent)
 {
-    const auto remainder = value % int64_t(extent);
+    const int64_t remainder = value % int64_t(extent);
     return uint32_t(remainder < 0 ? remainder + extent : remainder);
 }
 } // namespace
@@ -40,12 +40,12 @@ float SampleSpectralTexture(const PreparedSpectralScene& scene, uint32_t index, 
         return 0;
     if (index >= scene.Inputs.Textures.size())
         return 1;
-    const auto& texture = scene.Inputs.Textures[index];
+    const Arvo::RayTracing::SpectralSceneData::Texture& texture = scene.Inputs.Textures[index];
     if (!texture.Width || !texture.Height)
         return 1;
     const float x = RepeatSpectralCoordinate(uv.X) * texture.Width - 0.5f;
     const float y = RepeatSpectralCoordinate(1 - uv.Y) * texture.Height - 0.5f;
-    const auto ix = int64_t(std::floor(x)), iy = int64_t(std::floor(y));
+    const int64_t ix = int64_t(std::floor(x)), iy = int64_t(std::floor(y));
     const float u = x - std::floor(x), v = y - std::floor(y);
     float result = 0;
     for (unsigned row = 0; row < 2; ++row)
@@ -53,9 +53,10 @@ float SampleSpectralTexture(const PreparedSpectralScene& scene, uint32_t index, 
         {
             const uint32_t tx = WrapSpectralTexel(ix + column, texture.Width);
             const uint32_t ty = WrapSpectralTexel(iy + row, texture.Height);
-            const auto spectrum = scene.Inputs.Texels[texture.FirstTexel + size_t(ty) * texture.Width + tx];
+            const unsigned int spectrum = scene.Inputs.Texels[texture.FirstTexel + size_t(ty) * texture.Width + tx];
             const float weight = (column ? u : 1 - u) * (row ? v : 1 - v);
-            result += weight * EvaluateRgbReflectance(scene.Spectra[spectrum], wavelength);
+            result += weight * EvaluateSceneSpectrum(scene.Spectra[spectrum],
+                static_cast<SpectralSceneData::Role>(texture.Reserved), wavelength);
         }
     return result;
 }

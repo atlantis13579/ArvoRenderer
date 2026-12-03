@@ -26,7 +26,7 @@ bool SweptInstanceBounds(const MotionData::RigidMotion& motion, const std::array
             return false;
         radius += std::max(std::abs(lower[axis]), std::abs(upper[axis]));
     }
-    const auto start = motion.Transform.Start.Translation, end = motion.Transform.End.Translation;
+    const Arvo::RayTracing::Float3 start = motion.Transform.Start.Translation, end = motion.Transform.End.Translation;
     const double a[]{start.X, start.Y, start.Z}, b[]{end.X, end.Y, end.Z};
     constexpr double ArithmeticSteps = 64, Epsilon = std::numeric_limits<float>::epsilon();
     constexpr double Gamma = ArithmeticSteps * Epsilon / (1 - ArithmeticSteps * Epsilon);

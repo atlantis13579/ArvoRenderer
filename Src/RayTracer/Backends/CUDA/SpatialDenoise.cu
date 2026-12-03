@@ -68,11 +68,15 @@ __device__ double EdgeWeight(double3 a, double3 b, double sa, double sb, Control
 }
 __device__ double GeometrySimilarity(const FilmInput& a, const FilmInput& b, const Controls& controls)
 {
-    if (!(controls.Flags & GeometryGuidance)) return 1;
+    if (!(controls.Flags & GeometryGuidance))
+        return 1;
     constexpr unsigned SurfaceGuide = 1;
-    if ((a.GuideFlags & SurfaceGuide) != (b.GuideFlags & SurfaceGuide)) return 0;
-    if (!(a.GuideFlags & SurfaceGuide)) return 1;
-    if (a.GuideMaterial != b.GuideMaterial) return 0;
+    if ((a.GuideFlags & SurfaceGuide) != (b.GuideFlags & SurfaceGuide))
+        return 0;
+    if (!(a.GuideFlags & SurfaceGuide))
+        return 1;
+    if (a.GuideMaterial != b.GuideMaterial)
+        return 0;
     const double3 normalDelta = make_double3(double(a.GuideNormal.x) - b.GuideNormal.x,
         double(a.GuideNormal.y) - b.GuideNormal.y, double(a.GuideNormal.z) - b.GuideNormal.z);
     const double3 displacement = make_double3(double(b.GuidePosition.x) - a.GuidePosition.x,

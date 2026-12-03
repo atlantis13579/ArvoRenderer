@@ -11,17 +11,20 @@ uint AdaptiveProductionCount(LinearFilmPixel pilot)
 {
     static const float3 LuminanceWeights = float3(0.2126f, 0.7152f, 0.0722f);
     if (pilot.SampleCount < 2u || !isfinite(pilot.LuminanceM2)
-        || !all(isfinite(pilot.MeanRadiance))) return SamplesPerPixel;
+        || !all(isfinite(pilot.MeanRadiance)))
+        return SamplesPerPixel;
     const float luminance = dot(pilot.MeanRadiance, LuminanceWeights);
     const float allowedError = AdaptiveAbsoluteError + abs(luminance) * AdaptiveRelativeError;
     const float sampleVariance = max(pilot.LuminanceM2, 0.0f) / float(pilot.SampleCount - 1u);
     const float desiredCount = sampleVariance / (allowedError * allowedError);
-    if (!isfinite(desiredCount)) return SamplesPerPixel;
+    if (!isfinite(desiredCount))
+        return SamplesPerPixel;
     uint result = uint(ceil(clamp(desiredCount, float(AdaptiveMinimumSamples), float(SamplesPerPixel))));
     if (SamplingSequence == SobolSequence || SamplingSequence == BlueNoiseSequence)
     {
         uint completeNet = 1u;
-        [loop] while (completeNet < result) completeNet <<= 1u;
+        [loop] while (completeNet < result)
+            completeNet <<= 1u;
         result = min(completeNet, SamplesPerPixel);
     }
     return result;
@@ -31,8 +34,11 @@ SampleContext AdaptiveSamples(uint2 pixel, uint sample, uint count, bool pilot)
 {
     SampleContext context = MakeSampleContext(pixel.x + TileX, pixel.y + TileY,
         FullWidth, sample, count, pilot ? IndependentSequence : SamplingSequence, SamplingSeed);
-    if (pilot) context.PixelSeed = Hash(context.PixelSeed ^ AdaptivePilotScramble);
-    else if (AdaptivePhase == DenoisePilotAPhase) context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotAScramble);
-    else if (AdaptivePhase == DenoisePilotBPhase) context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotBScramble);
+    if (pilot)
+        context.PixelSeed = Hash(context.PixelSeed ^ AdaptivePilotScramble);
+    else if (AdaptivePhase == DenoisePilotAPhase)
+        context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotAScramble);
+    else if (AdaptivePhase == DenoisePilotBPhase)
+        context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotBScramble);
     return context;
 }

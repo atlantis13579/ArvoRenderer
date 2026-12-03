@@ -69,6 +69,7 @@ namespace Arvo::Renderer
 			TextureHandle NormalTexture;
 			TextureHandle OpacityTexture;
 			Float3 BoundsCenter;
+			Float3 BoundsExtent;
 			bool Translucent = false;
 		};
 
@@ -118,6 +119,7 @@ namespace Arvo::Renderer
 			PipelineState& pipeline) const;
 		bool RenderShadowPass();
 		bool RenderColorPass();
+		bool AbortCurrentFrame();
 		bool RenderMediumBackground();
 		bool RenderOutlinePass();
 		bool DrawMesh(const MeshResource& mesh, const PipelineState& pipeline);

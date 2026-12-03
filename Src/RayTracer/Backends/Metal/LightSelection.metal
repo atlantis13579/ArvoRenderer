@@ -1,19 +1,41 @@
-// Independent Metal uniform source selection. PBRT 4e, "Light Sampling".
-// This is a discrete PMF, additional to an endpoint's area/solid-angle PDF.
-// Emission throughput divides by it; endpoint path densities multiply by it.
-constant uint MaximumUniformSources=1u<<24; // Binary32 significand bits.
-constant uint InvalidSourceSelection=0xffffffffu;
+#include "EmitterData.metal"
+// Native Metal CDF inversion. Keep the discrete source mass separate from
+// conditional area and direction densities in emission and path-space MIS.
+constant uint MaximumUniformSources = 1u << 24;
+constant uint InvalidSourceSelection = 0xffffffffu;
 struct EmitterSelection { uint Index; float Probability; };
-EmitterSelection SelectEmitter(uint count,float variate)
+EmitterSelection SelectEmitter(device const PackedEmitter* sources, uint count, float variate)
 {
-    EmitterSelection selection{InvalidSourceSelection,0};
-    if (count == 0 || count > MaximumUniformSources || !(variate >= 0 && variate < 1)) return selection;
-    selection.Index=min(uint(variate*float(count)),count-1);
-    selection.Probability=1.0f/float(count);
-    return selection;
+    EmitterSelection result{InvalidSourceSelection, 0};
+    if (count == 0 || count > MaximumUniformSources || !(variate >= 0 && variate < 1))
+    {
+        return result;
+    }
+    uint lower = 0, upper = count;
+    while (lower < upper)
+    {
+        const uint middle = lower + (upper - lower) / 2;
+        if (variate < sources[middle].SelectionCdf)
+        {
+            upper = middle;
+        }
+        else
+        {
+            lower = middle + 1;
+        }
+    }
+    if (lower < count)
+    {
+        result.Index = lower;
+        result.Probability = sources[lower].SelectionProbability;
+    }
+    return result;
 }
-float EmitterProbability(uint count,uint index)
+float EmitterProbability(device const PackedEmitter* sources, uint count, uint index)
 {
-    if (count > MaximumUniformSources || index >= count) return 0;
-    return 1.0f/float(count);
+    if (count > MaximumUniformSources || index >= count)
+    {
+        return 0;
+    }
+    return sources[index].SelectionProbability;
 }

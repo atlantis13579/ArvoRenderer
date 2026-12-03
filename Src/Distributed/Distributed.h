@@ -24,7 +24,7 @@ struct InstanceMotionOverride
     RayTracing::MotionData::RigidMotion Motion;
 };
 
-enum class RenderOutput { Png, LinearFilm, GuidedFilm };
+enum class RenderOutput { Png, LinearFilm, GuidedFilm, Exr };
 const char* RenderOutputKey(RenderOutput output);
 bool ParseRenderOutput(const std::string& key, RenderOutput& output);
 
@@ -34,6 +34,7 @@ bool ParseRenderOutput(const std::string& key, RenderOutput& output);
 struct FrameData
 {
     RayTracing::LinearFilm Film;
+    std::vector<RayTracing::Float3> ReconstructedRadiance;
     RayTracing::GeometryGuideImage Geometry;
     RayTracing::Camera View;
     RayTracing::Algorithm Integrator = RayTracing::Algorithm::PathTracing;
@@ -49,7 +50,11 @@ struct RenderConfig
     std::vector<std::string> Servers{"http://127.0.0.1:7831", "http://127.0.0.1:7832"};
     std::string Token;
     std::string Scene = "cornell";
+    std::string ModelPath;
     std::string Backend = "compute";
+    std::string EnvironmentPath;
+    float EnvironmentIntensity = 1;
+    float EnvironmentRotation = 0;
     RayTracing::Camera Camera;
     RayTracing::Algorithm Integrator = RayTracing::Algorithm::PathTracing;
     RayTracing::RadiometryMode Radiometry = RayTracing::RadiometryMode::RGB;
@@ -132,7 +137,7 @@ public:
     void Cancel();
     [[nodiscard]] Progress Snapshot() const;
     [[nodiscard]] bool IsRunning() const;
-    // Only completed raw film jobs expose this result; PNG jobs return null.
+    // Completed film and EXR jobs expose linear data; PNG jobs return null.
     [[nodiscard]] std::shared_ptr<const FrameData> Result() const;
     void Wait();
 
@@ -154,6 +159,13 @@ struct WorkerConfig
 int RunWorker(const WorkerConfig& config);
 void WriteBinaryAtomic(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
                        const std::function<bool()>& cancelled = {});
+using BinarySink = std::function<void(const void*, size_t)>;
+void WriteStreamAtomic(const std::filesystem::path& path,
+                       const std::function<void(const BinarySink&)>& write,
+                       const std::function<bool()>& cancelled = {});
+void WriteExr(const std::filesystem::path& path, const FrameData& frame,
+              const std::vector<RayTracing::Float3>& beauty = {},
+              const std::function<bool()>& cancelled = {}, uint32_t temporalFrames = 0);
 void WritePng(const std::filesystem::path& path, std::uint32_t width,
               std::uint32_t height, const std::vector<std::uint8_t>& rgba,
               const std::function<bool()>& cancelled = {});

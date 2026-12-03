@@ -1,6 +1,11 @@
 uint StratifiedGcd(uint a, uint b)
 {
-    [loop] while (b != 0u) { const uint remainder = a % b; a = b; b = remainder; }
+    [loop] while (b != 0u)
+    {
+        const uint remainder = a % b;
+        a = b;
+        b = remainder;
+    }
     return a;
 }
 
@@ -12,7 +17,8 @@ float2 StratifiedSample(SampleContext context, uint dimension)
     const uint count = context.SampleCount;
     const uint key = Hash(context.PixelSeed ^ dimension);
     uint multiplier = key % count;
-    [loop] while (StratifiedGcd(multiplier, count) != 1u) multiplier = (multiplier + 1u) % count;
+    [loop] while (StratifiedGcd(multiplier, count) != 1u)
+        multiplier = (multiplier + 1u) % count;
     const uint stratum = (context.SampleIndex * multiplier + Hash(key) % count) % count;
     const uint rows = uint(sqrt(float(count)));
     const uint columns = count / rows, wideRows = count % rows;

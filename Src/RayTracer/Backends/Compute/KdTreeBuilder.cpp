@@ -29,9 +29,12 @@ namespace Arvo::RayTracing::ComputeAcceleration
 
         void SetComponent(Float3& point, uint32_t axis, float value)
         {
-            if (axis == 0) point.X = value;
-            else if (axis == 1) point.Y = value;
-            else point.Z = value;
+            if (axis == 0)
+                point.X = value;
+            else if (axis == 1)
+                point.Y = value;
+            else
+                point.Z = value;
         }
 
         double SurfaceArea(const KdBounds& bounds)
@@ -54,15 +57,18 @@ namespace Arvo::RayTracing::ComputeAcceleration
 
             bool Build(std::string& error)
             {
-                if (Cancelled()) return Cancel(error);
-                if (Primitives.empty()) return true;
+                if (Cancelled())
+                    return Cancel(error);
+                if (Primitives.empty())
+                    return true;
                 const float largest = std::numeric_limits<float>::max();
                 Output.Bounds.Minimum = Float3(largest, largest, largest);
                 Output.Bounds.Maximum = Float3(-largest, -largest, -largest);
                 for (size_t index = 0; index < Primitives.size(); ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && Cancelled()) return Cancel(error);
-                    const auto& primitive = Primitives[index];
+                    if (index % CancellationCheckStride == 0 && Cancelled())
+                        return Cancel(error);
+                    const Arvo::RayTracing::ComputeAcceleration::KdPrimitive& primitive = Primitives[index];
                     for (uint32_t axis = 0; axis < LeafAxis; ++axis)
                     {
                         SetComponent(Output.Bounds.Minimum, axis, std::min(
@@ -75,7 +81,8 @@ namespace Arvo::RayTracing::ComputeAcceleration
                 std::iota(references.begin(), references.end(), 0u);
                 Output.Nodes.reserve(Primitives.size());
                 Output.References.reserve(Primitives.size());
-                if (!BuildNode(Output.Bounds, references, 0)) return Cancel(error);
+                if (!BuildNode(Output.Bounds, references, 0))
+                    return Cancel(error);
                 return true;
             }
 
@@ -90,13 +97,14 @@ namespace Arvo::RayTracing::ComputeAcceleration
 
             bool MakeLeaf(uint32_t nodeIndex, const std::vector<uint32_t>& references)
             {
-                auto& node = Output.Nodes[nodeIndex];
+                Arvo::RayTracing::ComputeAcceleration::KdNode& node = Output.Nodes[nodeIndex];
                 node.SplitAxis = LeafAxis;
                 node.AboveChildOrFirstReference = static_cast<uint32_t>(Output.References.size());
                 node.PrimitiveCount = static_cast<uint32_t>(references.size());
                 for (size_t index = 0; index < references.size(); ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && Cancelled()) return false;
+                    if (index % CancellationCheckStride == 0 && Cancelled())
+                        return false;
                     Output.References.push_back(Primitives[references[index]].EncodedReference);
                 }
                 return true;
@@ -104,8 +112,9 @@ namespace Arvo::RayTracing::ComputeAcceleration
 
             bool BuildNode(const KdBounds& bounds, const std::vector<uint32_t>& references, uint32_t depth)
             {
-                if (Cancelled()) return false;
-                const auto nodeIndex = static_cast<uint32_t>(Output.Nodes.size());
+                if (Cancelled())
+                    return false;
+                const uint32_t nodeIndex = static_cast<uint32_t>(Output.Nodes.size());
                 Output.Nodes.emplace_back();
                 const double area = SurfaceArea(bounds);
                 if (references.size() <= PreferredLeafSize || depth == MaximumDepth || area <= 0.0)
@@ -120,10 +129,12 @@ namespace Arvo::RayTracing::ComputeAcceleration
                 {
                     const float minimum = Component(bounds.Minimum, axis);
                     const float maximum = Component(bounds.Maximum, axis);
-                    if (minimum >= maximum) continue;
+                    if (minimum >= maximum)
+                        continue;
                     for (size_t index = 0; index < references.size(); ++index)
                     {
-                        if (index % CancellationCheckStride == 0 && Cancelled()) return false;
+                        if (index % CancellationCheckStride == 0 && Cancelled())
+                            return false;
                         minima[index] = Component(Primitives[references[index]].Minimum, axis);
                         maxima[index] = Component(Primitives[references[index]].Maximum, axis);
                     }
@@ -133,18 +144,22 @@ namespace Arvo::RayTracing::ComputeAcceleration
                     {
                         const float plane = static_cast<float>(minimum
                             + (static_cast<double>(maximum) - minimum) * candidate / CandidateIntervals);
-                        if (plane <= minimum || plane >= maximum) continue;
+                        if (plane <= minimum || plane >= maximum)
+                            continue;
                         const size_t below = std::upper_bound(minima.begin(), minima.end(), plane) - minima.begin();
                         const size_t above = maxima.end() - std::lower_bound(maxima.begin(), maxima.end(), plane);
-                        if (below == 0 || above == 0) continue;
+                        if (below == 0 || above == 0)
+                            continue;
                         const size_t duplicates = below + above - references.size();
-                        if (duplicates > ReferenceBudget - LiveReferenceCount) continue;
+                        if (duplicates > ReferenceBudget - LiveReferenceCount)
+                            continue;
                         KdBounds lower = bounds, upper = bounds;
                         SetComponent(lower.Maximum, axis, plane);
                         SetComponent(upper.Minimum, axis, plane);
                         const double cost = TraversalCost + IntersectionCost
                             * (SurfaceArea(lower) * below + SurfaceArea(upper) * above) / area;
-                        if (cost >= bestCost) continue;
+                        if (cost >= bestCost)
+                            continue;
                         bestCost = cost;
                         bestAxis = axis;
                         bestPlane = plane;
@@ -152,20 +167,24 @@ namespace Arvo::RayTracing::ComputeAcceleration
                         bestAbove = above;
                     }
                 }
-                if (bestAxis == LeafAxis) return MakeLeaf(nodeIndex, references);
+                if (bestAxis == LeafAxis)
+                    return MakeLeaf(nodeIndex, references);
 
                 std::vector<uint32_t> below, above;
                 below.reserve(bestBelow);
                 above.reserve(bestAbove);
                 for (size_t index = 0; index < references.size(); ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && Cancelled()) return false;
+                    if (index % CancellationCheckStride == 0 && Cancelled())
+                        return false;
                     const uint32_t reference = references[index];
-                    const auto& primitive = Primitives[reference];
+                    const Arvo::RayTracing::ComputeAcceleration::KdPrimitive& primitive = Primitives[reference];
                     // Equality belongs to both cells: rays parallel to or exactly
                     // crossing a split plane must not lose coplanar geometry.
-                    if (Component(primitive.Minimum, bestAxis) <= bestPlane) below.push_back(reference);
-                    if (Component(primitive.Maximum, bestAxis) >= bestPlane) above.push_back(reference);
+                    if (Component(primitive.Minimum, bestAxis) <= bestPlane)
+                        below.push_back(reference);
+                    if (Component(primitive.Maximum, bestAxis) >= bestPlane)
+                        above.push_back(reference);
                 }
                 LiveReferenceCount += below.size() + above.size() - references.size();
                 KdBounds lower = bounds, upper = bounds;
@@ -173,7 +192,8 @@ namespace Arvo::RayTracing::ComputeAcceleration
                 SetComponent(upper.Minimum, bestAxis, bestPlane);
                 Output.Nodes[nodeIndex].SplitAxis = bestAxis;
                 Output.Nodes[nodeIndex].SplitPosition = bestPlane;
-                if (!BuildNode(lower, below, depth + 1)) return false;
+                if (!BuildNode(lower, below, depth + 1))
+                    return false;
                 Output.Nodes[nodeIndex].AboveChildOrFirstReference = static_cast<uint32_t>(Output.Nodes.size());
                 return BuildNode(upper, above, depth + 1);
             }

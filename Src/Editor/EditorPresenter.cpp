@@ -9,9 +9,11 @@ namespace Arvo::Editor
 std::unique_ptr<IEditorPresenter> CreateEditorPresenter(EditorPresentationAPI api)
 {
 #if defined(_WIN32)
-    if (api == EditorPresentationAPI::DX11) return std::make_unique<EditorPresenterDX11>();
+    if (api == EditorPresentationAPI::DX11)
+        return std::make_unique<EditorPresenterDX11>();
 #elif defined(__APPLE__)
-    if (api == EditorPresentationAPI::Metal) return std::make_unique<EditorPresenterMetal>();
+    if (api == EditorPresentationAPI::Metal)
+        return std::make_unique<EditorPresenterMetal>();
 #else
     (void)api;
 #endif

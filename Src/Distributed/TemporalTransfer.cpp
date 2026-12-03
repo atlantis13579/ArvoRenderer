@@ -14,6 +14,10 @@ constexpr size_t PrefixBytes = 8, ResponseHeaderBytes = 68;
 constexpr size_t FilmStride = 20, GuideStride = 56, HistoryStride = 16, DisplayStride = 4;
 constexpr uint32_t MaximumSide = 16384;
 constexpr size_t CancellationStride = 256;
+bool SameVector(R::Float3 a, R::Float3 b)
+{
+    return a.X == b.X && a.Y == b.Y && a.Z == b.Z;
+}
 void Require(bool valid, const std::string& error)
 {
     if (!valid)
@@ -40,7 +44,7 @@ bool KnownBackend(R::BackendType backend)
 }
 uint64_t U64(const Fields& fields, const std::string& key)
 {
-    const auto& text = fields.at(key);
+    const std::string& text = fields.at(key);
     Require(!text.empty() && text.find_first_not_of("0123456789") == std::string::npos,
             "Invalid temporal integer: " + key);
     return std::stoull(text);
@@ -51,8 +55,8 @@ uint32_t U32(const Fields& fields, const std::string& key, uint32_t maximum = UI
 }
 R::BackendType Backend(const Fields& fields, const std::string& key)
 {
-    const auto bits = U32(fields, key, UINT8_MAX);
-    const auto backend = R::BackendType(bits);
+    const uint32_t bits = U32(fields, key, UINT8_MAX);
+    const Arvo::RayTracing::BackendType backend = R::BackendType(bits);
     Require(KnownBackend(backend), "Unknown native temporal backend");
     return backend;
 }
@@ -89,22 +93,30 @@ void PutCamera(Fields& fields, const std::string& prefix, const R::Camera& camer
                             camera.Target.Y,    camera.Target.Z,
                             camera.Up.X,        camera.Up.Y,
                             camera.Up.Z,        camera.VerticalFieldOfViewDegrees,
+                            camera.PixelAspectRatio,
                             camera.Lens.Radius, camera.Lens.FocusDistance};
     constexpr const char* names[] = {"px", "py", "pz", "tx",  "ty",   "tz",
-                                     "ux", "uy", "uz", "fov", "lens", "focus"};
+                                     "ux", "uy", "uz", "fov", "pixel_aspect", "lens", "focus"};
     for (size_t i = 0; i < std::size(values); ++i)
         fields[prefix + names[i]] = Protocol::Number(values[i]);
 }
+float ReadCameraField(const Fields& fields, const std::string& prefix, const char* name)
+{
+    return MetadataFloat(fields, prefix + name);
+}
 R::Camera GetCamera(const Fields& fields, const std::string& prefix)
 {
-    const auto value = [&](const char* name) { return MetadataFloat(fields, prefix + name); };
     R::Camera camera;
-    camera.Position = {value("px"), value("py"), value("pz")};
-    camera.Target = {value("tx"), value("ty"), value("tz")};
-    camera.Up = {value("ux"), value("uy"), value("uz")};
-    camera.VerticalFieldOfViewDegrees = value("fov");
-    camera.Lens.Radius = value("lens");
-    camera.Lens.FocusDistance = value("focus");
+    camera.Position = {ReadCameraField(fields, prefix, "px"), ReadCameraField(fields, prefix, "py"),
+                       ReadCameraField(fields, prefix, "pz")};
+    camera.Target = {ReadCameraField(fields, prefix, "tx"), ReadCameraField(fields, prefix, "ty"),
+                     ReadCameraField(fields, prefix, "tz")};
+    camera.Up = {ReadCameraField(fields, prefix, "ux"), ReadCameraField(fields, prefix, "uy"),
+                 ReadCameraField(fields, prefix, "uz")};
+    camera.VerticalFieldOfViewDegrees = ReadCameraField(fields, prefix, "fov");
+    camera.PixelAspectRatio = ReadCameraField(fields, prefix, "pixel_aspect");
+    camera.Lens.Radius = ReadCameraField(fields, prefix, "lens");
+    camera.Lens.FocusDistance = ReadCameraField(fields, prefix, "focus");
     camera.Motion = Protocol::ParseCameraExposure(fields.at(prefix + "exposure"));
     return camera;
 }
@@ -151,7 +163,7 @@ void Guides(Http::Bytes& bytes, const std::vector<R::GeometryGuide>& guides,
     for (size_t i = 0; i < guides.size(); ++i)
     {
         CheckCancellation(token, i);
-        const auto& guide = guides[i];
+        const Arvo::RayTracing::GeometryGuide& guide = guides[i];
         Vector(bytes, guide.Position);
         Scalar(bytes, guide.CameraDepth);
         Vector(bytes, guide.GeometricNormal);
@@ -178,19 +190,19 @@ public:
     explicit Reader(const Http::Bytes& bytes, size_t start = 0) : Bytes_(bytes), At_(start) {}
     uint32_t U32()
     {
-        const auto value = Protocol::Read32(Bytes_, At_);
+        const std::uint32_t value = Protocol::Read32(Bytes_, At_);
         At_ += sizeof(value);
         return value;
     }
     uint64_t U64()
     {
-        const auto value = Protocol::Read64(Bytes_, At_);
+        const std::uint64_t value = Protocol::Read64(Bytes_, At_);
         At_ += sizeof(value);
         return value;
     }
     float F32()
     {
-        const auto bits = U32();
+        const uint32_t bits = U32();
         float value;
         std::memcpy(&value, &bits, sizeof(value));
         return value;
@@ -205,7 +217,7 @@ public:
         for (size_t i = 0; i < guides.size(); ++i)
         {
             CheckCancellation(token, i);
-            auto& guide = guides[i];
+            Arvo::RayTracing::GeometryGuide& guide = guides[i];
             guide.Position = V3();
             guide.CameraDepth = F32();
             guide.GeometricNormal = V3();
@@ -237,9 +249,9 @@ bool SameIdentity(const R::TemporalIdentity& a, const R::TemporalIdentity& b)
 uint64_t ValidatePixels(const std::vector<R::TemporalPixel>& pixels, const R::TemporalOptions& options)
 {
     uint64_t accepted = 0;
-    for (const auto& pixel : pixels)
+    for (const Arvo::RayTracing::TemporalPixel& pixel : pixels)
     {
-        const auto p = pixel.Radiance;
+        const Arvo::RayTracing::Float3 p = pixel.Radiance;
         Require(std::isfinite(p.X) && std::isfinite(p.Y) && std::isfinite(p.Z) &&
                     pixel.Age && pixel.Age <= options.MaximumHistory,
                 "Invalid temporal readback radiance or age");
@@ -347,7 +359,7 @@ TemporalPacket DecodeTemporalRequest(const Http::Bytes& bytes, const R::Cancella
     Require(metadataBytes && metadataBytes <= MaximumTemporalMetadata &&
                 PrefixBytes + metadataBytes <= bytes.size(),
             "Truncated temporal metadata");
-    const auto fields = Http::ParseFields(
+    const std::map<std::string, std::string> fields = Http::ParseFields(
         std::string(bytes.begin() + PrefixBytes, bytes.begin() + PrefixBytes + metadataBytes));
     Require(fields.at("version") == Protocol::Version && fields.at("wire") == TemporalWireVersion,
             "Unsupported temporal transport version");
@@ -367,7 +379,7 @@ TemporalPacket DecodeTemporalRequest(const Http::Bytes& bytes, const R::Cancella
     Require(!reuse || hasHistory, "Temporal reuse requires history metadata");
     if (hasHistory)
     {
-        auto& previous = packet.Previous.emplace();
+        Arvo::RayTracing::TemporalHistory& previous = packet.Previous.emplace();
         previous.Backend = Backend(fields, "old_backend");
         previous.Identity = GetIdentity(fields, "old_");
         previous.View = GetCamera(fields, "old_");
@@ -388,7 +400,7 @@ TemporalPacket DecodeTemporalRequest(const Http::Bytes& bytes, const R::Cancella
     for (size_t i = 0; i < count; ++i)
     {
         CheckCancellation(token, i);
-        auto& pixel = packet.Film.Pixels[i];
+        Arvo::RayTracing::FilmPixel& pixel = packet.Film.Pixels[i];
         pixel.MeanRadiance = reader.V3();
         pixel.LuminanceM2 = reader.F32();
         pixel.SampleCount = reader.U32();
@@ -425,12 +437,12 @@ Http::Bytes EncodeTemporalResponse(const TemporalPacket& packet, const R::Tempor
 {
     CheckCancellation(token);
     ValidateResult(result, packet.Backend, packet.Frame(), packet.Options, packet.Reset);
-    const auto same = [](R::Float3 a, R::Float3 b) { return a.X == b.X && a.Y == b.Y && a.Z == b.Z; };
-    const auto& view = result.History.View;
-    const auto& geometry = result.History.Geometry;
-    Require(same(view.Position, packet.View.Position) && same(view.Target, packet.View.Target) &&
-                same(view.Up, packet.View.Up) &&
+    const Arvo::RayTracing::Camera& view = result.History.View;
+    const Arvo::RayTracing::GeometryGuideImage& geometry = result.History.Geometry;
+    Require(SameVector(view.Position, packet.View.Position) && SameVector(view.Target, packet.View.Target) &&
+                SameVector(view.Up, packet.View.Up) &&
                 view.VerticalFieldOfViewDegrees == packet.View.VerticalFieldOfViewDegrees &&
+                view.PixelAspectRatio == packet.View.PixelAspectRatio &&
                 view.Lens == packet.View.Lens && view.Motion == packet.View.Motion &&
                 geometry.Width == packet.Geometry.Width && geometry.Height == packet.Geometry.Height &&
                 geometry.FullWidth == geometry.Width && geometry.FullHeight == geometry.Height &&
@@ -453,7 +465,7 @@ Http::Bytes EncodeTemporalResponse(const TemporalPacket& packet, const R::Tempor
         Protocol::Append64(bytes, value);
     History(bytes, result.History.Pixels, token);
     CheckCancellation(token);
-    const auto& display = result.Display.GetPixelsRGBA8();
+    const std::vector<uint8_t>& display = result.Display.GetPixelsRGBA8();
     bytes.insert(bytes.end(), display.begin(), display.end());
     return bytes;
 }
@@ -503,18 +515,18 @@ R::TemporalResult ReconstructRemoteTemporal(const RemoteTemporalConfig& config, 
         CheckCancellation(token);
         Require(config.TimeoutSeconds > 0 && config.TimeoutSeconds <= 3600,
                 "Invalid temporal worker timeout");
-        const auto cancelled = [&] { return token.IsCancellationRequested(); };
-        const auto status = Http::RequestBinary(config.Server, "GET", "/status", {}, config.Token,
+        const Http::CancellationProbe cancelled = [&] { return token.IsCancellationRequested(); };
+        const Arvo::Distributed::Http::Response status = Http::RequestBinary(config.Server, "GET", "/status", {}, config.Token,
                                                 config.TimeoutSeconds, cancelled, MaximumTemporalMetadata);
         Require(status.Status == 200, "Temporal worker status: HTTP " + std::to_string(status.Status));
-        const auto fields = Http::ParseFields(Http::Text(status.Body));
+        const std::map<std::string, std::string> fields = Http::ParseFields(Http::Text(status.Body));
         Require(fields.at("version") == Protocol::Version && fields.count("temporal_wire") &&
                     fields.at("temporal_wire") == TemporalWireVersion,
                 "Worker does not support native temporal transfer");
         std::random_device random;
         job = "temporal-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
               "-" + std::to_string(random());
-        auto bytes = EncodeTemporalRequest(job, config.Backend, frame, previous, options, token);
+        Arvo::Distributed::Http::Bytes bytes = EncodeTemporalRequest(job, config.Backend, frame, previous, options, token);
         const uint64_t hash = TemporalPacketHash(bytes, token);
         R::TemporalReset reset;
         std::string error;
@@ -522,7 +534,7 @@ R::TemporalResult ReconstructRemoteTemporal(const RemoteTemporalConfig& config, 
                 error);
         const size_t responseLimit = std::max(MaximumTemporalMetadata,
             ResponseHeaderBytes + frame.Film.Pixels.size() * (HistoryStride + DisplayStride));
-        const auto response =
+        const Arvo::Distributed::Http::Response response =
             Http::RequestBinary(config.Server, "POST", "/temporal", bytes, config.Token,
                                 config.TimeoutSeconds, cancelled, responseLimit, job);
         Http::Bytes{}.swap(bytes);

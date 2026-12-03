@@ -80,6 +80,7 @@ bool ClipRoot(const Bounds &bounds, const Ray &ray, Visit &interval)
 struct Bih::Impl
 {
     const SceneGeometry &Source;
+    const Scene& Appearance;
     CancellationProbe Cancellation;
     bool Cancelled = false;
     Bounds Root;
@@ -87,14 +88,14 @@ struct Bih::Impl
     std::vector<uint32_t> References;
     std::vector<Node> Nodes;
 
-    Impl(const SceneGeometry &scene, CancellationProbe cancellation)
-        : Source(scene), Cancellation(std::move(cancellation))
+    Impl(const SceneGeometry &scene, const Scene& appearance, CancellationProbe cancellation)
+        : Source(scene), Appearance(appearance), Cancellation(std::move(cancellation))
     {
         const uint64_t count = uint64_t(scene.Triangles.size()) + scene.Spheres.size();
         if (count >= InvalidRayPrimitiveIndex)
             throw std::invalid_argument("CPU BIH exceeds 32-bit primitive indexing");
         PrimitiveBounds.reserve(static_cast<size_t>(count));
-        for (const auto &triangle : scene.Triangles)
+        for (const Arvo::RayTracing::Triangle &triangle : scene.Triangles)
         {
             if (PrimitiveBounds.size() % CancellationPollInterval == 0 && Stop())
                 return;
@@ -106,7 +107,7 @@ struct Bih::Impl
             Root.Include(bounds.Minimum);
             Root.Include(bounds.Maximum);
         }
-        for (const auto &sphere : scene.Spheres)
+        for (const Arvo::RayTracing::Sphere &sphere : scene.Spheres)
         {
             if (PrimitiveBounds.size() % CancellationPollInterval == 0 && Stop())
                 return;
@@ -148,7 +149,7 @@ struct Bih::Impl
         {
             if (offset % CancellationPollInterval == 0 && Stop())
                 return;
-            const auto &bounds = PrimitiveBounds[References[begin + offset]];
+            const Arvo::RayTracing::Cpu::Bounds &bounds = PrimitiveBounds[References[begin + offset]];
             for (uint32_t axis = 0; axis < 3; ++axis)
             {
                 const double center = bounds.Center(axis);
@@ -182,7 +183,7 @@ struct Bih::Impl
         {
             if (static_cast<size_t>(current - first) % CancellationPollInterval == 0 && Stop())
                 return;
-            const auto &bounds = PrimitiveBounds[*current];
+            const Arvo::RayTracing::Cpu::Bounds &bounds = PrimitiveBounds[*current];
             if (current < middle)
                 leftMaximum = std::max(leftMaximum, Component(bounds.Maximum, axis));
             else
@@ -221,8 +222,8 @@ struct Bih::Impl
                     // restricts visits, not which root of a sphere can be hit.
                     const bool accepted =
                         index < Source.Triangles.size()
-                            ? IntersectTriangle(Source.Triangles[index], index, ray, closest)
-                            : IntersectSphere(Source.Spheres[index - Source.Triangles.size()], index, ray,
+                            ? IntersectTriangle(Appearance, Source.Triangles[index], index, ray, closest)
+                            : IntersectSphere(Appearance, Source.Spheres[index - Source.Triangles.size()], index, ray,
                                               closest);
                     if (accepted)
                     {
@@ -278,8 +279,8 @@ struct Bih::Impl
     }
 };
 
-Bih::Bih(const SceneGeometry &scene, CancellationProbe cancellation)
-    : Implementation(std::make_unique<Impl>(scene, std::move(cancellation)))
+Bih::Bih(const SceneGeometry &scene, const Scene& appearance, CancellationProbe cancellation)
+    : Implementation(std::make_unique<Impl>(scene, appearance, std::move(cancellation)))
 {
 }
 Bih::~Bih() = default;

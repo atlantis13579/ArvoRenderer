@@ -18,7 +18,8 @@ bool IntersectKdTree(
     thread uint2& primitiveTests)
 {
     hit.PrimitiveIndex = InvalidPrimitiveIndex;
-    if (object.NodeCount == 0u) return false;
+    if (object.NodeCount == 0u)
+        return false;
     const float3 lower = float3(object.Nodes[0].Minimum);
     const float3 upper = float3(object.Nodes[0].Maximum);
     float entry = ray.MinimumDistance;
@@ -27,7 +28,8 @@ bool IntersectKdTree(
     {
         if (ray.Direction[axis] == 0.0f)
         {
-            if (ray.Origin[axis] < lower[axis] || ray.Origin[axis] > upper[axis]) return false;
+            if (ray.Origin[axis] < lower[axis] || ray.Origin[axis] > upper[axis])
+                return false;
         }
         else
         {
@@ -35,7 +37,8 @@ bool IntersectKdTree(
             const float b = (upper[axis] - ray.Origin[axis]) / ray.Direction[axis];
             entry = max(entry, min(a, b));
             exit = min(exit, max(a, b));
-            if (entry > exit) return false;
+            if (entry > exit)
+                return false;
         }
     }
 
@@ -46,7 +49,8 @@ bool IntersectKdTree(
     while (count != 0u)
     {
         KdTraversalEntry current = deferred[--count];
-        if (current.Begin > hit.Distance) continue;
+        if (current.Begin > hit.Distance)
+            continue;
         current.End = min(current.End, hit.Distance);
         PackedAccelerationNode node = object.Nodes[current.Index];
         while (node.SplitAxis != KdLeafAxis)
@@ -88,16 +92,19 @@ bool IntersectKdTree(
             IncrementCounter(primitiveTests);
             bool intersects;
             if ((reference & SphereBit) == 0u)
-                intersects = IntersectTriangle(object.Triangles[reference], ray, proposed);
+                intersects = IntersectTriangle(object.Triangles[reference], object.Surface, ray, proposed);
             else
-                intersects = IntersectSphere(object.Spheres[reference & ~SphereBit], ray, proposed);
-            if (!intersects) continue;
+                intersects = IntersectSphere(object.Spheres[reference & ~SphereBit], object.Surface, ray, proposed);
+            if (!intersects)
+                continue;
             if (proposed.Distance > hit.Distance
-                || (proposed.Distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex)) continue;
+                || (proposed.Distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex))
+                continue;
             proposed.PrimitiveIndex = primitiveIndex;
             hit = proposed;
             found = true;
-            if (anyHit) return true;
+            if (anyHit)
+                return true;
         }
     }
     return found;

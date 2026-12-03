@@ -1,3 +1,4 @@
+#include "RayTracer/Backends/CPU/EnvironmentMap.h"
 #include "RayTracer/Backends/CPU/MetropolisLightTransport.h"
 #include "RayTracer/Backends/CPU/CameraEndpoint.h"
 #include "RayTracer/Backends/CPU/EmitterEndpoint.h"
@@ -63,10 +64,14 @@ Float3 Offset(Float3 position, Float3 geometry, Float3 direction)
 {
     return position + geometry * (Dot(geometry, direction) >= 0 ? RayEpsilon : -RayEpsilon);
 }
-Float3 Emitted(const PackedEmitter& source, Float3 direction)
+Float3 Emitted(const EnvironmentDistribution* environment, const PackedEmitter& source, Float3 direction)
 {
     if (source.Kind == EmitterKind::Environment)
     {
+        if (environment && environment->Light.Image.IsValid())
+        {
+            return EnvironmentRadiance(environment->Light, -direction);
+        }
         const float weight = (1 - direction.Y) / 2;
         return source.BackgroundBottom * (1 - weight) + source.BackgroundTop * weight;
     }
@@ -121,7 +126,7 @@ bool Visible(const Transport& transport, Float3 origin, Float3 direction, float 
     uint64_t tests = 0;
     bool blocked = transport.Accelerator.Occluded(ray, tests);
     if (!blocked)
-        for (const auto& source : transport.Emitters.Sources)
+        for (const Arvo::RayTracing::PackedEmitter& source : transport.Emitters.Sources)
             if (source.Kind == EmitterKind::Rectangle)
             {
                 ++tests;
@@ -137,7 +142,7 @@ bool Visible(const Transport& transport, Float3 origin, Float3 direction, float 
 float LightPdf(const PreparedEmissionScene& scene, uint32_t source, Float3 normal, Float3 launch,
                Float3 previous, Float3 position, bool infinite)
 {
-    const auto pdf = EmitterEndpointPdf(scene, source, normal, launch);
+    const Arvo::RayTracing::Cpu::EmitterEndpointDensity pdf = EmitterEndpointPdf(scene, source, normal, launch);
     if (pdf.Flags & (EmissionDeltaPosition | EmissionDeltaDirection))
         return 0;
     if (infinite)
@@ -158,16 +163,16 @@ Float3 Direct(const Transport& transport, const MetropolisPrimaryState& primary,
               Float3 position, const SurfaceBsdf& bsdf, float diffuseProbability,
               float interiorMeanFreePath)
 {
-    const auto endpoint =
-        SampleEmitterEndpoint(transport.Emitters, Variate(primary, base + LightChoice),
+    const Arvo::RayTracing::Cpu::EmitterEndpoint endpoint =
+        SampleEmitterEndpoint(transport.SceneData, transport.Emitters, Variate(primary, base + LightChoice),
                               Pair(primary, base + LightPosition), Pair(primary, base + LightDirection));
-    const auto& sample = endpoint.Emission;
+    const Arvo::RayTracing::Cpu::EmissionSample& sample = endpoint.Emission;
     if (!(sample.Flags & EmissionValid))
         return {};
     const bool infinite = (sample.Flags & EmissionInfinite) != 0;
     const bool deltaPosition = (sample.Flags & EmissionDeltaPosition) != 0;
     const bool delta = (sample.Flags & (EmissionDeltaPosition | EmissionDeltaDirection)) != 0;
-    const auto& options = transport.Settings.Transport;
+    const Arvo::RayTracing::TransportOptions& options = transport.Settings.Transport;
     if (!delta && !options.NextEventEstimation)
         return {};
     Float3 direction = -sample.Direction;
@@ -182,14 +187,14 @@ Float3 Direct(const Transport& transport, const MetropolisPrimaryState& primary,
         direction = segment / distance;
         geometry = (deltaPosition ? 1 : std::abs(Dot(sample.Normal, direction))) / squared;
     }
-    auto evaluated = bsdf.Evaluate(direction, options.ImportanceSampling);
+    Arvo::RayTracing::Cpu::SurfaceEvaluation evaluated = bsdf.Evaluate(direction, options.ImportanceSampling);
     evaluated.Value = evaluated.Value * diffuseProbability;
     evaluated.Pdf *= diffuseProbability;
     const float density =
         endpoint.SelectionProbability * (infinite ? sample.DirectionPdf : sample.PositionPdf);
     const float sampledPdf = delta ? density : infinite ? density : geometry > 0 ? density / geometry : 0;
     const float mis = delta ? 1 : MultipleImportance(sampledPdf, evaluated.Pdf, options.Mis);
-    const Float3 radiance = Emitted(transport.Emitters.Sources[endpoint.EmitterIndex], -direction);
+    const Float3 radiance = (IsSurfaceEmitter(transport.Emitters.Sources[endpoint.EmitterIndex]) ? sample.Value : Emitted(transport.Emitters.Environment.get(), transport.Emitters.Sources[endpoint.EmitterIndex], -direction));
     Float3 value =
         Multiply(evaluated.Value, radiance) * (bsdf.Cosine(direction) * geometry * mis / density);
     const float connectionMeanFreePath = bsdf.ConnectionMeanFreePath(direction, interiorMeanFreePath);
@@ -216,43 +221,50 @@ Float3 Direct(const Transport& transport, const MetropolisPrimaryState& primary,
 Float3 InteriorDirect(const Transport& transport, const MetropolisPrimaryState& primary, uint32_t base,
                       Float3 position, Float3 incoming, const Material& interior)
 {
-    const auto endpoint = SampleEmitterEndpoint(transport.Emitters, Variate(primary, base + LightChoice),
+    const Arvo::RayTracing::Cpu::EmitterEndpoint endpoint = SampleEmitterEndpoint(transport.SceneData, transport.Emitters, Variate(primary, base + LightChoice),
         Pair(primary, base + LightPosition), Pair(primary, base + LightDirection));
-    const auto& sample = endpoint.Emission;
-    if (!(sample.Flags & EmissionValid)) return {};
+    const Arvo::RayTracing::Cpu::EmissionSample& sample = endpoint.Emission;
+    if (!(sample.Flags & EmissionValid))
+        return {};
     const bool infinite = (sample.Flags & EmissionInfinite) != 0;
     const bool deltaPosition = (sample.Flags & EmissionDeltaPosition) != 0;
     const bool delta = (sample.Flags & (EmissionDeltaPosition | EmissionDeltaDirection)) != 0;
-    const auto& options = transport.Settings.Transport;
-    if (!delta && !options.NextEventEstimation) return {};
+    const Arvo::RayTracing::TransportOptions& options = transport.Settings.Transport;
+    if (!delta && !options.NextEventEstimation)
+        return {};
     Float3 direction = -sample.Direction;
     float distance = MaximumRayDistance, geometry = 1;
     if (!infinite)
     {
         const Float3 segment = sample.Origin - position;
         const float squared = LengthSquared(segment);
-        if (!(squared > 0) || !std::isfinite(squared)) return {};
+        if (!(squared > 0) || !std::isfinite(squared))
+            return {};
         distance = std::sqrt(squared);
         direction = segment / distance;
         geometry = (deltaPosition ? 1 : std::abs(Dot(sample.Normal, direction))) / squared;
     }
     const float density = endpoint.SelectionProbability * (infinite ? sample.DirectionPdf : sample.PositionPdf);
-    if (!(density > 0) || !(geometry > 0)) return {};
+    if (!(density > 0) || !(geometry > 0))
+        return {};
     const float sampledPdf = delta ? density : infinite ? density : density / geometry;
     const float phase = SubsurfacePhase(Dot(incoming, direction), interior.SubsurfaceAnisotropy);
     const float phasePdf = options.ImportanceSampling ? phase : 1 / (4 * Pi);
     const float mis = delta ? 1 : MultipleImportance(sampledPdf, phasePdf, options.Mis);
-    const Float3 emitted = Emitted(transport.Emitters.Sources[endpoint.EmitterIndex], -direction);
+    const Float3 emitted = (IsSurfaceEmitter(transport.Emitters.Sources[endpoint.EmitterIndex]) ? sample.Value : Emitted(transport.Emitters.Environment.get(), transport.Emitters.Sources[endpoint.EmitterIndex], -direction));
     const Float3 value = emitted * (phase * geometry * mis / density)
         * std::exp(-distance / interior.SubsurfaceMeanFreePath);
-    if (!Finite(value)) return value;
-    if (!Positive(value)) return {};
+    if (!Finite(value))
+        return value;
+    if (!Positive(value))
+        return {};
     if (!infinite)
     {
         const Float3 target = deltaPosition ? sample.Origin : Offset(sample.Origin, sample.Normal, -direction);
         const Float3 segment = target - position;
         distance = std::sqrt(LengthSquared(segment));
-        if (!(distance > RayEpsilon)) return {};
+        if (!(distance > RayEpsilon))
+            return {};
         direction = segment / distance;
         distance -= RayEpsilon;
     }
@@ -262,10 +274,10 @@ MetropolisPath Evaluate(const Transport& transport, const MetropolisPrimaryState
 {
     MetropolisPath path;
     path.Raster = Pair(primary, 0);
-    const auto camera = SampleCameraEndpoint(transport.Camera, path.Raster, Pair(primary, 2));
+    const Arvo::RayTracing::Cpu::CameraEndpointSample camera = SampleCameraEndpoint(transport.Camera, path.Raster, Pair(primary, 2));
     if (!(camera.Flags & CameraEndpointValid))
         return path;
-    const auto& options = transport.Settings.Transport;
+    const Arvo::RayTracing::TransportOptions& options = transport.Settings.Transport;
     Ray ray{camera.Origin, camera.Direction, RayEpsilon, MaximumRayDistance};
     Float3 beta(1, 1, 1), previous;
     float previousPdf = 0, etaScale = 1;
@@ -301,28 +313,41 @@ MetropolisPath Evaluate(const Transport& transport, const MetropolisPrimaryState
         {
             const Material& interior = transport.SceneData.Materials[interiorMaterial];
             const float endpoint = rectangle ? nearest : found ? hit.Distance : ray.MaxDistance;
-            const auto flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
+            const Arvo::RayTracing::Cpu::SubsurfaceFlight flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
                 interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction, endpoint,
                 Variate(primary, base + InteriorFreeFlight));
             beta = Multiply(beta, flight.Weight);
-            if (!Finite(beta)) { path.Radiance.X = std::numeric_limits<float>::quiet_NaN(); break; }
-            if (!Positive(beta)) break;
+            if (!Finite(beta))
+            {
+                path.Radiance.X = std::numeric_limits<float>::quiet_NaN();
+                break;
+            }
+            if (!Positive(beta))
+                break;
             if (flight.Scattered)
             {
-                if (depth > transport.Settings.MaxReflectionBounces) break;
+                if (depth > transport.Settings.MaxReflectionBounces)
+                    break;
                 const Float3 position = ray.Origin + ray.Direction * flight.Distance;
                 path.Radiance = path.Radiance + Multiply(beta,
                     InteriorDirect(transport, primary, base, position, ray.Direction, interior));
-                const auto phase = SampleSubsurfaceDirection(ray.Direction, interior.SubsurfaceAnisotropy,
+                const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, interior.SubsurfaceAnisotropy,
                     Pair(primary, base + InteriorPhaseDirection), options.ImportanceSampling);
-                if (!(phase.Pdf > 0)) break;
+                if (!(phase.Pdf > 0))
+                    break;
                 beta = beta * phase.Weight;
-                if (!Finite(beta)) { path.Radiance.X = std::numeric_limits<float>::quiet_NaN(); break; }
-                if (!Positive(beta)) break;
+                if (!Finite(beta))
+                {
+                    path.Radiance.X = std::numeric_limits<float>::quiet_NaN();
+                    break;
+                }
+                if (!Positive(beta))
+                    break;
                 if (options.RussianRoulette && depth + 1 >= options.RouletteStartDepth)
                 {
                     const float survival = RouletteProbability(beta * etaScale);
-                    if (Variate(primary, base + RouletteDimension) >= survival) break;
+                    if (Variate(primary, base + RouletteDimension) >= survival)
+                        break;
                     beta = beta / survival;
                 }
                 previous = position;
@@ -337,13 +362,13 @@ MetropolisPath Evaluate(const Transport& transport, const MetropolisPrimaryState
         const Float3 position = ray.Origin + ray.Direction * (rectangle ? nearest : hit.Distance);
         if (source != InvalidEmitterIndex)
         {
-            const auto& emitter = transport.Emitters.Sources[source];
+            const Arvo::RayTracing::PackedEmitter& emitter = transport.Emitters.Sources[source];
             const Float3 normal = rectangle ? emitter.Direction : hit.GeometricNormal;
             const float pdf = depth == 0 ? 0
                                          : LightPdf(transport.Emitters, source, normal, -ray.Direction,
                                                     previous, position, infinite);
             const float weight = EmitterHitWeight(options, previousDelta, previousPdf, pdf);
-            path.Radiance = path.Radiance + Multiply(beta, Emitted(emitter, -ray.Direction)) * weight;
+            path.Radiance = path.Radiance + Multiply(beta, (IsSurfaceEmitter(emitter) ? EmitterHitValue(transport.SceneData, emitter, hit.TexCoord, hit.HasTexCoord) : Emitted(transport.Emitters.Environment.get(), emitter, -ray.Direction))) * weight;
         }
         if (infinite || rectangle || depth > transport.Settings.MaxReflectionBounces)
             break;
@@ -357,7 +382,7 @@ MetropolisPath Evaluate(const Transport& transport, const MetropolisPrimaryState
                 ? Multiply(hit.Color, SampleDiffuseTexture(transport.SceneData, material.DiffuseTextureIndex,
                                                            hit.TexCoord))
                 : hit.Color;
-        const SurfaceBsdf bsdf(material, hit, -ray.Direction, color);
+        const SurfaceBsdf bsdf(transport.SceneData, material, hit, -ray.Direction, color);
         path.Radiance =
             path.Radiance + Multiply(beta, Direct(transport, primary, base, position, bsdf, 1 - mirror,
                 interiorMaterial == InvalidRayPrimitiveIndex ? 0 :
@@ -432,7 +457,6 @@ struct Chain
     MetropolisRandom Random{0};
     std::array<Splat, 2 * MutationBatch> Splats;
     uint32_t Count = 0;
-    MetropolisDiagnostics Statistics;
 };
 struct PixelSum
 {
@@ -470,10 +494,8 @@ MetropolisPrimaryState ProposeMetropolis(const MetropolisPrimaryState& current, 
 bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerator, const CameraFrame& camera,
                            const RenderSettings& settings, LinearFilm& film, AtomicStatistics& statistics,
                            const CancellationProbe& cancellation, const MetropolisDispatcher& dispatch,
-                           std::string& error, MetropolisDiagnostics* diagnostics)
+                           std::string& error)
 {
-    if (diagnostics)
-        *diagnostics = {};
     if (!ValidateTileSettings(settings, error))
         return false;
     if (settings.MaxReflectionBounces > MetropolisMaximumReflections || settings.Adaptive.Enabled ||
@@ -482,32 +504,31 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
         error = "MLT requires bounded depth, fixed mutation budgets and full physical visibility.";
         return false;
     }
-    const auto emitters = PrepareEmitters(scene);
-    for (const auto& emitter : emitters.Sources)
+    const Arvo::RayTracing::PreparedEmissionScene emitters = PrepareEmitters(scene);
+    for (const Arvo::RayTracing::PackedEmitter& emitter : emitters.Sources)
         if (!(emitter.Flags & EmitterCastsShadows))
         {
             error = "MLT requires shadow casting on every emitter.";
             return false;
         }
-    const auto stopped = [&] { return cancellation && cancellation(); };
     const Transport transport{scene, accelerator, emitters, camera, settings, statistics, cancellation};
-    auto options = settings.Metropolis;
+    Arvo::RayTracing::MetropolisOptions options = settings.Metropolis;
     options.Seed ^= settings.SamplingSeed;
     std::vector<BootstrapEntry> bootstrap(options.BootstrapSamples);
     for (uint32_t begin = 0; begin < options.BootstrapSamples; begin += BootstrapBatch)
     {
-        if (stopped())
+        if ((cancellation && cancellation()))
             return false;
         dispatch(std::min(BootstrapBatch, options.BootstrapSamples - begin), [&](uint32_t lane) {
-            auto& entry = bootstrap[begin + lane];
+            Arvo::RayTracing::Cpu::BootstrapEntry& entry = bootstrap[begin + lane];
             entry.Seed = BootstrapDomain ^ (uint64_t(options.Seed) * GoldenIncrement + begin + lane);
             MetropolisRandom random{entry.Seed};
-            const auto primary = ProposeMetropolis({}, random, true, options.MutationScale);
+            const Arvo::RayTracing::Cpu::MetropolisPrimaryState primary = ProposeMetropolis({}, random, true, options.MutationScale);
             entry.Path = Evaluate(transport, primary);
         });
     }
     double total = 0;
-    for (auto& entry : bootstrap)
+    for (Arvo::RayTracing::Cpu::BootstrapEntry& entry : bootstrap)
     {
         if (!Valid(entry.Path))
         {
@@ -518,15 +539,13 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
         entry.Cumulative = total;
     }
     const double normalization = total / options.BootstrapSamples;
-    if (diagnostics)
-        diagnostics->Normalization = normalization;
     const uint32_t fullPixels = FullImageWidth(settings) * FullImageHeight(settings);
     const uint32_t chainCount = std::min(options.ChainCount, fullPixels);
     std::vector<Chain> chains(chainCount);
     if (total > 0)
         for (uint32_t index = 0; index < chainCount; ++index)
         {
-            auto& chain = chains[index];
+            Arvo::RayTracing::Cpu::Chain& chain = chains[index];
             chain.Random.State = ChainDomain ^ (uint64_t(options.Seed) * GoldenIncrement + index);
             const double choice = std::min(chain.Random.Uniform() * total, std::nextafter(total, 0.0));
             const auto selected = std::upper_bound(
@@ -541,26 +560,26 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
     std::atomic<bool> invalid{false};
     for (uint32_t sample = 0; sample < settings.SamplesPerPixel; ++sample)
     {
-        if (stopped())
+        if ((cancellation && cancellation()))
             return false;
         std::fill(pass.begin(), pass.end(), PixelSum{});
         for (uint32_t begin = 0; total > 0 && begin < maximumPerChain; begin += MutationBatch)
         {
-            if (stopped())
+            if ((cancellation && cancellation()))
                 return false;
             dispatch(chainCount, [&](uint32_t index) {
-                auto& chain = chains[index];
+                Arvo::RayTracing::Cpu::Chain& chain = chains[index];
                 chain.Count = 0;
                 const uint32_t budget = fullPixels / chainCount + (index < fullPixels % chainCount ? 1 : 0);
                 const uint32_t count = begin < budget ? std::min(MutationBatch, budget - begin) : 0;
                 for (uint32_t mutation = 0; mutation < count; ++mutation)
                 {
-                    if (stopped() || invalid.load(std::memory_order_relaxed))
+                    if ((cancellation && cancellation()) || invalid.load(std::memory_order_relaxed))
                         return;
                     const bool large = chain.Random.Uniform() < options.LargeStepProbability;
-                    auto proposed =
+                    Arvo::RayTracing::Cpu::MetropolisPrimaryState proposed =
                         ProposeMetropolis(chain.Primary, chain.Random, large, options.MutationScale);
-                    const auto path = Evaluate(transport, proposed);
+                    const Arvo::RayTracing::Cpu::MetropolisPath path = Evaluate(transport, proposed);
                     if (!Valid(path))
                     {
                         invalid.store(true, std::memory_order_relaxed);
@@ -571,16 +590,11 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
                                                    normalization * (1 - acceptance) / chain.Path.Importance};
                     if (path.Importance > 0)
                         chain.Splats[chain.Count++] = {path, normalization * acceptance / path.Importance};
-                    ++chain.Statistics.Proposals;
-                    chain.Statistics.LargeSteps += large;
                     if (chain.Random.Uniform() < acceptance)
                     {
                         chain.Primary = proposed;
                         chain.Path = path;
-                        ++chain.Statistics.Accepted;
                     }
-                    else if (path.Importance > 0)
-                        ++chain.Statistics.RejectedPositive;
                 }
             });
             if (invalid.load())
@@ -588,19 +602,19 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
                 error = "MLT mutation produced nonfinite or negative transport.";
                 return false;
             }
-            if (stopped())
+            if ((cancellation && cancellation()))
                 return false;
             // Fixed reduction order makes thread-count changes reproducible.
-            for (const auto& chain : chains)
+            for (const Arvo::RayTracing::Cpu::Chain& chain : chains)
                 for (uint32_t i = 0; i < chain.Count; ++i)
                 {
-                    const auto& splat = chain.Splats[i];
+                    const Arvo::RayTracing::Cpu::Splat& splat = chain.Splats[i];
                     const uint32_t x = uint32_t(splat.Path.Raster.X * FullImageWidth(settings));
                     const uint32_t y = uint32_t(splat.Path.Raster.Y * FullImageHeight(settings));
                     if (x < settings.TileX || y < settings.TileY || x - settings.TileX >= settings.Width ||
                         y - settings.TileY >= settings.Height)
                         continue;
-                    auto& pixel = pass[size_t(y - settings.TileY) * settings.Width + x - settings.TileX];
+                    Arvo::RayTracing::Cpu::PixelSum& pixel = pass[size_t(y - settings.TileY) * settings.Width + x - settings.TileX];
                     pixel.Red += splat.Weight * splat.Path.Radiance.X;
                     pixel.Green += splat.Weight * splat.Path.Radiance.Y;
                     pixel.Blue += splat.Weight * splat.Path.Radiance.Z;
@@ -608,7 +622,7 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
         }
         for (size_t pixel = 0; pixel < pass.size(); ++pixel)
         {
-            const auto& value = pass[pixel];
+            const Arvo::RayTracing::Cpu::PixelSum& value = pass[pixel];
             const Float3 radiance(float(value.Red), float(value.Green), float(value.Blue));
             if (!Finite(radiance))
             {
@@ -623,15 +637,7 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
             }
         }
     }
-    if (diagnostics)
-        for (const auto& chain : chains)
-        {
-            diagnostics->Proposals += chain.Statistics.Proposals;
-            diagnostics->Accepted += chain.Statistics.Accepted;
-            diagnostics->LargeSteps += chain.Statistics.LargeSteps;
-            diagnostics->RejectedPositive += chain.Statistics.RejectedPositive;
-        }
     statistics.CompletedPixels.fetch_add(pass.size(), std::memory_order_relaxed);
-    return !stopped();
+    return !(cancellation && cancellation());
 }
 } // namespace Arvo::RayTracing::Cpu

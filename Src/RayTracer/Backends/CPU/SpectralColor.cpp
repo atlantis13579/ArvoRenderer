@@ -42,7 +42,7 @@ Float3 SpectrumToXYZ(const WavelengthPacket& packet, const SampledSpectrum& spec
     {
         if (packet.Pdf[lane] <= 0)
             continue;
-        const auto matching = CieMatching(packet.Lambda[lane]);
+        const Arvo::RayTracing::Float3 matching = CieMatching(packet.Lambda[lane]);
         const double weight =
             double(spectrum.Value[lane]) / packet.Pdf[lane] / SpectralPacketSize / MatchingYIntegral;
         x += matching.X * weight;

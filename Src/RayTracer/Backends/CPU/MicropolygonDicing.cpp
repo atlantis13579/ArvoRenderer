@@ -36,9 +36,9 @@ Float3 Unit(Float3 value)
 uint32_t Plan(const M::Patch& patch, const M::Controls& controls)
 {
     Float3 low = Vector(patch.Corners[0].Position), high = low;
-    for (const auto& vertex : patch.Corners)
+    for (const Arvo::RayTracing::MicropolygonData::Vertex& vertex : patch.Corners)
     {
-        const auto p = Vector(vertex.Position);
+        const Arvo::RayTracing::Float3 p = Vector(vertex.Position);
         low = {std::min(low.X, p.X), std::min(low.Y, p.Y), std::min(low.Z, p.Z)};
         high = {std::max(high.X, p.X), std::max(high.Y, p.Y), std::max(high.Z, p.Z)};
     }
@@ -112,7 +112,7 @@ M::Vertex Vertex(const M::Patch& patch, uint32_t i, uint32_t j, uint32_t segment
             uint32_t first = (corner + 1) % 3, second = (corner + 2) % 3;
             if (ids[first] > ids[second])
                 std::swap(first, second);
-            const auto a = Vector(patch.Corners[first].Position), b = Vector(patch.Corners[second].Position);
+            const Arvo::RayTracing::Float3 a = Vector(patch.Corners[first].Position), b = Vector(patch.Corners[second].Position);
             // Endpoints retain their exact bits; both adjacent patches use the
             // same ordered interpolation for all other shared-edge samples.
             position = weights[first] == 0    ? b
@@ -123,7 +123,7 @@ M::Vertex Vertex(const M::Patch& patch, uint32_t i, uint32_t j, uint32_t segment
         }
     if (!edge)
     {
-        const auto a = Vector(patch.Corners[0].Position);
+        const Arvo::RayTracing::Float3 a = Vector(patch.Corners[0].Position);
         position = a + (Vector(patch.Corners[1].Position) - a) * barycentric.Y +
                    (Vector(patch.Corners[2].Position) - a) * barycentric.Z;
     }
@@ -159,7 +159,7 @@ bool MicropolygonPass(const M::Controls& controls, const std::vector<M::Patch>& 
         {
             if (cancelled && cancelled())
                 return false;
-            auto& word = output[patches[patch].Metadata.Z];
+            unsigned int& word = output[patches[patch].Metadata.Z];
             word = std::max(word, Plan(patches[patch], controls));
         }
         return true;
@@ -174,7 +174,7 @@ bool MicropolygonPass(const M::Controls& controls, const std::vector<M::Patch>& 
             return false;
         while (triangle >= ranges[patch].End)
             ++patch;
-        const auto& range = ranges[patch];
+        const Arvo::RayTracing::MicropolygonData::Range& range = ranges[patch];
         const uint32_t local = triangle - range.First, n = range.Segments;
         uint32_t row = 0, remaining = local;
         while (remaining >= 2 * (n - row) - 1)

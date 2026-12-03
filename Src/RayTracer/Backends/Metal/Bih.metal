@@ -19,7 +19,8 @@ bool IntersectBih(
     thread uint2& primitiveTests)
 {
     hit.PrimitiveIndex = InvalidPrimitiveIndex;
-    if (object.NodeCount == 0u) return false;
+    if (object.NodeCount == 0u)
+        return false;
     BihVisit current = {0u, ray.MinimumDistance, min(ray.MaximumDistance, hit.Distance)};
     const float3 lower = float3(object.Nodes[0].Minimum), upper = float3(object.Nodes[0].Maximum);
     for (uint axis = 0u; axis < BihLeafAxis; ++axis)
@@ -28,7 +29,8 @@ bool IntersectBih(
         const float origin = ray.Origin[axis];
         if (direction == 0.0f)
         {
-            if (origin < lower[axis] || origin > upper[axis]) return false;
+            if (origin < lower[axis] || origin > upper[axis])
+                return false;
         }
         else
         {
@@ -36,7 +38,8 @@ bool IntersectBih(
             const float upperTime = (upper[axis] - origin) / direction;
             current.Entry = max(current.Entry, min(lowerTime, upperTime));
             current.Exit = min(current.Exit, max(lowerTime, upperTime));
-            if (current.Entry > current.Exit) return false;
+            if (current.Entry > current.Exit)
+                return false;
         }
     }
 
@@ -95,7 +98,8 @@ bool IntersectBih(
                             current = right;
                         }
                     }
-                    else current = leftVisible ? left : right;
+                    else
+                        current = leftVisible ? left : right;
                     continue;
                 }
             }
@@ -111,19 +115,23 @@ bool IntersectBih(
                     if ((encoded & SphereBit) != 0u)
                     {
                         originalIndex = object.TriangleCount + (encoded & ~SphereBit);
-                        accepted = IntersectSphere(object.Spheres[encoded & ~SphereBit], ray, proposed);
+                        accepted = IntersectSphere(object.Spheres[encoded & ~SphereBit], object.Surface, ray, proposed);
                     }
-                    else accepted = IntersectTriangle(object.Triangles[encoded], ray, proposed);
+                    else
+                        accepted = IntersectTriangle(object.Triangles[encoded], object.Surface, ray, proposed);
                     if (!accepted || proposed.Distance > hit.Distance
-                        || (proposed.Distance == hit.Distance && originalIndex >= hit.PrimitiveIndex)) continue;
+                        || (proposed.Distance == hit.Distance && originalIndex >= hit.PrimitiveIndex))
+                        continue;
                     proposed.PrimitiveIndex = originalIndex;
                     hit = proposed;
                     found = true;
-                    if (anyHit) return true;
+                    if (anyHit)
+                        return true;
                 }
             }
         }
-        if (count == 0u) break;
+        if (count == 0u)
+            break;
         current = deferred[--count];
     }
     return found;

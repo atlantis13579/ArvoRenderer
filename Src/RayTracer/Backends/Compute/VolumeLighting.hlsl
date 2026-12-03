@@ -112,5 +112,35 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
                       weight;
         }
     }
+    if (HasEnvironmentMap())
+    {
+        const uint domain = (bounce + 1u) * BounceSeedMultiplier ^ 0x454e564cu;
+        for (uint proposal = 0; proposal < 2; ++proposal)
+        {
+            if ((proposal == 0 && !nee) || (proposal == 1 && nee && ((TransportFlags >> MisShift) & MisMask) == NoMis))
+            {
+                continue;
+            }
+            float pdf = 0;
+            const float2 variates = Sample2D(samples, domain ^ (proposal * PhaseDirectScramble));
+            float3 direction;
+            if (proposal == 0)
+            {
+                direction = SampleEnvironmentMap(variates, pdf);
+            }
+            else
+            {
+                direction = MediumSampleDirection(incoming, medium.Anisotropy, variates, importance, pdf);
+            }
+            if (pdf > 0)
+            {
+                const float phase = MediumPhase(dot(incoming, direction), medium.Anisotropy);
+                const float competitor = proposal == 0 ? (importance ? phase : 1 / (4 * Pi)) : EnvironmentMapPdf(direction);
+                const float weight = (nee ? MisWeight(pdf, competitor) : 1) * phase / pdf;
+                const float3 emitted = DirectEnvironmentRadiance(direction, wavelength);
+                direct += VolumeIncident(medium, position, direction, MaximumRayDistance, emitted, true, shadowRays, primitiveTests, wavelength, sceneTime) * weight;
+            }
+        }
+    }
     return direct;
 }

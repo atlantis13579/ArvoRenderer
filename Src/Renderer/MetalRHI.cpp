@@ -100,16 +100,17 @@ namespace Arvo::Renderer
 
 			bool Load(std::string& error)
 			{
-				if (MessageSend != nullptr) return true;
-				ObjCRuntime = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_LOCAL);
-				Foundation = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY | RTLD_LOCAL);
-				Metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
-				if (ObjCRuntime == nullptr || Foundation == nullptr || Metal == nullptr)
-				{
-					const char* dynamicError = dlerror();
-					error = dynamicError ? dynamicError : "Metal framework loading failed";
-					return false;
-				}
+                            if (MessageSend != nullptr)
+                                return true;
+                            ObjCRuntime = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_LOCAL);
+                            Foundation = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY | RTLD_LOCAL);
+                            Metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
+                            if (ObjCRuntime == nullptr || Foundation == nullptr || Metal == nullptr)
+                            {
+                                const char *dynamicError = dlerror();
+                                error = dynamicError ? dynamicError : "Metal framework loading failed";
+                                return false;
+                            }
 				GetClass = reinterpret_cast<GetClassFunction>(dlsym(ObjCRuntime, "objc_getClass"));
 				RegisterSelector = reinterpret_cast<RegisterSelectorFunction>(dlsym(ObjCRuntime, "sel_registerName"));
 				MessageSend = dlsym(ObjCRuntime, "objc_msgSend");
@@ -143,7 +144,7 @@ namespace Arvo::Renderer
 		ReturnType Send(ObjCObject object, const char* selectorName, ArgumentTypes... arguments)
 		{
 			using Function = ReturnType (*)(ObjCObject, ObjCSelector, ArgumentTypes...);
-			const auto function = reinterpret_cast<Function>(Runtime().MessageSend);
+			const Function function = reinterpret_cast<Function>(Runtime().MessageSend);
 			return function(object, Runtime().RegisterSelector(selectorName), arguments...);
 		}
 
@@ -159,15 +160,17 @@ namespace Arvo::Renderer
 
 		void ReleaseObject(ObjCObject object)
 		{
-			if (object != nullptr) Send<void>(object, "release");
-		}
+                    if (object != nullptr)
+                        Send<void>(object, "release");
+                }
 
 		std::string ErrorDescription(ObjCObject error)
 		{
-			if (error == nullptr) return "unknown Metal error";
-			ObjCObject description = Send<ObjCObject>(error, "localizedDescription");
-			const char* utf8 = description ? Send<const char*>(description, "UTF8String") : nullptr;
-			return utf8 ? utf8 : "unknown Metal error";
+                    if (error == nullptr)
+                        return "unknown Metal error";
+                    ObjCObject description = Send<ObjCObject>(error, "localizedDescription");
+                    const char *utf8 = description ? Send<const char *>(description, "UTF8String") : nullptr;
+                    return utf8 ? utf8 : "unknown Metal error";
 		}
 
 		std::size_t AlignUp(std::size_t value, std::size_t alignment)
@@ -327,17 +330,21 @@ void ApplyShadowAlpha(
 {
     if (constants.MaterialParameters.z > 0.0)
     {
-        if (alpha < constants.MaterialParameters.z) discard_fragment();
+        if (alpha < constants.MaterialParameters.z)
+            discard_fragment();
         return;
     }
     if (constants.RenderParameters.w > 0.5)
     {
-        if (alpha <= 0.0) discard_fragment();
-        if (alpha >= 1.0) return;
+        if (alpha <= 0.0)
+            discard_fragment();
+        if (alpha >= 1.0)
+            return;
         float threshold = fract(
             52.9829189 *
             fract(dot(floor(pixelPosition), float2(0.06711056, 0.00583715))));
-        if (alpha < threshold) discard_fragment();
+        if (alpha < threshold)
+            discard_fragment();
     }
 }
 
@@ -362,7 +369,8 @@ float SampleShadow(
 
     const uint width = shadowMap.get_width();
     const uint height = shadowMap.get_height();
-    if (width == 0 || height == 0) return 1.0;
+    if (width == 0 || height == 0)
+        return 1.0;
     float directionLengthSquared = dot(directionToLight, directionToLight);
     float3 direction = directionLengthSquared > 1.0e-12
         ? directionToLight * rsqrt(directionLengthSquared)
@@ -423,8 +431,10 @@ float3 ResolveSurfaceNormal(
     bool frontFacing)
 {
     float3 normal = NormalizeSafe(input.Normal, float3(0.0, 1.0, 0.0));
-    if (!frontFacing) normal = -normal;
-    if (constants.TextureFlags.y == 0) return normal;
+    if (!frontFacing)
+        normal = -normal;
+    if (constants.TextureFlags.y == 0)
+        return normal;
     float3 positionDx = dfdx(input.WorldPosition);
     float3 positionDy = dfdy(input.WorldPosition);
     float2 texCoordDx = dfdx(input.TexCoord);
@@ -432,7 +442,8 @@ float3 ResolveSurfaceNormal(
     float determinant =
         texCoordDx.x * texCoordDy.y -
         texCoordDx.y * texCoordDy.x;
-    if (abs(determinant) < 1.0e-10) return normal;
+    if (abs(determinant) < 1.0e-10)
+        return normal;
     float inverseDeterminant = 1.0 / determinant;
     float3 tangent =
         (positionDx * texCoordDy.y - positionDy * texCoordDx.y) *
@@ -472,10 +483,12 @@ void AccumulateLightSample(
     thread float3& specularLight)
 {
     float lengthSquared = dot(lightDirection, lightDirection);
-    if (lengthSquared <= 1.0e-12) return;
+    if (lengthSquared <= 1.0e-12)
+        return;
     float3 direction = lightDirection * rsqrt(lengthSquared);
     float normalToLight = max(dot(normal, direction), 0.0);
-    if (normalToLight <= 0.0) return;
+    if (normalToLight <= 0.0)
+        return;
     float3 visibleRadiance = radiance * visibility;
     diffuseLight += visibleRadiance * normalToLight;
     float3 halfVector = NormalizeSafe(direction + viewDirection, normal);
@@ -652,10 +665,11 @@ fragment void {{SHADOW_ENTRY}}(
 
 		bool CheckThread(const char* operation)
 		{
-			if (!Initialized) return Fail("Metal RHI is not initialized");
-			if (OwnerThread != std::this_thread::get_id())
-				return Fail(std::string(operation) + " must execute on the owning Metal RHI thread");
-			return true;
+                    if (!Initialized)
+                        return Fail("Metal RHI is not initialized");
+                    if (OwnerThread != std::this_thread::get_id())
+                        return Fail(std::string(operation) + " must execute on the owning Metal RHI thread");
+                    return true;
 		}
 
 		void SetLabel(ObjCObject object, const std::string& label)
@@ -697,27 +711,30 @@ fragment void {{SHADOW_ENTRY}}(
 		bool CommandSucceeded(ObjCObject commandBuffer, const char* operation)
 		{
 			const NSUInteger status = Send<NSUInteger>(commandBuffer, "status");
-			if (status != CommandBufferStatusError) return true;
-			return Fail(std::string(operation) + ": "
+                        if (status != CommandBufferStatusError)
+                            return true;
+                        return Fail(std::string(operation) + ": "
 				+ ErrorDescription(Send<ObjCObject>(commandBuffer, "error")));
 		}
 
 		bool UploadTexture(ObjCObject texture, int width, int height,
 			std::size_t bytesPerPixel, const void* source)
 		{
-			if (source == nullptr) return true;
-			const std::size_t sourcePitch = static_cast<std::size_t>(width) * bytesPerPixel;
-			const std::size_t stagingPitch = AlignUp(sourcePitch, 256);
-			const std::size_t stagingSize = stagingPitch * static_cast<std::size_t>(height);
-			ObjCObject pool = Send<ObjCObject>(GetClass("NSAutoreleasePool"), "new");
-			ObjCObject staging = Send<ObjCObject, NSUInteger, NSUInteger>(Device,
-				"newBufferWithLength:options:", stagingSize, static_cast<NSUInteger>(0));
-			if (staging == nullptr)
-			{
-				if (pool) Send<void>(pool, "drain");
-				return Fail("Metal failed to allocate a texture upload buffer");
-			}
-			auto* destination = static_cast<std::uint8_t*>(Send<void*>(staging, "contents"));
+                    if (source == nullptr)
+                        return true;
+                    const std::size_t sourcePitch = static_cast<std::size_t>(width) * bytesPerPixel;
+                    const std::size_t stagingPitch = AlignUp(sourcePitch, 256);
+                    const std::size_t stagingSize = stagingPitch * static_cast<std::size_t>(height);
+                    ObjCObject pool = Send<ObjCObject>(GetClass("NSAutoreleasePool"), "new");
+                    ObjCObject staging = Send<ObjCObject, NSUInteger, NSUInteger>(Device,
+                                                                                  "newBufferWithLength:options:", stagingSize, static_cast<NSUInteger>(0));
+                    if (staging == nullptr)
+                    {
+                        if (pool)
+                            Send<void>(pool, "drain");
+                        return Fail("Metal failed to allocate a texture upload buffer");
+                    }
+			std::uint8_t* destination = static_cast<std::uint8_t*>(Send<void*>(staging, "contents"));
 			for (int row = 0; row < height; ++row)
 			{
 				std::memcpy(destination + static_cast<std::size_t>(row) * stagingPitch,
@@ -729,8 +746,9 @@ fragment void {{SHADOW_ENTRY}}(
 			if (blit == nullptr)
 			{
 				ReleaseObject(staging);
-				if (pool) Send<void>(pool, "drain");
-				return Fail("Metal failed to create a texture upload command encoder");
+                                if (pool)
+                                    Send<void>(pool, "drain");
+                                return Fail("Metal failed to create a texture upload command encoder");
 			}
 			const MTLSize size { static_cast<NSUInteger>(width), static_cast<NSUInteger>(height), 1 };
 			const MTLOrigin origin { 0, 0, 0 };
@@ -744,8 +762,9 @@ fragment void {{SHADOW_ENTRY}}(
 			Send<void>(commandBuffer, "waitUntilCompleted");
 			const bool succeeded = CommandSucceeded(commandBuffer, "Metal texture upload failed");
 			ReleaseObject(staging);
-			if (pool) Send<void>(pool, "drain");
-			return succeeded;
+                        if (pool)
+                            Send<void>(pool, "drain");
+                        return succeeded;
 		}
 
 		ObjCObject CreatePipeline(
@@ -842,8 +861,9 @@ fragment void {{SHADOW_ENTRY}}(
 			ObjCObject state = Send<ObjCObject, ObjCObject>(Device,
 				"newDepthStencilStateWithDescriptor:", descriptor);
 			ReleaseObject(descriptor);
-			if (state == nullptr) Fail("Metal failed to create a depth-stencil state");
-			return state;
+                        if (state == nullptr)
+                            Fail("Metal failed to create a depth-stencil state");
+                        return state;
 		}
 
 		bool CreatePipelineObjects()
@@ -943,9 +963,11 @@ fragment void {{SHADOW_ENTRY}}(
 				Send<void>(FramePool, "drain");
 				FramePool = nullptr;
 			}
-			for (auto& pair : Buffers) ReleaseObject(pair.second.Buffer);
-			for (auto& pair : Textures) ReleaseObject(pair.second.Texture);
-			Buffers.clear();
+                        for (std::pair<const std::uint32_t, BufferResource>& pair : Buffers)
+                            ReleaseObject(pair.second.Buffer);
+                        for (std::pair<const std::uint32_t, TextureResource>& pair : Textures)
+                            ReleaseObject(pair.second.Texture);
+                        Buffers.clear();
 			Textures.clear();
 			ReleaseObject(DummyShadowTexture);
 			ReleaseObject(DummyColorTexture);
@@ -986,8 +1008,9 @@ fragment void {{SHADOW_ENTRY}}(
 			const std::size_t byteCount = rowPitch * static_cast<std::size_t>(height);
 			buffer = Send<ObjCObject, NSUInteger, NSUInteger>(Device,
 				"newBufferWithLength:options:", byteCount, static_cast<NSUInteger>(0));
-			if (buffer == nullptr) return Fail("Metal failed to allocate a readback buffer");
-			const MTLOrigin origin { 0, 0, 0 };
+                        if (buffer == nullptr)
+                            return Fail("Metal failed to allocate a readback buffer");
+                        const MTLOrigin origin { 0, 0, 0 };
 			const MTLSize size { static_cast<NSUInteger>(width), static_cast<NSUInteger>(height), 1 };
 			Send<void, ObjCObject, NSUInteger, NSUInteger, MTLOrigin, MTLSize, ObjCObject,
 				NSUInteger, NSUInteger, NSUInteger>(blit,
@@ -1002,7 +1025,7 @@ fragment void {{SHADOW_ENTRY}}(
 			std::vector<ElementType>& output)
 		{
 			output.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
-			const auto* source = static_cast<const std::uint8_t*>(Send<void*>(buffer, "contents"));
+			const std::uint8_t* source = static_cast<const std::uint8_t*>(Send<void*>(buffer, "contents"));
 			const std::size_t outputPitch = static_cast<std::size_t>(width) * sizeof(ElementType);
 			for (int row = 0; row < height; ++row)
 			{
@@ -1063,25 +1086,28 @@ fragment void {{SHADOW_ENTRY}}(
 
 	bool MetalRHI::Initialize(const RHICreateInfo& createInfo)
 	{
-		if (m_Impl->Initialized) return m_Impl->Fail("Metal RHI is already initialized");
-		if (createInfo.Width <= 0 || createInfo.Height <= 0
-			|| createInfo.Width > 16384 || createInfo.Height > 16384)
-			return m_Impl->Fail("Metal dimensions are invalid");
-		if (!Runtime().Load(m_Impl->LastError)) return false;
-		ObjCObject pool = Send<ObjCObject>(GetClass("NSAutoreleasePool"), "new");
-		m_Impl->Device = Runtime().CreateSystemDefaultDevice();
-		if (m_Impl->Device == nullptr)
-		{
-			if (pool) Send<void>(pool, "drain");
-			return m_Impl->Fail("Metal has no available system device");
-		}
+            if (m_Impl->Initialized)
+                return m_Impl->Fail("Metal RHI is already initialized");
+            if (createInfo.Width <= 0 || createInfo.Height <= 0 || createInfo.Width > 16384 || createInfo.Height > 16384)
+                return m_Impl->Fail("Metal dimensions are invalid");
+            if (!Runtime().Load(m_Impl->LastError))
+                return false;
+            ObjCObject pool = Send<ObjCObject>(GetClass("NSAutoreleasePool"), "new");
+            m_Impl->Device = Runtime().CreateSystemDefaultDevice();
+            if (m_Impl->Device == nullptr)
+            {
+                if (pool)
+                    Send<void>(pool, "drain");
+                return m_Impl->Fail("Metal has no available system device");
+            }
 		m_Impl->CommandQueue = Send<ObjCObject>(m_Impl->Device, "newCommandQueue");
 		if (m_Impl->CommandQueue == nullptr)
 		{
 			m_Impl->Fail("Metal failed to create a command queue");
 			m_Impl->ReleaseResources();
-			if (pool) Send<void>(pool, "drain");
-			return false;
+                        if (pool)
+                            Send<void>(pool, "drain");
+                        return false;
 		}
 		m_Impl->CreateInfo = createInfo;
 		if (!m_Impl->CreatePipelineObjects()
@@ -1089,8 +1115,9 @@ fragment void {{SHADOW_ENTRY}}(
 		{
 			const std::string error = m_Impl->LastError;
 			m_Impl->ReleaseResources();
-			if (pool) Send<void>(pool, "drain");
-			m_Impl->LastError = error;
+                        if (pool)
+                            Send<void>(pool, "drain");
+                        m_Impl->LastError = error;
 			return false;
 		}
 		m_Impl->DummyShadowTexture = m_Impl->CreateNativeTexture(1, 1, PixelFormatDepth32Float,
@@ -1101,8 +1128,9 @@ fragment void {{SHADOW_ENTRY}}(
 		{
 			const std::string error = m_Impl->LastError;
 			m_Impl->ReleaseResources();
-			if (pool) Send<void>(pool, "drain");
-			m_Impl->LastError = error;
+                        if (pool)
+                            Send<void>(pool, "drain");
+                        m_Impl->LastError = error;
 			return false;
 		}
 		m_Impl->DummyColorTexture = m_Impl->CreateNativeTexture(
@@ -1122,25 +1150,28 @@ fragment void {{SHADOW_ENTRY}}(
 		{
 			const std::string error = m_Impl->LastError;
 			m_Impl->ReleaseResources();
-			if (pool) Send<void>(pool, "drain");
-			m_Impl->LastError = error;
+                        if (pool)
+                            Send<void>(pool, "drain");
+                        m_Impl->LastError = error;
 			return false;
 		}
 		m_Impl->OwnerThread = std::this_thread::get_id();
 		m_Impl->Initialized = true;
 		m_Impl->LastError.clear();
-		if (pool) Send<void>(pool, "drain");
-		return true;
+                if (pool)
+                    Send<void>(pool, "drain");
+                return true;
 	}
 
 	void MetalRHI::Shutdown()
 	{
-		if (!m_Impl) return;
-		m_Impl->ReleaseResources();
-		m_Impl->Initialized = false;
-		m_Impl->FrameOpen = false;
-		m_Impl->PassOpen = false;
-		m_Impl->OwnerThread = {};
+            if (!m_Impl)
+                return;
+            m_Impl->ReleaseResources();
+            m_Impl->Initialized = false;
+            m_Impl->FrameOpen = false;
+            m_Impl->PassOpen = false;
+            m_Impl->OwnerThread = {};
 	}
 
 	bool MetalRHI::IsInitialized() const { return m_Impl->Initialized; }
@@ -1163,8 +1194,9 @@ fragment void {{SHADOW_ENTRY}}(
 		if (!m_Impl->CheckThread("Resize") || m_Impl->FrameOpen || width <= 0 || height <= 0
 			|| width > 16384 || height > 16384)
 			return m_Impl->Fail("Metal cannot resize in its current state");
-		if (!m_Impl->CreateOffscreenTargets(width, height)) return false;
-		m_Impl->CreateInfo.Width = width;
+                if (!m_Impl->CreateOffscreenTargets(width, height))
+                    return false;
+                m_Impl->CreateInfo.Width = width;
 		m_Impl->CreateInfo.Height = height;
 		return true;
 	}
@@ -1179,8 +1211,9 @@ fragment void {{SHADOW_ENTRY}}(
 		Impl::BufferResource resource;
 		resource.Description = desc;
 		resource.Bytes.resize(desc.SizeInBytes);
-		if (initialData) std::memcpy(resource.Bytes.data(), initialData, desc.SizeInBytes);
-		resource.Buffer = Send<ObjCObject, NSUInteger, NSUInteger>(m_Impl->Device,
+                if (initialData)
+                    std::memcpy(resource.Bytes.data(), initialData, desc.SizeInBytes);
+                resource.Buffer = Send<ObjCObject, NSUInteger, NSUInteger>(m_Impl->Device,
 			"newBufferWithLength:options:", desc.SizeInBytes, static_cast<NSUInteger>(0));
 		if (resource.Buffer == nullptr)
 		{
@@ -1197,25 +1230,27 @@ fragment void {{SHADOW_ENTRY}}(
 
 	bool MetalRHI::UpdateBuffer(BufferHandle buffer, std::size_t offset, const void* data, std::size_t size)
 	{
-		if (!m_Impl->CheckThread("UpdateBuffer")) return false;
-		auto iterator = m_Impl->Buffers.find(buffer.Value);
-		if (iterator == m_Impl->Buffers.end() || data == nullptr || size == 0
-			|| offset > iterator->second.Bytes.size() || size > iterator->second.Bytes.size() - offset)
-			return m_Impl->Fail("Metal buffer update is invalid");
-		std::memcpy(iterator->second.Bytes.data() + offset, data, size);
-		std::memcpy(static_cast<std::uint8_t*>(Send<void*>(iterator->second.Buffer, "contents")) + offset,
-			data, size);
-		return true;
+            if (!m_Impl->CheckThread("UpdateBuffer"))
+                return false;
+            auto iterator = m_Impl->Buffers.find(buffer.Value);
+            if (iterator == m_Impl->Buffers.end() || data == nullptr || size == 0 || offset > iterator->second.Bytes.size() || size > iterator->second.Bytes.size() - offset)
+                return m_Impl->Fail("Metal buffer update is invalid");
+            std::memcpy(iterator->second.Bytes.data() + offset, data, size);
+            std::memcpy(static_cast<std::uint8_t *>(Send<void *>(iterator->second.Buffer, "contents")) + offset,
+                        data, size);
+            return true;
 	}
 
 	bool MetalRHI::DestroyBuffer(BufferHandle buffer)
 	{
-		if (!m_Impl->CheckThread("DestroyBuffer")) return false;
-		auto iterator = m_Impl->Buffers.find(buffer.Value);
-		if (!buffer || iterator == m_Impl->Buffers.end()) return m_Impl->Fail("Metal buffer handle is invalid");
-		ReleaseObject(iterator->second.Buffer);
-		m_Impl->Buffers.erase(iterator);
-		return true;
+            if (!m_Impl->CheckThread("DestroyBuffer"))
+                return false;
+            auto iterator = m_Impl->Buffers.find(buffer.Value);
+            if (!buffer || iterator == m_Impl->Buffers.end())
+                return m_Impl->Fail("Metal buffer handle is invalid");
+            ReleaseObject(iterator->second.Buffer);
+            m_Impl->Buffers.erase(iterator);
+            return true;
 	}
 
 	TextureHandle MetalRHI::CreateTexture(const TextureDesc& desc, const void* initialData)
@@ -1232,8 +1267,9 @@ fragment void {{SHADOW_ENTRY}}(
 				? PixelFormatRGBA8UnormSRGB
 				: PixelFormatRGBA8Unorm);
 		NSUInteger usage = TextureUsageShaderRead;
-		if (desc.RenderTarget) usage |= TextureUsageRenderTarget;
-		Impl::TextureResource resource;
+                if (desc.RenderTarget)
+                    usage |= TextureUsageRenderTarget;
+                Impl::TextureResource resource;
 		resource.Description = desc;
 		resource.Texture = m_Impl->CreateNativeTexture(desc.Width, desc.Height, format, usage, desc.DebugName);
 		const std::size_t bytesPerPixel = desc.Format == TextureFormat::Depth32 ? sizeof(float) : 4;
@@ -1250,13 +1286,16 @@ fragment void {{SHADOW_ENTRY}}(
 
 	bool MetalRHI::DestroyTexture(TextureHandle texture)
 	{
-		if (!m_Impl->CheckThread("DestroyTexture")) return false;
-		auto iterator = m_Impl->Textures.find(texture.Value);
-		if (!texture || iterator == m_Impl->Textures.end()) return m_Impl->Fail("Metal texture handle is invalid");
-		ReleaseObject(iterator->second.Texture);
-		m_Impl->Textures.erase(iterator);
-		if (m_Impl->LastShadowTexture == texture) m_Impl->LastShadowTexture = {};
-		return true;
+            if (!m_Impl->CheckThread("DestroyTexture"))
+                return false;
+            auto iterator = m_Impl->Textures.find(texture.Value);
+            if (!texture || iterator == m_Impl->Textures.end())
+                return m_Impl->Fail("Metal texture handle is invalid");
+            ReleaseObject(iterator->second.Texture);
+            m_Impl->Textures.erase(iterator);
+            if (m_Impl->LastShadowTexture == texture)
+                m_Impl->LastShadowTexture = {};
+            return true;
 	}
 
 	bool MetalRHI::BeginFrame()
@@ -1268,9 +1307,10 @@ fragment void {{SHADOW_ENTRY}}(
 		m_Impl->CommandBuffer = commandBuffer ? Send<ObjCObject>(commandBuffer, "retain") : nullptr;
 		if (m_Impl->CommandBuffer == nullptr)
 		{
-			if (m_Impl->FramePool) Send<void>(m_Impl->FramePool, "drain");
-			m_Impl->FramePool = nullptr;
-			return m_Impl->Fail("Metal failed to create a command buffer");
+                    if (m_Impl->FramePool)
+                        Send<void>(m_Impl->FramePool, "drain");
+                    m_Impl->FramePool = nullptr;
+                    return m_Impl->Fail("Metal failed to create a command buffer");
 		}
 		m_Impl->PendingFrame = {};
 		m_Impl->PendingFrame.Backend = RHIBackend::Metal;
@@ -1330,8 +1370,9 @@ fragment void {{SHADOW_ENTRY}}(
 		if (desc.Target)
 		{
 			auto iterator = m_Impl->Textures.find(desc.Target.Value);
-			if (iterator == m_Impl->Textures.end()) return m_Impl->Fail("Metal pass target is invalid");
-			width = iterator->second.Description.Width;
+                        if (iterator == m_Impl->Textures.end())
+                            return m_Impl->Fail("Metal pass target is invalid");
+                        width = iterator->second.Description.Width;
 			height = iterator->second.Description.Height;
 			if (!iterator->second.Description.RenderTarget)
 				return m_Impl->Fail("Metal pass target is not renderable");
@@ -1408,46 +1449,51 @@ fragment void {{SHADOW_ENTRY}}(
 
 	bool MetalRHI::BindWorldTransform(const Matrix4& value)
 	{
-		if (!m_Impl->CheckThread("BindWorldTransform") || !m_Impl->PassOpen) return false;
-		m_Impl->BoundWorld = value;
-		m_Impl->WorldBound = true;
-		return true;
+            if (!m_Impl->CheckThread("BindWorldTransform") || !m_Impl->PassOpen)
+                return false;
+            m_Impl->BoundWorld = value;
+            m_Impl->WorldBound = true;
+            return true;
 	}
 
 	bool MetalRHI::BindViewProjection(const Matrix4& value)
 	{
-		if (!m_Impl->CheckThread("BindViewProjection") || !m_Impl->PassOpen) return false;
-		m_Impl->BoundViewProjection = value;
-		m_Impl->ViewProjectionBound = true;
-		return true;
+            if (!m_Impl->CheckThread("BindViewProjection") || !m_Impl->PassOpen)
+                return false;
+            m_Impl->BoundViewProjection = value;
+            m_Impl->ViewProjectionBound = true;
+            return true;
 	}
 
 	bool MetalRHI::BindLightViewProjection(const Matrix4& value)
 	{
-		if (!m_Impl->CheckThread("BindLightViewProjection") || !m_Impl->PassOpen) return false;
-		m_Impl->BoundLightViewProjection = value;
-		m_Impl->LightViewProjectionBound = true;
-		return true;
+            if (!m_Impl->CheckThread("BindLightViewProjection") || !m_Impl->PassOpen)
+                return false;
+            m_Impl->BoundLightViewProjection = value;
+            m_Impl->LightViewProjectionBound = true;
+            return true;
 	}
 
 	bool MetalRHI::BindVertexBuffer(BufferHandle buffer)
 	{
-		if (!m_Impl->CheckThread("BindVertexBuffer") || !m_Impl->PassOpen) return false;
-		auto iterator = m_Impl->Buffers.find(buffer.Value);
-		if (iterator == m_Impl->Buffers.end() || iterator->second.Description.Usage != BufferUsage::Vertex)
-			return m_Impl->Fail("Metal vertex buffer is invalid");
-		m_Impl->BoundVertexBuffer = buffer;
-		return true;
+            if (!m_Impl->CheckThread("BindVertexBuffer") || !m_Impl->PassOpen)
+                return false;
+            auto iterator = m_Impl->Buffers.find(buffer.Value);
+            if (iterator == m_Impl->Buffers.end() || iterator->second.Description.Usage != BufferUsage::Vertex)
+                return m_Impl->Fail("Metal vertex buffer is invalid");
+            m_Impl->BoundVertexBuffer = buffer;
+            return true;
 	}
 
 	bool MetalRHI::BindIndexBuffer(BufferHandle buffer)
 	{
-		if (!m_Impl->CheckThread("BindIndexBuffer") || !m_Impl->PassOpen) return false;
-		auto iterator = m_Impl->Buffers.find(buffer.Value);
-		if (iterator == m_Impl->Buffers.end() || iterator->second.Description.Usage != BufferUsage::Index)
-			return m_Impl->Fail("Metal index buffer is invalid");
-		m_Impl->BoundIndexBuffer = buffer;
-		return true;
+            if (!m_Impl->CheckThread("BindIndexBuffer") || !m_Impl->PassOpen)
+                return false;
+            auto iterator = m_Impl->Buffers.find(buffer.Value);
+            if (iterator == m_Impl->Buffers.end() || iterator->second.Description.Usage != BufferUsage::Index)
+                return m_Impl->Fail("Metal index buffer is invalid");
+            m_Impl->BoundIndexBuffer = buffer;
+            return true;
 	}
 
 	bool MetalRHI::DrawIndexed(std::uint32_t firstIndex, std::uint32_t indexCount, std::int32_t baseVertex)
@@ -1467,7 +1513,7 @@ fragment void {{SHADOW_ENTRY}}(
 			|| index->second.Bytes.size() % sizeof(std::uint32_t) != 0 || indexCount % 3 != 0)
 			return m_Impl->Fail("Metal DrawIndexed requires complete vertices and triangle-list indices");
 		const std::size_t availableVertices = vertex->second.Bytes.size() / sizeof(Vertex);
-		const auto* indices = reinterpret_cast<const std::uint32_t*>(index->second.Bytes.data());
+		const std::uint32_t* indices = reinterpret_cast<const std::uint32_t*>(index->second.Bytes.data());
 		for (std::size_t offset = firstIndex; offset < static_cast<std::size_t>(firstIndex) + indexCount; ++offset)
 		{
 			const std::int64_t resolved = static_cast<std::int64_t>(indices[offset]) + baseVertex;
@@ -1497,22 +1543,26 @@ fragment void {{SHADOW_ENTRY}}(
 			m_Impl->DummyColorTexture,
 			m_Impl->DummyColorTexture,
 			m_Impl->DummyColorTexture };
-		auto resolveSurfaceTexture = [&](TextureHandle handle, const char* usage,
-			ObjCObject& nativeTexture)
-		{
-			if (!handle) return true;
-			auto texture = m_Impl->Textures.find(handle.Value);
-			if (texture == m_Impl->Textures.end()
-				|| texture->second.Description.Format != TextureFormat::RGBA8
-				|| texture->second.Texture == nullptr)
-			{
-				return m_Impl->Fail(
-					std::string("Metal ") + usage + " texture is invalid");
-			}
-			nativeTexture = texture->second.Texture;
-			return true;
-		};
-		if (!resolveSurfaceTexture(
+        struct SurfaceTextureResolver
+        {
+            Impl& State;
+
+            bool operator()(TextureHandle handle, const char* usage, ObjCObject& nativeTexture) const
+            {
+                if (!handle)
+                    return true;
+                auto texture = State.Textures.find(handle.Value);
+                if (texture == State.Textures.end() || texture->second.Description.Format != TextureFormat::RGBA8 ||
+                    texture->second.Texture == nullptr)
+                {
+                    return State.Fail(std::string("Metal ") + usage + " texture is invalid");
+                }
+                nativeTexture = texture->second.Texture;
+                return true;
+            }
+        };
+        const SurfaceTextureResolver resolveSurfaceTexture{*m_Impl};
+                if (!resolveSurfaceTexture(
 				m_Impl->BoundPipeline.DiffuseTexture,
 				"diffuse",
 				surfaceTextures[0])
@@ -1625,18 +1675,17 @@ fragment void {{SHADOW_ENTRY}}(
 			static_cast<std::uint32_t>(m_Impl->PendingFrame.Passes.size());
 		m_Impl->PendingFrame.Width = static_cast<std::uint32_t>(m_Impl->CreateInfo.Width);
 		m_Impl->PendingFrame.Height = static_cast<std::uint32_t>(m_Impl->CreateInfo.Height);
-		const bool captureDepth = IsDepthCaptureRequired() || m_Impl->CreateInfo.CaptureDiagnosticBuffers ||
+		const bool captureDepth = IsDepthCaptureRequired() ||
 			m_Impl->PendingFrame.Statistics.OutlineDrawCallCount > 0;
 
 		ObjCObject colorReadback = nullptr;
 		ObjCObject depthReadback = nullptr;
-		ObjCObject shadowReadback = nullptr;
 		std::size_t colorPitch = 0;
 		std::size_t depthPitch = 0;
-		std::size_t shadowPitch = 0;
 		ObjCObject blit = Send<ObjCObject>(m_Impl->CommandBuffer, "blitCommandEncoder");
-		if (blit == nullptr) return m_Impl->Fail("Metal failed to create a readback command encoder");
-		bool enqueued = m_Impl->EnqueueReadback(blit, m_Impl->ColorTexture,
+                if (blit == nullptr)
+                    return m_Impl->Fail("Metal failed to create a readback command encoder");
+                bool enqueued = m_Impl->EnqueueReadback(blit, m_Impl->ColorTexture,
 			m_Impl->CreateInfo.Width, m_Impl->CreateInfo.Height, 4, colorReadback, colorPitch);
 		if (enqueued && captureDepth)
 		{
@@ -1644,25 +1693,11 @@ fragment void {{SHADOW_ENTRY}}(
 				m_Impl->CreateInfo.Width, m_Impl->CreateInfo.Height,
 				sizeof(float), depthReadback, depthPitch);
 		}
-		Impl::TextureResource* shadow = nullptr;
-		if (enqueued && m_Impl->CreateInfo.CaptureDiagnosticBuffers &&
-			m_Impl->LastShadowTexture)
-		{
-			auto iterator = m_Impl->Textures.find(m_Impl->LastShadowTexture.Value);
-			if (iterator != m_Impl->Textures.end())
-			{
-				shadow = &iterator->second;
-				enqueued = m_Impl->EnqueueReadback(blit, shadow->Texture,
-					shadow->Description.Width, shadow->Description.Height,
-					sizeof(float), shadowReadback, shadowPitch);
-			}
-		}
 		Send<void>(blit, "endEncoding");
 		if (!enqueued)
 		{
 			ReleaseObject(colorReadback);
 			ReleaseObject(depthReadback);
-			ReleaseObject(shadowReadback);
 			return false;
 		}
 		Send<void>(m_Impl->CommandBuffer, "commit");
@@ -1671,7 +1706,6 @@ fragment void {{SHADOW_ENTRY}}(
 		{
 			ReleaseObject(colorReadback);
 			ReleaseObject(depthReadback);
-			ReleaseObject(shadowReadback);
 			return false;
 		}
 		std::vector<std::uint32_t> colorPixels;
@@ -1685,16 +1719,8 @@ fragment void {{SHADOW_ENTRY}}(
 			m_Impl->CopyReadback(depthReadback, depthPitch, m_Impl->CreateInfo.Width,
 				m_Impl->CreateInfo.Height, m_Impl->PendingFrame.Depth32);
 		}
-		if (shadow != nullptr && shadowReadback != nullptr)
-		{
-			m_Impl->PendingFrame.ShadowWidth = static_cast<std::uint32_t>(shadow->Description.Width);
-			m_Impl->PendingFrame.ShadowHeight = static_cast<std::uint32_t>(shadow->Description.Height);
-			m_Impl->CopyReadback(shadowReadback, shadowPitch, shadow->Description.Width,
-				shadow->Description.Height, m_Impl->PendingFrame.ShadowDepth32);
-		}
 		ReleaseObject(colorReadback);
 		ReleaseObject(depthReadback);
-		ReleaseObject(shadowReadback);
 		ReleaseObject(m_Impl->CommandBuffer);
 		m_Impl->CommandBuffer = nullptr;
 		if (m_Impl->FramePool != nullptr)

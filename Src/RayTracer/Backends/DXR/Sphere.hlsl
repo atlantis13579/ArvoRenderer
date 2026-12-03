@@ -1,3 +1,10 @@
+#include "SurfaceTextureDeclarations.hlsli"
+float2 SphereCoordinates(float3 normal)
+{
+    const float spherePi = 3.14159265358979323846f;
+    return float2(0.5f + atan2(normal.z, normal.x) / (2 * spherePi),
+                  1 - acos(clamp(normal.y, -1, 1)) / spherePi);
+}
 // Analytic sphere intersection inside hardware-tested procedural AABBs.
 // DXR Functional Spec, "Intersection shaders" and "ReportHit":
 // https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#intersection-shaders
@@ -22,7 +29,8 @@ bool IntersectSphere(uint sphereIndex, float3 origin, float3 originalDirection, 
     float halfB = dot(offset, direction);
     float c = dot(offset, offset) - sphere.Radius * sphere.Radius;
     float discriminant = halfB * halfB - a * c;
-    if (discriminant < 0.0) return false;
+    if (discriminant < 0.0)
+        return false;
     float rootDiscriminant = sqrt(discriminant);
     // The q form avoids subtracting nearly equal values for the nearer root.
     float q = -halfB - (halfB >= 0.0 ? rootDiscriminant : -rootDiscriminant);
@@ -32,10 +40,21 @@ bool IntersectSphere(uint sphereIndex, float3 origin, float3 originalDirection, 
     float farDistance = max(first, second) / directionScale;
     // Procedural DXR permits closed endpoints; use the shared open interval
     // instead, matching fixed-function triangles and all renderer backends.
-    distance = nearDistance > minimumDistance ? nearDistance : farDistance;
-    if (!isfinite(distance) || distance <= minimumDistance || distance >= maximumDistance) return false;
-    normal = (offset + distance * originalDirection) / sphere.Radius;
-    return true;
+    const float roots[2] = {nearDistance, farDistance};
+    for (uint rootIndex = 0; rootIndex < 2; ++rootIndex)
+    {
+        distance = roots[rootIndex];
+        if (!isfinite(distance) || distance <= minimumDistance || distance >= maximumDistance)
+        {
+            continue;
+        }
+        normal = normalize(offset + distance * originalDirection);
+        if (SurfaceCovered(sphere.MaterialIndex, SphereCoordinates(normal), origin, originalDirection, distance))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 [shader("intersection")]
@@ -63,8 +82,13 @@ void SphereIntersection()
 Payload SphereSurface(uint sphereIndex, float distance, float3 outwardNormal, float3 direction)
 {
     Payload payload;
-    float3 normal = normalize(outwardNormal);
-    if (dot(normal, direction) > 0.0) normal = -normal;
+    const float3 geometricNormal = normalize(outwardNormal);
+    const float2 uv = SphereCoordinates(geometricNormal);
+    const float3 tangent = float3(-geometricNormal.z, 0, geometricNormal.x);
+    float3 normal = SurfaceMappedNormal(Spheres[sphereIndex].MaterialIndex, uv, geometricNormal, tangent,
+                                        cross(tangent, geometricNormal));
+    if (dot(normal, direction) > 0.0)
+        normal = -normal;
     payload.DistanceBits = asuint(distance);
     payload.Normal = normal;
     payload.GeometricNormal = normalize(outwardNormal);
@@ -78,16 +102,16 @@ Payload SphereSurface(uint sphereIndex, float distance, float3 outwardNormal, fl
     payload.Color = 1.0;
     payload.PrimitiveIndex = TriangleCount + sphereIndex;
     payload.MaterialIndex = Spheres[sphereIndex].MaterialIndex;
-    payload.TexCoord = 0.0;
-    payload.Flags = SurfaceHitFlag
+    payload.TexCoord = uv;
+    payload.Flags = SurfaceHitFlag | SurfaceTexCoordFlag
         | (frontFace ? SurfaceFrontFaceFlag : 0u);
     return payload;
 }
 
-[shader("closesthit")]
-void SphereClosestHit(inout Payload payload, in SphereAttributes attributes)
+[shader("closesthit")] void SphereClosestHit(inout Payload payload, in SphereAttributes attributes)
 {
-    if (RayTCurrent() >= asfloat(payload.DistanceBits)) return;
+    if (RayTCurrent() >= asfloat(payload.DistanceBits))
+        return;
     uint sphere = PrimitiveIndex();
     if (InstanceCount == 0)
         payload = SphereSurface(sphere, RayTCurrent(), attributes.Normal, WorldRayDirection());
@@ -101,9 +125,12 @@ void SphereClosestHit(inout Payload payload, in SphereAttributes attributes)
     }
 }
 
-[shader("anyhit")]
-void SphereTieHit(inout Payload payload, in SphereAttributes attributes)
+    [shader("anyhit")] void SphereTieHit(inout Payload payload, in SphereAttributes attributes)
 {
+    if ((payload.Flags & TieSearchFlag) == 0u)
+    {
+        return;
+    }
     InstanceRecord instance = InstanceRecords[InstanceID()];
     uint local = instance.Geometry.TriangleCount + PrimitiveIndex();
     uint identifier = instance.Geometry.FirstPrimitive + local;

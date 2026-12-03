@@ -12,8 +12,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <utility>
@@ -362,7 +360,7 @@ struct EditorPresenterMetal::Impl
         }
         Layer.device = Device;
         Layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        Layer.framebufferOnly = NO;
+        Layer.framebufferOnly = YES;
         Layer.opaque = YES;
         Layer.presentsWithTransaction = NO;
         return true;
@@ -750,8 +748,10 @@ struct EditorPresenterMetal::Impl
         {
             return;
         }
-        if (align == IMGUI_ALIGN_CENTER) x -= MeasureText(text) * 0.5f;
-        else if (align == IMGUI_ALIGN_RIGHT) x -= MeasureText(text);
+        if (align == IMGUI_ALIGN_CENTER)
+            x -= MeasureText(text) * 0.5f;
+        else if (align == IMGUI_ALIGN_RIGHT)
+            x -= MeasureText(text);
         const float origin = x;
         std::vector<MetalVertex> vertices;
         vertices.reserve(std::strlen(text) * 6u);
@@ -773,7 +773,8 @@ struct EditorPresenterMetal::Impl
                 }
                 continue;
             }
-            if (*current < 32 || *current >= 128) continue;
+            if (*current < 32 || *current >= 128)
+                continue;
             const Glyph& glyph = Glyphs[*current - 32];
             const float right = x + glyph.Width;
             const float bottom = top + glyph.Height;
@@ -836,8 +837,10 @@ struct EditorPresenterMetal::Impl
                 const float width = command.rect.w * ImguiScale - 1.0f;
                 const float height = command.rect.h * ImguiScale - 1.0f;
                 const float radius = command.rect.r * ImguiScale;
-                if (radius <= 0.0f) DrawRect(x, y, width, height, command.col);
-                else DrawRoundedRect(x, y, width, height, radius, command.col);
+                if (radius <= 0.0f)
+                    DrawRect(x, y, width, height, command.col);
+                else
+                    DrawRoundedRect(x, y, width, height, radius, command.col);
                 break;
             }
             case IMGUI_GFXCMD_LINE:
@@ -969,60 +972,8 @@ struct EditorPresenterMetal::Impl
         }
         [Encoder endEncoding];
         Encoder = nil;
-        const char* dumpPath = std::getenv("ARVO_DUMP_FRAME");
-        id<MTLBuffer> readback = nil;
-        NSUInteger dumpWidth = 0;
-        NSUInteger dumpHeight = 0;
-        NSUInteger dumpBytesPerRow = 0;
-        if (dumpPath != nullptr && Drawable != nil)
-        {
-            dumpWidth = Drawable.texture.width;
-            dumpHeight = Drawable.texture.height;
-            dumpBytesPerRow = dumpWidth * 4u;
-            readback = [Device newBufferWithLength:dumpBytesPerRow * dumpHeight
-                options:MTLResourceStorageModeShared];
-            if (readback != nil)
-            {
-                id<MTLBlitCommandEncoder> blit = [CommandBuffer blitCommandEncoder];
-                [blit copyFromTexture:Drawable.texture
-                    sourceSlice:0
-                    sourceLevel:0
-                    sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(dumpWidth, dumpHeight, 1)
-                    toBuffer:readback
-                    destinationOffset:0
-                    destinationBytesPerRow:dumpBytesPerRow
-                    destinationBytesPerImage:dumpBytesPerRow * dumpHeight];
-                [blit endEncoding];
-            }
-        }
         [CommandBuffer presentDrawable:Drawable];
         [CommandBuffer commit];
-        if (readback != nil)
-        {
-            [CommandBuffer waitUntilCompleted];
-            const unsigned char* source = static_cast<const unsigned char*>([readback contents]);
-            if (FILE* file = std::fopen(dumpPath, "wb"))
-            {
-                std::fprintf(file, "P6\n%lu %lu\n255\n",
-                    static_cast<unsigned long>(dumpWidth), static_cast<unsigned long>(dumpHeight));
-                std::vector<unsigned char> row(dumpWidth * 3u);
-                for (NSUInteger y = 0; y < dumpHeight; ++y)
-                {
-                    const unsigned char* pixel = source + y * dumpBytesPerRow;
-                    for (NSUInteger x = 0; x < dumpWidth; ++x)
-                    {
-                        // Drawable pixels are BGRA8.
-                        row[x * 3u + 0u] = pixel[x * 4u + 2u];
-                        row[x * 3u + 1u] = pixel[x * 4u + 1u];
-                        row[x * 3u + 2u] = pixel[x * 4u + 0u];
-                    }
-                    std::fwrite(row.data(), 1u, row.size(), file);
-                }
-                std::fclose(file);
-            }
-            ReleaseObject(readback);
-        }
         ReleaseFrameResources();
         LastError.clear();
         return true;

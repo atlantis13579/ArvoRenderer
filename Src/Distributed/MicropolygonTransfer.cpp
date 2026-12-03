@@ -78,17 +78,17 @@ std::shared_ptr<const RayTracing::MicropolygonPlan> ParseDicingPlan(const std::s
     if (text.size() < FingerprintDigits + 1 || text[FingerprintDigits] != ':' ||
         text.size() - FingerprintDigits - 1 > M::MaximumOutputTriangles)
         throw std::invalid_argument("Invalid micropolygon plan size");
-    auto plan = std::make_shared<RayTracing::MicropolygonPlan>();
-    const auto decoded = std::from_chars(text.data(), text.data() + FingerprintDigits, plan->Fingerprint, 16);
+    std::shared_ptr<RayTracing::MicropolygonPlan> plan = std::make_shared<RayTracing::MicropolygonPlan>();
+    const std::from_chars_result decoded = std::from_chars(text.data(), text.data() + FingerprintDigits, plan->Fingerprint, 16);
     if (decoded.ec != std::errc{} || decoded.ptr != text.data() + FingerprintDigits)
         throw std::invalid_argument("Invalid micropolygon fingerprint");
     plan->Components.reserve(text.size() - FingerprintDigits - 1);
     for (size_t i = FingerprintDigits + 1; i < text.size(); ++i)
     {
-        const auto* code = std::strchr(PlanAlphabet, text[i]);
+        const char* code = std::strchr(PlanAlphabet, text[i]);
         if (!code || text[i] == '\0')
             throw std::invalid_argument("Invalid micropolygon level encoding");
-        const auto value = uint32_t(code - PlanAlphabet);
+        const uint32_t value = uint32_t(code - PlanAlphabet);
         const uint32_t word = (value & 15u) | ((value & 16u) ? M::LevelClamped : 0);
         ValidateWord(word);
         plan->Components.push_back(word);

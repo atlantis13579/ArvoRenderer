@@ -57,7 +57,7 @@ __device__ MotionPose InterpolateMotion(MotionTrack track, float time)
 }
 __device__ float3 TransformMotionVector(MotionPose pose, float3 value)
 {
-    const auto q = pose.Rotation;
+    const MotionQuaternion q = pose.Rotation;
     const float x = 2 * (q.Y * value.z - q.Z * value.y), y = 2 * (q.Z * value.x - q.X * value.z),
                 z = 2 * (q.X * value.y - q.Y * value.x);
     return make_float3(value.x + q.W * x + q.Y * z - q.Z * y, value.y + q.W * y + q.Z * x - q.X * z,

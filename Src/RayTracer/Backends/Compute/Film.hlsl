@@ -47,7 +47,7 @@ struct PackedTextureDescriptor
     uint OffsetTexels;
     uint Width;
     uint Height;
-    uint Padding;
+    uint Format;
 };
 
 struct PackedLight
@@ -158,10 +158,10 @@ float3 LinearToSRGB(float3 color)
         color.b <= 0.0031308f ? low.b : high.b);
 }
 
-[numthreads(256, 1, 1)]
-void ClearPixelsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
+[numthreads(256, 1, 1)] void ClearPixelsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    if (dispatchThreadId.x >= PixelCount) return;
+    if (dispatchThreadId.x >= PixelCount)
+        return;
     const uint pixelIndex = PixelBegin + dispatchThreadId.x;
     Accumulation[pixelIndex] = 0.0f.xxxx;
     SampleCounts[pixelIndex] = 0;
@@ -169,17 +169,16 @@ void ClearPixelsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
     OutputPixels[pixelIndex] = 0xff000000u;
 }
 
-[numthreads(1, 1, 1)]
-void ClearStatisticsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
+    [numthreads(1, 1, 1)] void ClearStatisticsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
     Statistics.Store4(0, uint4(0, 0, 0, 0));
     Statistics.Store4(16, uint4(0, 0, 0, 0));
 }
 
-[numthreads(256, 1, 1)]
-void ResolvePixelsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
+[numthreads(256, 1, 1)] void ResolvePixelsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    if (dispatchThreadId.x >= PixelCount) return;
+    if (dispatchThreadId.x >= PixelCount)
+        return;
     const uint pixelIndex = PixelBegin + dispatchThreadId.x;
     const uint sampleCount = SampleCounts[pixelIndex];
     float3 color = 0.0f.xxx;
@@ -187,7 +186,8 @@ void ResolvePixelsKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         color = max(Accumulation[pixelIndex].xyz, 0.0f);
         color /= max(1.0f, max(color.r, max(color.g, color.b)));
-        if (GammaCorrection != 0) color = LinearToSRGB(color);
+        if (GammaCorrection != 0)
+            color = LinearToSRGB(color);
     }
     const uint3 packed = uint3(color * 255.0f + 0.5f);
     OutputPixels[pixelIndex] = packed.x | (packed.y << 8) | (packed.z << 16) | 0xff000000u;

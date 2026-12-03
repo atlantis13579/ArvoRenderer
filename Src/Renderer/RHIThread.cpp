@@ -74,7 +74,7 @@ namespace Arvo::Renderer
 
 	std::future<bool> RHIThread::EnqueueFrame()
 	{
-		auto result = std::make_shared<std::promise<bool>>();
+		std::shared_ptr<std::promise<bool>> result = std::make_shared<std::promise<bool>>();
 		std::future<bool> future = result->get_future();
 		if (!Enqueue([result](Renderer& renderer) {
 			bool succeeded = false;
@@ -100,7 +100,7 @@ namespace Arvo::Renderer
 		{
 			return;
 		}
-		auto barrier = std::make_shared<std::promise<void>>();
+		std::shared_ptr<std::promise<void>> barrier = std::make_shared<std::promise<void>>();
 		std::future<void> completed = barrier->get_future();
 		if (Enqueue([barrier](Renderer&) { barrier->set_value(); }))
 		{

@@ -11,10 +11,10 @@ void RenderPanel::DrawObjectMotion(EditorCore& editor)
         ObjectMotionOpen_ = !ObjectMotionOpen_;
     if (!ObjectMotionOpen_)
         return;
-    const auto& scene = editor.Scene();
+    const Arvo::Editor::SceneSnapshot& scene = editor.Scene();
     std::vector<const SceneNode*> nodes;
     std::vector<const char*> names;
-    for (const auto& node : scene.Nodes)
+    for (const Arvo::Editor::SceneNode& node : scene.Nodes)
         if (node.Visible && node.Mesh && !node.Mesh->Indices.empty())
         {
             nodes.push_back(&node);
@@ -27,8 +27,8 @@ void RenderPanel::DrawObjectMotion(EditorCore& editor)
     }
     MotionNode_ = std::clamp(MotionNode_, 0, int(nodes.size()) - 1);
     imguiCombo("Moving object", &MotionNode_, names.data(), int(names.size()), !editor.IsDemoLoading());
-    const auto& node = *nodes[MotionNode_];
-    auto motion = node.Motion;
+    const Arvo::Editor::SceneNode& node = *nodes[MotionNode_];
+    Arvo::RayTracing::MotionData::RigidMotion motion = node.Motion;
     const bool motionSupported = RayTracing::SupportsMotionBlur(static_cast<RayTracing::Algorithm>(Algorithm_));
     std::string reason;
     const bool movable = CanAnimateNode(scene, node.Id, reason);
@@ -38,7 +38,7 @@ void RenderPanel::DrawObjectMotion(EditorCore& editor)
     constexpr float SliderResolution = 1000, MaximumYaw = 180, AngularStep = 0.1f;
     constexpr float DegreesToHalfRadians = 3.14159265358979323846f / 360;
     float range = MinimumRange;
-    for (const auto& vertex : node.Mesh->Vertices)
+    for (const Arvo::Editor::Vertex& vertex : node.Mesh->Vertices)
         range = std::max(
             {range, std::abs(vertex.Position.X), std::abs(vertex.Position.Y), std::abs(vertex.Position.Z)});
     range = std::min(range, MaximumCoordinate);

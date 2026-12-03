@@ -55,7 +55,7 @@ struct PackedTextureDescriptor
     uint OffsetTexels;
     uint Width;
     uint Height;
-    uint Padding;
+    uint Format;
 };
 
 struct PackedLight
@@ -157,12 +157,6 @@ float Random01(uint seed)
 #include "Adaptive.hlsl"
 #include "ThinLens.hlsl"
 
-float SRGBToLinear(float value)
-{
-    return value <= 0.04045f
-        ? value / 12.92f
-        : pow((value + 0.055f) / 1.055f, 2.4f);
-}
 
 int WrapTextureCoordinate(int value, uint size)
 {
@@ -173,14 +167,10 @@ int WrapTextureCoordinate(int value, uint size)
 
 float3 LoadDiffuseTexel(PackedTextureDescriptor descriptor, int x, int y)
 {
-    const uint offset = descriptor.OffsetTexels
-        + uint(WrapTextureCoordinate(y, descriptor.Height)) * descriptor.Width
-        + uint(WrapTextureCoordinate(x, descriptor.Width));
-    const uint packed = TextureTexels[offset];
-    return float3(
-        SRGBToLinear(float(packed & 0xffu) / 255.0f),
-        SRGBToLinear(float((packed >> 8u) & 0xffu) / 255.0f),
-        SRGBToLinear(float((packed >> 16u) & 0xffu) / 255.0f));
+    const uint offset = descriptor.OffsetTexels +
+        (uint(WrapTextureCoordinate(y, descriptor.Height)) * descriptor.Width
+        + uint(WrapTextureCoordinate(x, descriptor.Width))) * TextureWordStride(descriptor.Format);
+    return TextureReadReflectance(TextureTexels, offset, descriptor.Format);
 }
 
 float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
@@ -200,7 +190,7 @@ float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
     }
     const uint pixelCount = descriptor.Width * descriptor.Height;
     if (descriptor.OffsetTexels > TextureTexelCount
-        || pixelCount > TextureTexelCount - descriptor.OffsetTexels)
+        || pixelCount > (TextureTexelCount - descriptor.OffsetTexels) / TextureWordStride(descriptor.Format))
     {
         return 1.0f.xxx;
     }
@@ -225,7 +215,8 @@ void IncrementCounter(inout uint2 counter)
 {
     const uint previousLow = counter.x;
     counter.x += 1u;
-    if (counter.x < previousLow) counter.y += 1u;
+    if (counter.x < previousLow)
+        counter.y += 1u;
 }
 
 uint2 AddCounter(uint2 left, uint2 right)
@@ -255,13 +246,15 @@ void AtomicAddCounter(uint byteOffset, uint2 value)
 #include "Dielectric.hlsl"
 #include "SurfaceScattering.hlsl"
 #include "MultipleImportance.hlsl"
+#include "Importance.hlsl"
+#include "EnvironmentLighting.hlsl"
 #include "DirectLighting.hlsl"
 #include "VolumeLighting.hlsl"
 
 float3 Background(float3 direction)
 {
     const float blend = saturate(direction.y * 0.5f + 0.5f);
-    return lerp(BackgroundBottom, BackgroundTop, blend);
+    return EnvironmentRadiance(BackgroundBottom, BackgroundTop, direction);
 }
 
 float3 LinearToSRGB(float3 color)
@@ -435,7 +428,8 @@ void TracePixelsKernel(
         for (uint sampleOffset = 0; sampleOffset < SampleCount; ++sampleOffset)
         {
             const uint sample = SampleBegin + sampleOffset;
-            if (sample >= targetSamples) break;
+            if (sample >= targetSamples)
+                break;
             IncrementCounter(primaryRays);
             const SampleContext samples = AdaptiveSamples(x + TileX, y + TileY, sample, targetSamples, pilot);
             float jitterX = 0.5f;
@@ -453,7 +447,8 @@ void TracePixelsKernel(
             RayData ray;
             ray.Origin = CameraPosition;
             ray.Direction = normalize(CameraForward + CameraRight * screenX + CameraUp * screenY);
-            if (LensRadius > 0) ApplyThinLens(ray, Sample2D(samples, LensSampleDimension));
+            if (LensRadius > 0)
+                ApplyThinLens(ray, Sample2D(samples, LensSampleDimension));
             // Cook et al. (1984): sample time independently of film and lens,
             // then freeze that scene observation for glossy and shadow rays.
             float sceneTime = 0;
@@ -485,26 +480,41 @@ void TracePixelsKernel(
                 hit.TexCoord = 0.0f.xx;
                 hit.HasTexCoord = 0u;
                 const bool found = IntersectScene(ray, false, hit, primitiveTests, sceneTime);
-                if (bounce == 0 && found && hit.FrontFace == 0 && Materials[hit.MaterialIndex].Optical.w > 0)
+                if (bounce == 0 && found && hit.FrontFace == 0 &&
+                    (Materials[hit.MaterialIndex].Optical.w > 0 ||
+                     any(Materials[hit.MaterialIndex].InteriorAbsorption.xyz > 0)))
                     interiorMaterial = hit.MaterialIndex;
                 if (interiorMaterial != InvalidPrimitiveIndex)
                 {
                     const uint FreeFlightScramble = 0x7a4d2e91u, PhaseScramble = 0x3c6ef372u;
                     const uint domain = (bounce + 1u) * BounceSeedMultiplier;
                     const PackedMaterial interior = Materials[interiorMaterial];
-                    const MediumParameters medium = SubsurfaceInterior(interior);
-                    const SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                        interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                        ray.Direction, found ? hit.Distance : ray.MaximumDistance,
-                        Sample2D(samples, domain ^ FreeFlightScramble).x);
-                    throughput *= flight.Weight;
-                    if (all(throughput == 0)) break;
+                    MediumParameters medium = (MediumParameters)0;
+                    SubsurfaceFlight flight;
+                    if (interior.Optical.w > 0)
+                    {
+                        medium = SubsurfaceInterior(interior);
+                        flight = SubsurfaceFreeFlight(interior.Optical.w,
+                            interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                            ray.Direction, found ? hit.Distance : ray.MaximumDistance,
+                            Sample2D(samples, domain ^ FreeFlightScramble).x);
+                    }
+                    else
+                    {
+                        flight.Weight = 1.0f.xxx;
+                        flight.Distance = found ? hit.Distance : ray.MaximumDistance;
+                        flight.Scattered = 0;
+                    }
+                    throughput *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
+                    if (all(throughput == 0))
+                        break;
                     if (flight.Scattered != 0)
                     {
                         const float3 position = ray.Origin + ray.Direction * flight.Distance;
                         radiance += throughput * VolumeDirectLighting(medium, position, ray.Direction,
                             samples, bounce, shadowRays, primitiveTests, 0, sceneTime);
-                        if (bounce == MaxReflectionBounces) break;
+                        if (bounce == MaxReflectionBounces)
+                            break;
                         const SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                             medium.Anisotropy, Sample2D(samples, domain ^ PhaseScramble),
                             (TransportFlags & ImportanceBit) != 0);
@@ -520,11 +530,14 @@ void TracePixelsKernel(
                 }
                 if (!found)
                 {
-                    radiance += throughput * Background(ray.Direction);
+                    if (includeRegisteredEmission || !HasEnvironmentMap())
+                    {
+                        radiance += throughput * Background(ray.Direction);
+                    }
                     break;
                 }
-                const PackedMaterial material = Materials[
-                    hit.MaterialIndex < MaterialCount ? hit.MaterialIndex : 0];
+                const PackedMaterial material = ApplyEmissionTexture(Materials[
+                    hit.MaterialIndex < MaterialCount ? hit.MaterialIndex : 0], hit.TexCoord, hit.HasTexCoord);
                 const float3 surface = hit.Color * SampleDiffuse(
                         material.DiffuseTextureIndex,
                         hit.TexCoord,
@@ -539,21 +552,27 @@ void TracePixelsKernel(
                         ? material.Emission.xyz : 0.0f.xxx;
                     radiance += throughput * (emission + PhysicalDirectLighting(surfaceBsdf, position,
                         samples, bounce, shadowRays, primitiveTests, 0, sceneTime,
-                        interiorMaterial == InvalidPrimitiveIndex ? 0 : Materials[interiorMaterial].Optical.w));
+                        interiorMaterial == InvalidPrimitiveIndex ? 0 : Materials[interiorMaterial].Optical.w,
+                        interiorMaterial == InvalidPrimitiveIndex ? 0.0f.xxx :
+                            Materials[interiorMaterial].InteriorAbsorption.xyz));
                     // This estimator has no diffuse indirect continuation or roulette.
                     // Visible-normal/Fresnel sampling chooses one glossy/ideal event.
-                    if (material.Model == MaterialDiffuse || bounce == MaxReflectionBounces) break;
+                    if (material.Model == MaterialDiffuse || bounce == MaxReflectionBounces)
+                        break;
                     const uint dimension = (bounce + 1u) * BounceSeedMultiplier;
                     const SurfaceSample continuation = SampleSurface(surfaceBsdf, Sample2D(samples, dimension),
                         Sample2D(samples, dimension ^ LobeSelectionScramble).x);
-                    if (continuation.Event == 0u || continuation.Pdf <= 0) break;
+                    if (continuation.Event == 0u || continuation.Pdf <= 0)
+                        break;
                     throughput *= continuation.Weight;
-                    if (all(throughput == 0)) break;
+                    if (all(throughput == 0))
+                        break;
                     ray.Origin = SurfaceOffset(surfaceBsdf, position, continuation.Direction);
                     ray.Direction = continuation.Direction;
                     ray.MinimumDistance = RayEpsilon;
                     ray.MaximumDistance = MaximumRayDistance;
-                    if (material.Optical.w > 0 && (continuation.Event & ScatteringTransmission) != 0)
+                    if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
+                        (continuation.Event & ScatteringTransmission) != 0)
                         interiorMaterial = hit.FrontFace != 0 ? hit.MaterialIndex : InvalidPrimitiveIndex;
                     includeRegisteredEmission = false;
                     IncrementCounter(reflectionRays);
@@ -675,10 +694,13 @@ void TracePixelsKernel(
                 }
                 if (!includeRegisteredEmission && material.SampledEmitter != 0u)
                     direct -= material.Emission.xyz;
+                direct += LegacyEnvironmentLighting(position, hit.Normal, viewDirection, diffuse,
+                    material.Specular.xyz, material.AmbientShininess.w, false, samples, bounce, shadowRays, primitiveTests, 0, sceneTime);
                 const float reflectivity = saturate(material.AlbedoReflectivity.w);
 
                 radiance += throughput * direct * (1.0f - reflectivity);
-                if (reflectivity <= 0.0f || bounce == MaxReflectionBounces) break;
+                if (reflectivity <= 0.0f || bounce == MaxReflectionBounces)
+                    break;
                 const float exponent = max(material.AmbientShininess.w, 1.0f);
                 const uint dimension = ((bounce + 1u) * BounceSeedMultiplier);
                 const float2 reflectionSample = Sample2D(samples, dimension);
@@ -693,7 +715,8 @@ void TracePixelsKernel(
                 const float3 outgoing = normalize(tangent * (lobeSine * cos(azimuth))
                     + bitangent * (lobeSine * sin(azimuth)) + reflection * lobeCosine);
                 const float surfaceCosine = max(0.0f, dot(hit.Normal, outgoing));
-                if (surfaceCosine <= 0.0f) break;
+                if (surfaceCosine <= 0.0f)
+                    break;
                 throughput *= reflectivity * (exponent + 2.0f) / (exponent + 1.0f) * surfaceCosine;
                 ray.Origin = position + hit.Normal * RayEpsilon;
                 ray.Direction = outgoing;

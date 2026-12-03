@@ -46,8 +46,10 @@ static const double FloatSmallestNormal = 1.17549435082228750796873653722224568e
 double WideRayBits(uint encoding)
 {
     const uint magnitude = encoding & ~FloatSignBit;
-    if (magnitude >= FloatMinNormal) return double(asfloat(encoding));
-    if (magnitude == 0u) return 0.0L;
+    if (magnitude >= FloatMinNormal)
+        return double(asfloat(encoding));
+    if (magnitude == 0u)
+        return 0.0L;
     uint highest = firstbithigh(magnitude);
     uint fraction = magnitude ^ (1u << highest);
     uint low = highest > DoubleHighMantissa ? fraction << (DoubleMantissaBits - highest) : 0u;
@@ -58,8 +60,10 @@ double WideRayBits(uint encoding)
 }
 uint RayParameterBits(double value)
 {
-    if (value > FloatLargest) return FloatInfinity;
-    if (value >= FloatSmallestNormal) return asuint(float(value));
+    if (value > FloatLargest)
+        return FloatInfinity;
+    if (value >= FloatSmallestNormal)
+        return asuint(float(value));
     uint low, high;
     asuint(value, low, high);
     // Adjusting the binary exponent scales by 2^149 exactly before integer
@@ -67,7 +71,8 @@ uint RayParameterBits(double value)
     const double position = asdouble(low, high + (FloatSubnormalPower << DoubleHighMantissa));
     uint lower = uint(position);
     const double remainder = position - double(lower);
-    if (remainder > 0.5L || (remainder == 0.5L && (lower & 1u) != 0u)) ++lower;
+    if (remainder > 0.5L || (remainder == 0.5L && (lower & 1u) != 0u))
+        ++lower;
     return lower;
 }
 double AbsoluteWide(double value)
@@ -108,14 +113,16 @@ bool InstanceInterval(float3 minimum, float3 maximum, EncodedRay ray, uint farVa
         double d = WideRayBits(ray.Direction[axis]), o = WideRayBits(ray.Origin[axis]);
         if (d == 0.0L)
         {
-            if (o < double(minimum[axis]) || o > double(maximum[axis])) return false;
+            if (o < double(minimum[axis]) || o > double(maximum[axis]))
+                return false;
         }
         else
         {
             double a = (double(minimum[axis]) - o) / d, b = (double(maximum[axis]) - o) / d;
             nearT = MaximumWide(nearT, MinimumWide(a, b));
             farT = MinimumWide(farT, MaximumWide(a, b));
-            if (nearT > farT) return false;
+            if (nearT > farT)
+                return false;
         }
     }
     return true;
@@ -149,7 +156,8 @@ Payload InstanceSurface(Payload local, InstanceRecord instance, uint localPrimit
     const double3 direction = WideRayVector(worldDirection);
     const double facing = double(local.Normal.x) * direction.x + double(local.Normal.y) * direction.y +
                           double(local.Normal.z) * direction.z;
-    if (facing > 0.0L) local.Normal = -local.Normal;
+    if (facing > 0.0L)
+        local.Normal = -local.Normal;
     local.PrimitiveIndex = instance.Geometry.FirstPrimitive + localPrimitive;
     return local;
 }
@@ -178,7 +186,8 @@ Payload TraverseInstances(EncodedRay ray, bool validateHardware, out bool valid)
         for (uint item = 0; item < node.Count; ++item)
         {
             InstanceRecord instance = InstanceRecords[node.FirstOrEscape + item];
-            if (!InstanceInterval(instance.Minimum, instance.Maximum, ray, closest.DistanceBits)) continue;
+            if (!InstanceInterval(instance.Minimum, instance.Maximum, ray, closest.DistanceBits))
+                continue;
             double3 localOrigin, localDirection;
             for (uint row = 0; row < 3; ++row)
             {
@@ -206,13 +215,15 @@ Payload TraverseInstances(EncodedRay ray, bool validateHardware, out bool valid)
                 valid = false;
                 continue;
             }
-            if (validateHardware) continue;
+            if (validateHardware)
+                continue;
             double factor = DirectionFactor(localDirection);
             Payload candidate = CastSoftwareObject(
                 float3(localOrigin), float3(localDirection / factor),
                 asfloat(RayParameterBits(WideRayBits(ray.Minimum) * factor)),
                 asfloat(RayParameterBits(WideRayBits(ray.Maximum) * factor)), instance.Geometry);
-            if ((candidate.Flags & SurfaceHitFlag) == 0u) continue;
+            if ((candidate.Flags & SurfaceHitFlag) == 0u)
+                continue;
             candidate.DistanceBits = RayParameterBits(WideRayBits(candidate.DistanceBits) / factor);
             uint distance = candidate.DistanceBits;
             if (distance <= ray.Minimum || distance >= ray.Maximum || distance > closest.DistanceBits)

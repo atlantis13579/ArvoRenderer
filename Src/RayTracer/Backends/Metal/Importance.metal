@@ -2,7 +2,8 @@
 // Lambertian importance sampling uses p=cos(theta)/pi; uniform hemisphere sampling uses p=1/(2*pi).
 float DiffusePdf(float cosine, uint flags)
 {
-    if (cosine <= 0.0f) return 0.0f;
+    if (cosine <= 0.0f)
+        return 0.0f;
     return (flags & ImportanceBit) != 0u ? cosine / Pi : 1.0f / (2.0f * Pi);
 }
 

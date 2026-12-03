@@ -117,5 +117,36 @@ float3 VolumeDirectLighting(DirectLightContext context, float3 point, float3 inc
                       weight;
         }
     }
+    EnvironmentMapData environment = DirectEnvironmentMap(context);
+    if (HasEnvironmentMap(environment))
+    {
+        const uint domain = (bounce + 1u) * BounceSeedMultiplier ^ 0x454e564cu;
+        for (uint proposal = 0; proposal < 2; ++proposal)
+        {
+            if ((proposal == 0 && !nee) || (proposal == 1 && nee && !mis))
+            {
+                continue;
+            }
+            float pdf = 0;
+            const float2 variates = Sample2D(samples, domain ^ (proposal * PhaseDirectScramble));
+            float3 direction;
+            if (proposal == 0)
+            {
+                direction = SampleEnvironmentMap(environment, variates, pdf);
+            }
+            else
+            {
+                direction = MediumSampleDirection(incoming, context.Medium.Anisotropy, variates, importance, pdf);
+            }
+            if (pdf > 0)
+            {
+                const float phase = MediumPhase(dot(incoming, direction), context.Medium.Anisotropy);
+                const float competitor = proposal == 0 ? (importance ? phase : 1 / (4 * Pi)) : EnvironmentMapPdf(environment, direction);
+                const float weight = (nee ? MisWeight(pdf, competitor, context.TransportFlags) : 1) * phase / pdf;
+                result += VolumeConnection(context, point, direction, MaximumRayDistance,
+                    DirectEnvironmentRadiance(context, direction), true, shadowRays, primitiveTests) * weight;
+            }
+        }
+    }
     return result;
 }

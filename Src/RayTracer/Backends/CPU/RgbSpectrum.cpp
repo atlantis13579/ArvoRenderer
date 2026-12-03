@@ -34,7 +34,7 @@ struct Integral
 Integral Integrate(const double coefficients[3], const RgbFitTable& table)
 {
     Integral result;
-    for (const auto& sample : table)
+    for (const Arvo::RayTracing::Cpu::RgbFitResponse& sample : table)
     {
         const double x = sample.Coordinate, basis[3]{x * x, x, 1};
         const double p = coefficients[0] * basis[0] + coefficients[1] * x + coefficients[2];
@@ -144,7 +144,7 @@ RgbSpectrum FitRgbReflectance(Float3 rgb, const RgbFitTable& table)
     result.Status = SpectrumFitUnconverged;
     for (unsigned iteration = 0; iteration <= MaximumNewtonSteps; ++iteration)
     {
-        const auto integral = Integrate(coefficients, table);
+        const Arvo::RayTracing::Cpu::Integral integral = Integrate(coefficients, table);
         double error = 0;
         for (unsigned channel = 0; channel < 3; ++channel)
             error = std::max(error, std::abs(integral.Value[channel] - target[channel]));
@@ -190,7 +190,7 @@ RgbSpectrum FitRgbIlluminant(Float3 rgb, const RgbFitTable& table)
         rgb.Z < 0)
         return {0, 0, 0, 0, 0, UnavailableError, SpectrumFitInvalid, 0};
     const float scale = std::max({rgb.X, rgb.Y, rgb.Z});
-    auto result = FitRgbReflectance(scale > 0 ? rgb / scale : Float3{}, table);
+    Arvo::RayTracing::Cpu::RgbSpectrum result = FitRgbReflectance(scale > 0 ? rgb / scale : Float3{}, table);
     result.Scale *= scale;
     result.Constant *= scale;
     // Error belongs to the normalized chromatic component, before floor/exposure.

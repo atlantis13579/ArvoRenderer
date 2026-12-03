@@ -31,7 +31,8 @@ extern "C" __global__ void QueryRaysKernel(
     constexpr unsigned int HitFlag = 1u, TexCoordFlag = 2u, FrontFaceFlag = 4u;
     const FrameConstants constants = *constantsPointer;
     const unsigned int localIndex = blockIdx.x * blockDim.x + threadIdx.x;
-    if (localIndex >= constants.PixelCount) return;
+    if (localIndex >= constants.PixelCount)
+        return;
     const unsigned int index = constants.PixelBegin + localIndex;
     const QueryRay input = rays[index];
     const Ray ray{ToVec3(input.OriginMinimum), ToVec3(input.DirectionMaximum), input.OriginMinimum.W, input.DirectionMaximum.W};

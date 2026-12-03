@@ -46,7 +46,7 @@ __device__ bool IntersectInstances(const PackedAccelerationNode *nodes, const Pa
     unsigned int cursor = 0;
     while (cursor < constants.InstanceNodeCount)
     {
-        const auto node = constants.InstanceNodes[cursor];
+        const Arvo::RayTracing::CudaInstances::Node node = constants.InstanceNodes[cursor];
         if (!InstanceBounds(node, ray, hit.Distance))
         {
             cursor = node.Count ? cursor + 1 : node.FirstOrEscape;
@@ -59,7 +59,7 @@ __device__ bool IntersectInstances(const PackedAccelerationNode *nodes, const Pa
         }
         for (unsigned int leaf = 0; leaf < node.Count; ++leaf)
         {
-            const auto &instance = constants.InstanceRecords[node.FirstOrEscape + leaf];
+            const Arvo::RayTracing::CudaInstances::Record &instance = constants.InstanceRecords[node.FirstOrEscape + leaf];
             if (!InstanceBounds(instance, ray, hit.Distance))
                 continue;
             double localOrigin[3], localDirection[3];
@@ -134,8 +134,8 @@ __device__ bool IntersectInstances(const PackedAccelerationNode *nodes, const Pa
                 continue;
             if (instance.Motion.Enabled)
             {
-                const auto n = TransformMotionVector(pose, make_float3(candidate.Normal.X, candidate.Normal.Y, candidate.Normal.Z));
-                const auto g = TransformMotionVector(pose, make_float3(candidate.GeometricNormal.X, candidate.GeometricNormal.Y, candidate.GeometricNormal.Z));
+                const float3 n = TransformMotionVector(pose, make_float3(candidate.Normal.X, candidate.Normal.Y, candidate.Normal.Z));
+                const float3 g = TransformMotionVector(pose, make_float3(candidate.GeometricNormal.X, candidate.GeometricNormal.Y, candidate.GeometricNormal.Z));
                 candidate.Normal = {n.x, n.y, n.z};
                 candidate.GeometricNormal = {g.x, g.y, g.z};
             }

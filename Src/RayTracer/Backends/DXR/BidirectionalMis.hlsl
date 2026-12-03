@@ -202,11 +202,15 @@ BidirectionalWeights BidirectionalMisWeights(StructuredBuffer<BidirectionalVerte
 {
     BidirectionalWeights empty;
     empty.ActiveStrategies = 0;
-    for (uint k = 0; k < BdptMaximumStrategies; ++k) empty.Values[k] = 0;
-    if (count < 2 || count > BdptMaximumVertices || heuristic > BdptPowerMis) return empty;
+    for (uint k = 0; k < BdptMaximumStrategies; ++k)
+        empty.Values[k] = 0;
+    if (count < 2 || count > BdptMaximumVertices || heuristic > BdptPowerMis)
+        return empty;
     BidirectionalVertexPdf path[BdptMaximumVertices];
     BidirectionalStrategy cuts[BdptMaximumStrategies];
-    for (uint i = 0; i < count; ++i) path[i] = vertices[firstVertex + i];
-    for (uint j = 0; j <= count; ++j) cuts[j] = strategies[firstStrategy + j];
+    for (uint i = 0; i < count; ++i)
+        path[i] = vertices[firstVertex + i];
+    for (uint j = 0; j <= count; ++j)
+        cuts[j] = strategies[firstStrategy + j];
     return BidirectionalMisWeightsLocal(path, count, cuts, heuristic);
 }

@@ -25,7 +25,7 @@ struct PackedTextureDescriptor
     uint OffsetTexels;
     uint Width;
     uint Height;
-    uint Padding;
+    uint Format;
 };
 
 struct PackedLight

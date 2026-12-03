@@ -21,6 +21,9 @@ struct alignas(16) PackedEmitter
     float3 AxisY;
     unsigned Flags;
     float3 AxisZ;
-    unsigned Reserved;
+    float SelectionCdf;
+    float2 TexCoord0, TexCoord1, TexCoord2;
+    unsigned MaterialIndex;
+    float SelectionProbability;
 };
 } // namespace ArvoCudaEndpoint

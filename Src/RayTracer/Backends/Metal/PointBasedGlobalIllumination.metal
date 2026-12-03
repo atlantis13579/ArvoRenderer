@@ -108,6 +108,7 @@ void IncrementCounter(thread uint2& counter)
         ++counter.y;
 }
 #include "TraversalTypes.metal"
+#include "SurfaceTextures.metal"
 #include "Triangle.metal"
 #include "Sphere.metal"
 #include "Bvh.metal"
@@ -118,6 +119,7 @@ void IncrementCounter(thread uint2& counter)
 #include "LightSelection.metal"
 #include "LightEmission.metal"
 #include "SurfaceEmission.metal"
+#include "EmitterTextures.metal"
 #include "ThinLens.metal"
 #include "FilmMoments.metal"
 #include "BsdfTypes.metal"
@@ -219,8 +221,8 @@ GiVector GiReflected(GiReceiver receiver, GiVector irradiance)
 }
 bool GiConfiguration(GiWorld world, uint population, uint samples)
 {
-    constant auto& f = *world.Frame;
-    constant auto& c = *world.Controls;
+    constant FrameConstants& f = *world.Frame;
+    constant GiControls& c = *world.Controls;
     bool valid = f.Integrator == GiAlgorithm && f.MaxReflectionBounces <= GiMaximumReflections &&
                  !f.AdaptiveEnabled && f.ShadowStrength == 1 &&
                  (f.TransportFlags & ~ImportanceBit) == NeeBit && c.Reserved == 0 && c.Count <= GiWorkBatch &&
@@ -242,10 +244,8 @@ float3 GiTexel(GiWorld world, PackedTextureDescriptor texture, int2 p)
 {
     int width = int(texture.Width), height = int(texture.Height);
     int x = (p.x % width + width) % width, y = (p.y % height + height) % height;
-    uint texel = world.Texels[texture.OffsetTexels + uint(y) * texture.Width + uint(x)];
-    const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(GiDecodeChannel(texel & ByteMask), GiDecodeChannel((texel >> GreenShift) & ByteMask),
-                  GiDecodeChannel((texel >> BlueShift) & ByteMask));
+    return TextureReadReflectance(world.Texels, texture.OffsetTexels +
+        (uint(y) * texture.Width + uint(x)) * TextureWordStride(texture.Format), texture.Format);
 }
 GiVector GiReflectance(GiWorld world, uint materialId, float3 color, float2 uv, bool hasUv)
 {
@@ -270,7 +270,7 @@ GiVector GiReflectance(GiWorld world, uint materialId, float3 color, float2 uv, 
     {
         const PackedTextureDescriptor texture = world.Textures[material.DiffuseTextureIndex];
         if (texture.Width && texture.Height && texture.OffsetTexels <= world.Frame->TextureTexelCount &&
-            texture.Height <= (world.Frame->TextureTexelCount - texture.OffsetTexels) / texture.Width)
+            texture.Height <= (world.Frame->(TextureTexelCount - texture.OffsetTexels) / TextureWordStride(texture.Format)) / texture.Width)
         {
             float2 coordinate =
                 fract(float2(uv.x, 1 - uv.y)) * float2(float(texture.Width), float(texture.Height)) - 0.5f;
@@ -367,7 +367,7 @@ uint GiDisk(GiWorld world, GiCache cache, RayData ray, uint ignored, thread bool
     front = false;
     distance = GiFloat(ray.MaximumDistance);
     GiVector origin = GiWide(ray.Origin), direction = GiWide(ray.Direction);
-    constant auto& c = *world.Controls;
+    constant GiControls& c = *world.Controls;
     while (nodeIndex < c.Nodes)
     {
         GiNode node = cache.Nodes[nodeIndex];
@@ -423,7 +423,7 @@ uint GiDisk(GiWorld world, GiCache cache, RayData ray, uint ignored, thread bool
 }
 GiVector GiDirect(GiWorld world, GiReceiver receiver, SampleContext random, thread GiStatistics& statistics)
 {
-    EmitterSelection selected = SelectEmitter(world.Controls->Sources, Sample2D(random, GiSourceDomain).x);
+    EmitterSelection selected = SelectEmitter(world.Sources, world.Controls->Sources, Sample2D(random, GiSourceDomain).x);
     if (selected.Index == InvalidSourceSelection)
         return {};
     PackedEmitter source = world.Sources[selected.Index];
@@ -439,11 +439,20 @@ GiVector GiDirect(GiWorld world, GiReceiver receiver, SampleContext random, thre
     }
     else if (source.Kind == PackedEmitterEnvironment)
     {
-        direction = SampleDiffuseDirection(receiver.Normal, u, world.Frame->TransportFlags);
-        probability = WideMath::Multiply(
-            probability, GiFloat(DiffusePdf(dot(receiver.Normal, direction), world.Frame->TransportFlags)));
-        radiance = GiWide(mix(float3(source.BackgroundBottom), float3(source.BackgroundTop),
-                              clamp((direction.y + 1) / 2, 0.0f, 1.0f)));
+        EnvironmentMapData environment = ReadEnvironmentMap(world.Textures, world.Texels, world.Frame->TextureCount);
+        float environmentPdf = 0;
+        if (HasEnvironmentMap(environment))
+        {
+            direction = SampleEnvironmentMap(environment, u, environmentPdf);
+        }
+        else
+        {
+            direction = SampleDiffuseDirection(receiver.Normal, u, world.Frame->TransportFlags);
+            environmentPdf = DiffusePdf(dot(receiver.Normal, direction), world.Frame->TransportFlags);
+        }
+        probability = WideMath::Multiply(probability, GiFloat(environmentPdf));
+        radiance = GiWide(EnvironmentRadiance(environment, float3(source.BackgroundBottom),
+                                             float3(source.BackgroundTop), direction));
     }
     else if (source.Kind == PackedEmitterPoint)
     {
@@ -485,7 +494,8 @@ GiVector GiDirect(GiWorld world, GiReceiver receiver, SampleContext random, thre
         endpoint = sample.Origin;
         normal = sample.Normal;
         areaPdf = GiFloat(sample.PositionPdf);
-        radiance = GiWide(sample.Value);
+        radiance = GiWide(sample.Value * EmitterTextureScale(world.Geometry.Object.Surface, source, u) *
+            EmitterOpacity(world.Geometry.Object.Surface, source, u));
         finite = true;
     }
     else
@@ -580,11 +590,12 @@ GiSubsurfaceExit GiSubsurfaceWalk(GiWorld world, RayData ray, HitData entry, flo
     const bool importance = (world.Frame->TransportFlags & ImportanceBit) != 0;
     if (!cameraInside)
     {
-        const SurfaceBsdf boundary = MakeSurfaceBsdf(material, entry, -ray.Direction,
+        const SurfaceBsdf boundary = MakeSurfaceBsdf(world.Geometry.Object.Surface, material, entry, -ray.Direction,
             entry.Color, world.Frame->TransportFlags, TransportRadiance);
         const SurfaceSample launch = SampleSurface(boundary,
             Sample2D(random, GiInterfaceDomain), Sample2D(random, GiBranchDomain).x);
-        if (!(launch.Event & ScatteringTransmission) || !(launch.Pdf > 0)) return result;
+        if (!(launch.Event & ScatteringTransmission) || !(launch.Pdf > 0))
+            return result;
         throughput = GiProduct(throughput, GiWide(launch.Weight));
         ray = {SurfaceOffset(boundary, entryPosition, launch.Direction), launch.Direction,
                RayEpsilon, MaximumRayDistance};
@@ -602,26 +613,30 @@ GiSubsurfaceExit GiSubsurfaceWalk(GiWorld world, RayData ray, HitData entry, flo
             material.AlbedoReflectivity.xyz * material.ConductorExtinction.w,
             ray.Direction, boundary.Distance, Sample2D(random, dimension ^ GiFlightDomain).x);
         throughput = GiProduct(throughput, GiWide(flight.Weight));
-        if (!GiColor(throughput) || !GiNonzero(throughput)) return result;
+        if (!GiColor(throughput) || !GiNonzero(throughput))
+            return result;
         if (flight.Scattered)
         {
             const SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                 material.ConductorIndex.w, Sample2D(random, dimension ^ GiPhaseDomain), importance);
-            if (!(phase.Pdf > 0)) return result;
+            if (!(phase.Pdf > 0))
+                return result;
             throughput = GiScale(throughput, GiFloat(phase.Weight));
             ray = {ray.Origin + ray.Direction * flight.Distance, phase.Direction,
                    RayEpsilon, MaximumRayDistance};
             continue;
         }
         const float3 position = ray.Origin + ray.Direction * boundary.Distance;
-        const SurfaceBsdf interface = MakeSurfaceBsdf(material, boundary, -ray.Direction,
+        const SurfaceBsdf interface = MakeSurfaceBsdf(world.Geometry.Object.Surface, material, boundary, -ray.Direction,
             boundary.Color, world.Frame->TransportFlags, TransportRadiance);
         const SurfaceSample event = SampleSurface(interface,
             Sample2D(random, dimension ^ GiInterfaceDomain),
             Sample2D(random, dimension ^ GiBranchDomain).x);
-        if (!event.Event || !(event.Pdf > 0)) return result;
+        if (!event.Event || !(event.Pdf > 0))
+            return result;
         throughput = GiProduct(throughput, GiWide(event.Weight));
-        if (!GiColor(throughput) || !GiNonzero(throughput)) return result;
+        if (!GiColor(throughput) || !GiNonzero(throughput))
+            return result;
         if (!(event.Event & ScatteringTransmission))
         {
             ray = {SurfaceOffset(interface, position, event.Direction), event.Direction,
@@ -660,7 +675,8 @@ GiVector GiSubsurfaceBake(GiWorld world, GiCache cache, device const GiRadiance*
                 RayEpsilon, MaximumRayDistance};
     const GiSubsurfaceExit exit = GiSubsurfaceWalk(world, ray, GiSurfelHit(surfel),
         float3(surfel.Position), false, random, statistics);
-    if (!exit.Reached) return {};
+    if (!exit.Reached)
+        return {};
     const GiVector incident = world.Controls->Order == 0
         ? GiDirect(world, exit.Receiver, random, statistics)
         : GiGather(world, cache, previous, exit.Receiver, GiInvalid, random, statistics);
@@ -677,7 +693,7 @@ void GiBakeSurface(GiWorld world, GiCache cache, device const GiRadiance* previo
     const bool subsurface = surface.Material < world.Frame->MaterialCount &&
         world.Materials[surface.Material].Model == MaterialDielectric &&
         world.Materials[surface.Material].Optical.w > 0;
-    constant auto& c = *world.Controls;
+    constant GiControls& c = *world.Controls;
     const uint budget = c.Order == 0 ? c.DirectSamples : c.GatherSamples;
     const GiNumber weight = WideMath::Divide(GiFloat(1), GiFloat(float(budget)));
     GiRadiance increment{};
@@ -728,7 +744,7 @@ void GiBakeSurface(GiWorld world, GiCache cache, device const GiRadiance* previo
 GiVector GiCameraRadiance(GiWorld world, GiCache cache, device const GiRadiance* total, uint pixel,
                           uint sample, thread GiStatistics& statistics)
 {
-    constant auto& f = *world.Frame;
+    constant FrameConstants& f = *world.Frame;
     const uint x = f.TileX + pixel % f.Width, y = f.TileY + pixel / f.Width;
     SampleContext random = MakeSampleContext(x, y, f.FullWidth, sample, f.TotalSamples, f.SamplingSequence, f.SamplingSeed);
     float2 jitter = Sample2D(random, 0);
@@ -764,8 +780,11 @@ GiVector GiCameraRadiance(GiWorld world, GiCache cache, device const GiRadiance*
                      : GiVector{};
     }
     if (!found)
-        return GiWide(mix(float3(f.BackgroundBottom), float3(f.BackgroundTop),
-                          clamp((ray.Direction.y + 1) / 2, 0.0f, 1.0f)));
+    {
+        EnvironmentMapData environment = ReadEnvironmentMap(world.Textures, world.Texels, f.TextureCount);
+        return GiWide(EnvironmentRadiance(environment, float3(f.BackgroundBottom), float3(f.BackgroundTop),
+                                         ray.Direction));
+    }
     if (hit.MaterialIndex >= f.MaterialCount)
     {
         GiFail(world, GiIndexError);
@@ -781,7 +800,8 @@ GiVector GiCameraRadiance(GiWorld world, GiCache cache, device const GiRadiance*
         receiver.Normal = -receiver.Normal;
     if (dot(receiver.Normal, ray.Direction) >= 0)
         receiver.Normal = receiver.Geometry;
-    GiVector radiance = GiWide(world.Materials[hit.MaterialIndex].Emission.xyz);
+    GiVector radiance = GiWide(SurfaceEmissionValue(world.Geometry.Object.Surface, world.Materials[hit.MaterialIndex],
+        hit.TexCoord, hit.HasTexCoord));
     const PackedMaterial material = world.Materials[hit.MaterialIndex];
     if (material.Model == MaterialDielectric && material.Optical.w > 0)
     {
@@ -847,7 +867,8 @@ kernel void ArvoPointGiBake(
     GiStatistics counters{};
     statistics[lane] = counters;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         instanceError,
@@ -884,7 +905,8 @@ kernel void ArvoPointGiCamera(
     GiStatistics counters{};
     statistics[lane] = counters;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         instanceError,

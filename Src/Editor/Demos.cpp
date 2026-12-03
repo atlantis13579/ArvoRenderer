@@ -69,27 +69,30 @@ struct Bounds
 {
     const auto material = std::find_if(scene.Materials.begin(), scene.Materials.end(),
         [](const Material& value) { return value.Name == "light"; });
-    if (material == scene.Materials.end()) throw std::runtime_error("Cornell light material is missing");
+    if (material == scene.Materials.end())
+        throw std::runtime_error("Cornell light material is missing");
     std::vector<Maths::Vector3> positions;
     Maths::Vector3 weightedCenter, normal;
     float area = 0.0f;
     for (const SceneNode& node : scene.Nodes)
     {
-        if (!node.Mesh) continue;
-        const auto& mesh = *node.Mesh;
-        for (const auto& section : mesh.Sections)
+        if (!node.Mesh)
+            continue;
+        const MeshAsset& mesh = *node.Mesh;
+        for (const MeshSection& section : mesh.Sections)
         {
-            if (section.MaterialName != material->Name) continue;
+            if (section.MaterialName != material->Name)
+                continue;
             for (std::uint32_t index = section.FirstIndex; index + 2 < section.FirstIndex + section.IndexCount; index += 3)
             {
                 Maths::Vector3 points[3];
                 for (std::uint32_t corner = 0; corner < 3; ++corner)
                 {
-                    const auto& position = mesh.Vertices.at(mesh.Indices.at(index + corner)).Position;
+                    const Float3& position = mesh.Vertices.at(mesh.Indices.at(index + corner)).Position;
                     points[corner] = {position.X, position.Y, position.Z};
                     positions.push_back(points[corner]);
                 }
-                const auto cross = (points[1] - points[0]).Cross(points[2] - points[0]);
+                const Maths::Vector3 cross = (points[1] - points[0]).Cross(points[2] - points[0]);
                 const float triangleArea = cross.Length() * 0.5f;
                 weightedCenter += (points[0] + points[1] + points[2]) * (triangleArea / 3.0f);
                 normal += cross;
@@ -99,16 +102,16 @@ struct Bounds
     }
     if (area <= 1.0e-8f || normal.LengthSquared() <= 1.0e-12f)
         throw std::runtime_error("Cornell light mesh has no emitting surface");
-    const auto center = weightedCenter / area;
+    const Maths::Vector3 center = weightedCenter / area;
     normal = normal.Normalized();
-    const auto helper = std::fabs(normal.y) < 0.999f ? Maths::Vector3::UnitY() : Maths::Vector3::UnitX();
-    const auto tangent = helper.Cross(normal).Normalized();
-    const auto bitangent = normal.Cross(tangent).Normalized();
+    const Maths::Vector3 helper = std::fabs(normal.y) < 0.999f ? Maths::Vector3::UnitY() : Maths::Vector3::UnitX();
+    const Maths::Vector3 tangent = helper.Cross(normal).Normalized();
+    const Maths::Vector3 bitangent = normal.Cross(tangent).Normalized();
     float minimumX = std::numeric_limits<float>::max(), maximumX = -minimumX;
     float minimumY = minimumX, maximumY = -minimumX;
-    for (const auto& position : positions)
+    for (const Maths::Vector3& position : positions)
     {
-        const auto relative = position - center;
+        const Maths::Vector3 relative = position - center;
         if (std::fabs(relative.Dot(normal)) > 1.0e-5f)
             throw std::runtime_error("Cornell emitter must be planar");
         minimumX = std::min(minimumX, relative.Dot(tangent));
@@ -141,6 +144,8 @@ struct Bounds
         return "Scenes/Sponza/sponza.obj";
     case DemoId::StanfordDragon:
         return "Scenes/Dragon/Dragon_80K.obj";
+    case DemoId::ImportedModel:
+        throw std::invalid_argument("Imported model requires a file path");
     }
     throw std::invalid_argument("Unknown scene");
 }
@@ -158,20 +163,23 @@ const std::vector<DemoDescriptor>& DemoCatalog::Descriptors()
         {DemoId::CornellBox, "cornell", "Cornell Box", "A compact scene for shadows and light transport."},
         {DemoId::SponzaAtrium, "sponza", "Sponza Atrium", "A detailed architectural stress scene."},
         {DemoId::StanfordDragon, "dragon", "Stanford Dragon",
-         "Clear glass, frosted refraction and subsurface scattering in a ceiling-lit Cornell room."}};
+         "Glass, jade and a bathing dragon beneath wavy water in a ceiling-lit Cornell room."},
+        {DemoId::ImportedModel, "imported", "OBJ/PLY mesh",
+         "An OBJ or PLY mesh selected from the Scene menu."}};
     return descriptors;
 }
 
 std::string_view DemoKey(DemoId demo)
 {
-    for (const auto& descriptor : DemoCatalog::Descriptors())
-        if (descriptor.Id == demo) return descriptor.Key;
+    for (const DemoDescriptor& descriptor : DemoCatalog::Descriptors())
+        if (descriptor.Id == demo)
+            return descriptor.Key;
     throw std::invalid_argument("Unknown demo identifier");
 }
 
 bool ParseDemo(std::string_view key, DemoId& demo)
 {
-    for (const auto& descriptor : DemoCatalog::Descriptors())
+    for (const DemoDescriptor& descriptor : DemoCatalog::Descriptors())
         if (descriptor.Key == key)
         {
             demo = descriptor.Id;
@@ -182,15 +190,31 @@ bool ParseDemo(std::string_view key, DemoId& demo)
 
 SceneSnapshot DemoCatalog::Load(DemoId demo) const
 {
-    if (demo == DemoId::StanfordDragon) return LoadDragonDemo(ModelPath(demo));
+    if (demo == DemoId::ImportedModel)
+    {
+        throw std::invalid_argument("Imported model requires a file path");
+    }
+    if (demo == DemoId::StanfordDragon)
+        return LoadDragonDemo(ModelPath(demo));
     return LoadModelDemo(demo, ModelPath(demo));
+}
+
+SceneSnapshot DemoCatalog::LoadModelFile(const std::string& path) const
+{
+    if (path.empty())
+    {
+        throw std::invalid_argument("Imported model path cannot be empty");
+    }
+    SceneSnapshot scene = LoadModelDemo(DemoId::ImportedModel, std::filesystem::u8path(path));
+    scene.ModelPath = path;
+    return scene;
 }
 
 SceneSnapshot DemoCatalog::LoadModelDemo(
     DemoId demo,
     const std::filesystem::path& relativePath) const
 {
-    LoadedModel model = FileResourceLoader::LoadObj(ContentRoot_ / relativePath);
+    LoadedModel model = FileResourceLoader::LoadModel(ContentRoot_ / relativePath);
     if (model.Geometry.Meshes.empty())
     {
         throw std::runtime_error("The demo resource contains no triangles: " + relativePath.string());
@@ -226,15 +250,22 @@ SceneSnapshot DemoCatalog::LoadModelDemo(
 
     if (demo == DemoId::CornellBox)
     {
-        for (auto& material : scene.Materials)
+        for (Material& material : scene.Materials)
+        {
+            if (material.Name == "light" && material.DisplacementImage &&
+                material.DisplacementScale != 0)
+            {
+                throw std::runtime_error("Cornell analytic emitter cannot use height displacement");
+            }
             material.SampledEmitter = material.Name == "light";
+        }
         scene.SceneCamera.Position = {0.0f, 0.0f, 4.2f};
         scene.SceneCamera.Target = {0.0f, 0.0f, 0.0f};
         scene.Lights.push_back(CornellEmitter(scene));
     }
     else if (demo == DemoId::SponzaAtrium)
     {
-        for (auto& material : scene.Materials)
+        for (Material& material : scene.Materials)
             material.Scattering.Model = RayTracing::MaterialModel::Diffuse;
 
         // Place the camera at human height inside the centered atrium and look
@@ -252,6 +283,13 @@ SceneSnapshot DemoCatalog::LoadModelDemo(
             {LightType::Directional, {}, {0.55f, -1.5f, 1.0f}, sky, 2.2f, {}, false},
             {LightType::Directional, {}, {0.55f, -1.5f, -1.0f}, sky, 2.2f, {}, false},
             {LightType::Directional, {}, {-1.0f, 0.85f, 0.0f}, {1.0f, 0.9f, 0.8f, 1.0f}, 1.15f, {}, false}};
+    }
+    else if (demo == DemoId::ImportedModel)
+    {
+        scene.SceneCamera.Position = {0.0f, 0.8f, 4.5f};
+        scene.SceneCamera.Target = {0.0f, 0.0f, 0.0f};
+        scene.Lights.push_back(
+            {LightType::Directional, {}, {-0.35f, -1.0f, -0.25f}, {}, 3.0f, {}, true});
     }
     else
     {

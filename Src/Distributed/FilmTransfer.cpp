@@ -8,6 +8,7 @@ namespace
 {
 constexpr uint32_t FilmMagic = 0x32465241; // Little-endian "ARF2".
 constexpr uint32_t HasGeometry = 1, PinholeGeometry = 2;
+constexpr uint32_t HasReconstruction = 4, HasAlbedo = 8;
 constexpr uint32_t MaximumFilmSide = 16384;
 constexpr uint64_t MaximumFilmPixels = 64 * 1024 * 1024;
 constexpr float UnitLengthTolerance = 0.002f;
@@ -39,7 +40,7 @@ void Require(bool valid, const char* message)
 }
 void Validate(const FilmTile& tile)
 {
-    const auto& film = tile.Film;
+    const Arvo::RayTracing::LinearFilm& film = tile.Film;
     Require(film.Width && film.Height && film.Width <= MaximumFilmTileSide &&
                 film.Height <= MaximumFilmTileSide && tile.FullWidth && tile.FullHeight &&
                 tile.FullWidth <= MaximumFilmSide && tile.FullHeight <= MaximumFilmSide &&
@@ -54,14 +55,22 @@ void Validate(const FilmTile& tile)
     std::string radiometryError;
     Require(RayTracing::ValidateRadiometry(tile.Integrator, tile.Radiometry, radiometryError),
             "Invalid film tile radiometry");
-    for (const auto& pixel : film.Pixels)
+    for (const Arvo::RayTracing::FilmPixel& pixel : film.Pixels)
         Require(Finite(pixel.MeanRadiance) &&
                     (tile.Radiometry == RayTracing::RadiometryMode::Spectral ||
                      (pixel.MeanRadiance.X >= 0 && pixel.MeanRadiance.Y >= 0 && pixel.MeanRadiance.Z >= 0)) &&
                     std::isfinite(pixel.LuminanceM2) && pixel.LuminanceM2 >= 0 &&
                     pixel.SampleCount,
                 "Invalid raw film observation");
-    const auto& geometry = tile.Geometry;
+    const Arvo::RayTracing::GeometryGuideImage& geometry = tile.Geometry;
+    Require(tile.ReconstructedRadiance.empty() || tile.ReconstructedRadiance.size() == film.Pixels.size(),
+            "Reconstructed radiance and film extents differ");
+    for (const RayTracing::Float3& value : tile.ReconstructedRadiance)
+        Require(Finite(value), "Invalid reconstructed radiance");
+    Require(geometry.SurfaceAlbedo.empty() || geometry.SurfaceAlbedo.size() == geometry.Pixels.size(),
+            "Albedo and geometry extents differ");
+    for (const RayTracing::Float3& value : geometry.SurfaceAlbedo)
+        Require(Finite(value), "Invalid surface albedo");
     if (geometry.Pixels.empty())
     {
         Require(!geometry.Width && !geometry.Height && !geometry.FullWidth && !geometry.FullHeight &&
@@ -75,7 +84,7 @@ void Validate(const FilmTile& tile)
                 geometry.Pixels.size() == film.Pixels.size(),
             "Guide and film tile extents differ");
     using G = RayTracing::GeometryGuide;
-    for (const auto& guide : geometry.Pixels)
+    for (const Arvo::RayTracing::GeometryGuide& guide : geometry.Pixels)
     {
         Require(Unit(guide.Direction) && Finite(guide.Position) && Finite(guide.GeometricNormal) &&
                     std::isfinite(guide.CameraDepth) && std::isfinite(guide.RayDistance) &&
@@ -113,13 +122,13 @@ public:
     explicit Reader(const Http::Bytes& bytes) : Bytes_(bytes) {}
     uint32_t U32()
     {
-        const auto value = Protocol::Read32(Bytes_, At_);
+        const std::uint32_t value = Protocol::Read32(Bytes_, At_);
         At_ += sizeof(value);
         return value;
     }
     uint64_t U64()
     {
-        const auto value = Protocol::Read64(Bytes_, At_);
+        const std::uint64_t value = Protocol::Read64(Bytes_, At_);
         At_ += sizeof(value);
         return value;
     }
@@ -132,7 +141,7 @@ public:
     }
     float F32()
     {
-        const auto bits = U32();
+        const uint32_t bits = U32();
         float value;
         std::memcpy(&value, &bits, sizeof(value));
         return value;
@@ -158,12 +167,14 @@ const char* RenderOutputKey(RenderOutput output)
         return "film";
     case RenderOutput::GuidedFilm:
         return "guided-film";
+    case RenderOutput::Exr:
+        return "exr";
     }
     return nullptr;
 }
 bool ParseRenderOutput(const std::string& key, RenderOutput& output)
 {
-    for (auto value : {RenderOutput::Png, RenderOutput::LinearFilm, RenderOutput::GuidedFilm})
+    for (Arvo::Distributed::RenderOutput value : {RenderOutput::Png, RenderOutput::LinearFilm, RenderOutput::GuidedFilm, RenderOutput::Exr})
         if (key == RenderOutputKey(value))
         {
             output = value;
@@ -188,24 +199,27 @@ Http::Bytes EncodeFilmTile(const FilmTile& tile)
     const bool guides = !tile.Geometry.Pixels.empty();
     Http::Bytes bytes;
     bytes.reserve(FilmHeaderBytes +
-                  tile.Film.Pixels.size() * (FilmPixelBytes + (guides ? GuidePixelBytes : 0)));
+                  tile.Film.Pixels.size() * (FilmPixelBytes + (guides ? GuidePixelBytes : 0)) +
+                  (tile.ReconstructedRadiance.size() + tile.Geometry.SurfaceAlbedo.size()) * 12);
     Protocol::Append32(bytes, FilmMagic);
     for (uint32_t value :
          {tile.Film.Width, tile.Film.Height, tile.FullWidth, tile.FullHeight, tile.X, tile.Y,
           uint32_t(tile.Backend), uint32_t(tile.Integrator), uint32_t(tile.Radiometry),
           uint32_t(tile.Sampling), tile.SamplingSeed,
-          (guides ? HasGeometry : 0) | (tile.Geometry.PinholeCorrespondence ? PinholeGeometry : 0)})
+          (guides ? HasGeometry : 0) | (tile.Geometry.PinholeCorrespondence ? PinholeGeometry : 0) |
+          (tile.ReconstructedRadiance.empty() ? 0 : HasReconstruction) |
+          (tile.Geometry.SurfaceAlbedo.empty() ? 0 : HasAlbedo)})
         Protocol::Append32(bytes, value);
     Protocol::Append64(bytes, tile.RenderMilliseconds);
     Protocol::Append64(bytes, tile.SceneHash);
     Protocol::Append64(bytes, tile.RequestHash);
-    for (const auto& pixel : tile.Film.Pixels)
+    for (const Arvo::RayTracing::FilmPixel& pixel : tile.Film.Pixels)
     {
         Vector(bytes, pixel.MeanRadiance);
         Scalar(bytes, pixel.LuminanceM2);
         Protocol::Append32(bytes, pixel.SampleCount);
     }
-    for (const auto& guide : tile.Geometry.Pixels)
+    for (const Arvo::RayTracing::GeometryGuide& guide : tile.Geometry.Pixels)
     {
         Vector(bytes, guide.Position);
         Scalar(bytes, guide.CameraDepth);
@@ -216,6 +230,10 @@ Http::Bytes EncodeFilmTile(const FilmTile& tile)
         Protocol::Append32(bytes, guide.PrimitiveIndex);
         Protocol::Append32(bytes, guide.MaterialIndex);
     }
+    for (const RayTracing::Float3& value : tile.ReconstructedRadiance)
+        Vector(bytes, value);
+    for (const RayTracing::Float3& value : tile.Geometry.SurfaceAlbedo)
+        Vector(bytes, value);
     return bytes;
 }
 FilmTile DecodeFilmTile(const Http::Bytes& bytes)
@@ -237,8 +255,8 @@ FilmTile DecodeFilmTile(const Http::Bytes& bytes)
     tile.Sampling = reader.Enum<RayTracing::SampleSequence>();
     tile.SamplingSeed = reader.U32();
     const uint32_t flags = reader.U32();
-    Require(!(flags & ~(HasGeometry | PinholeGeometry)) &&
-                (!(flags & PinholeGeometry) || (flags & HasGeometry)),
+    Require(!(flags & ~(HasGeometry | PinholeGeometry | HasReconstruction | HasAlbedo)) &&
+                (!(flags & (PinholeGeometry | HasAlbedo)) || (flags & HasGeometry)),
             "Unknown film tile flags");
     tile.RenderMilliseconds = reader.U64();
     tile.SceneHash = reader.U64();
@@ -248,10 +266,11 @@ FilmTile DecodeFilmTile(const Http::Bytes& bytes)
             "Invalid film tile packet extent");
     const size_t count = size_t(tile.Film.Width) * tile.Film.Height;
     Require(bytes.size() ==
-                FilmHeaderBytes + count * (FilmPixelBytes + ((flags & HasGeometry) ? GuidePixelBytes : 0)),
+                FilmHeaderBytes + count * (FilmPixelBytes + ((flags & HasGeometry) ? GuidePixelBytes : 0) +
+                    ((flags & HasReconstruction) ? 12 : 0) + ((flags & HasAlbedo) ? 12 : 0)),
             "Film tile payload length disagrees with its header");
     tile.Film.Pixels.resize(count);
-    for (auto& pixel : tile.Film.Pixels)
+    for (Arvo::RayTracing::FilmPixel& pixel : tile.Film.Pixels)
     {
         pixel.MeanRadiance = reader.V3();
         pixel.LuminanceM2 = reader.F32();
@@ -267,7 +286,7 @@ FilmTile DecodeFilmTile(const Http::Bytes& bytes)
                          tile.Y,
                          bool(flags & PinholeGeometry),
                          std::vector<RayTracing::GeometryGuide>(count)};
-        for (auto& guide : tile.Geometry.Pixels)
+        for (Arvo::RayTracing::GeometryGuide& guide : tile.Geometry.Pixels)
         {
             guide.Position = reader.V3();
             guide.CameraDepth = reader.F32();
@@ -279,16 +298,30 @@ FilmTile DecodeFilmTile(const Http::Bytes& bytes)
             guide.MaterialIndex = reader.U32();
         }
     }
+    if (flags & HasReconstruction)
+    {
+        tile.ReconstructedRadiance.resize(count);
+        for (RayTracing::Float3& value : tile.ReconstructedRadiance)
+            value = reader.V3();
+    }
+    if (flags & HasAlbedo)
+    {
+        tile.Geometry.SurfaceAlbedo.resize(count);
+        for (RayTracing::Float3& value : tile.Geometry.SurfaceAlbedo)
+            value = reader.V3();
+    }
     Validate(tile);
     return tile;
 }
 FilmAssembly::FilmAssembly(const RenderConfig& config) : Config_(config)
 {
-    Require(config.Output == RenderOutput::LinearFilm || config.Output == RenderOutput::GuidedFilm,
+    Require(config.Output == RenderOutput::LinearFilm || config.Output == RenderOutput::GuidedFilm ||
+                config.Output == RenderOutput::Exr,
             "Film assembly requires a raw output mode");
-    // Spatial pilot reconstruction may allocate samples, but wire records still
-    // contain only the untouched production film and its original moments.
-    Require((config.Reconstruction.Filter == RayTracing::ReconstructionFilter::None &&
+    // Raw jobs retain production moments. EXR also carries native reconstruction
+    // computed with the existing tile halo, in a separate radiance array.
+    Require(config.Output == RenderOutput::Exr ||
+            (config.Reconstruction.Filter == RayTracing::ReconstructionFilter::None &&
              !config.Adaptive.DenoiserAware) ||
                 (config.Reconstruction.Filter == RayTracing::ReconstructionFilter::SpatialAtrous &&
                  config.Adaptive.Enabled && config.Adaptive.DenoiserAware),
@@ -299,12 +332,14 @@ FilmAssembly::FilmAssembly(const RenderConfig& config) : Config_(config)
             "Invalid assembled film extent");
     Data_ = std::make_shared<FrameData>();
     Data_->Film = RayTracing::LinearFilm(config.Width, config.Height);
+    if (config.Output == RenderOutput::Exr && config.Reconstruction.Filter != RayTracing::ReconstructionFilter::None)
+        Data_->ReconstructedRadiance.resize(Data_->Film.Pixels.size());
     Data_->View = config.Camera;
     Data_->Integrator = config.Integrator;
     Data_->Radiometry = config.Radiometry;
     Data_->Sampling = config.Sampling;
     Data_->SamplingSeed = config.SamplingSeed;
-    if (config.Output == RenderOutput::GuidedFilm)
+    if (config.Output == RenderOutput::GuidedFilm || config.Output == RenderOutput::Exr)
         Data_->Geometry = {config.Width,
                            config.Height,
                            config.Width,
@@ -313,6 +348,8 @@ FilmAssembly::FilmAssembly(const RenderConfig& config) : Config_(config)
                            0,
                            config.Camera.Lens.Radius == 0 && !config.Camera.Motion.Enabled && !HasInstanceMotion(config),
                            std::vector<RayTracing::GeometryGuide>(Data_->Film.Pixels.size())};
+    if (config.Output == RenderOutput::GuidedFilm || config.Output == RenderOutput::Exr)
+        Data_->Geometry.SurfaceAlbedo.resize(Data_->Film.Pixels.size());
     constexpr size_t NativeBackendCount = 5;
     Data_->Backends.reserve(NativeBackendCount);
     Covered_.resize(Data_->Film.Pixels.size());
@@ -327,14 +364,19 @@ void FilmAssembly::Add(const FilmTile& tile, uint64_t requestHash)
                 tile.Sampling == Config_.Sampling && tile.SamplingSeed == Config_.SamplingSeed &&
                 MatchesBackend(Config_.Backend, tile.Backend),
             "Worker film belongs to another render request");
-    const bool guides = Config_.Output == RenderOutput::GuidedFilm;
+    const bool guides = Config_.Output == RenderOutput::GuidedFilm || Config_.Output == RenderOutput::Exr;
+    Require(tile.ReconstructedRadiance.empty() == Data_->ReconstructedRadiance.empty(),
+            "Worker reconstruction payload differs from the requested output");
+    if (guides)
+        Require(tile.Geometry.SurfaceAlbedo.size() == tile.Film.Pixels.size(),
+                "Guided output requires surface albedo");
     Require(guides == !tile.Geometry.Pixels.empty() &&
                 (!guides || tile.Geometry.PinholeCorrespondence == Data_->Geometry.PinholeCorrespondence),
             "Worker geometry payload differs from the requested output");
     Require((!Config_.ExpectedSceneHash || Config_.ExpectedSceneHash == tile.SceneHash) &&
                 (!HasSceneHash_ || Data_->SceneHash == tile.SceneHash),
             "Worker film scene assets differ");
-    for (const auto& pixel : tile.Film.Pixels)
+    for (const Arvo::RayTracing::FilmPixel& pixel : tile.Film.Pixels)
         Require(pixel.SampleCount <= Config_.SamplesPerPixel &&
                     (Config_.Adaptive.Enabled ? pixel.SampleCount >= Config_.Adaptive.MinimumSamples
                                               : pixel.SampleCount == Config_.SamplesPerPixel),
@@ -349,6 +391,10 @@ void FilmAssembly::Add(const FilmTile& tile, uint64_t requestHash)
             const size_t source = size_t(y) * tile.Film.Width + x;
             const size_t target = size_t(tile.Y + y) * Config_.Width + tile.X + x;
             Data_->Film.Pixels[target] = tile.Film.Pixels[source];
+            if (!Data_->ReconstructedRadiance.empty())
+                Data_->ReconstructedRadiance[target] = tile.ReconstructedRadiance[source];
+            if (guides)
+                Data_->Geometry.SurfaceAlbedo[target] = tile.Geometry.SurfaceAlbedo[source];
             if (guides)
                 Data_->Geometry.Pixels[target] = tile.Geometry.Pixels[source];
             Covered_[target] = 1;

@@ -1,3 +1,4 @@
+#include "Renderer/EnvironmentData.h"
 #include "Renderer/EmissionCatalog.h"
 #include <algorithm>
 #include <cmath>
@@ -93,13 +94,20 @@ struct CatalogState
         uint64_t primitives = uint64_t(geometry.Triangles.size()) + geometry.Spheres.size();
         if (primitives > InvalidRayPrimitiveIndex - PrimitiveOffset)
             throw std::overflow_error("DXR emitter identity overflow.");
-        const auto emissive = [&](uint32_t id) {
-            if (id >= scene.Materials.size())
-                throw std::invalid_argument("Missing DXR emitter material.");
-            const Material& m = scene.Materials[id];
-            const bool emitting = Nonblack(m.Emission);
-            return emitting && !m.SampledEmitter;
+        struct EmissiveCallable
+        {
+            const Scene& scene;
+
+            bool operator()(uint32_t id) const
+            {
+                if (id >= scene.Materials.size())
+                    throw std::invalid_argument("Missing DXR emitter material.");
+                const Material& m = scene.Materials[id];
+                const bool emitting = Nonblack(m.Emission);
+                return emitting && !m.SampledEmitter;
+            }
         };
+        const EmissiveCallable emissive{scene};
         for (size_t i = 0; i < geometry.Triangles.size(); ++i)
         {
             const Triangle& triangle = geometry.Triangles[i];
@@ -168,21 +176,21 @@ EmissionCatalog BuildCatalog(const Scene& scene)
     CatalogState state;
     for (size_t i = 0; i < scene.DirectionalLights.size(); ++i)
     {
-        const auto& l = scene.DirectionalLights[i];
+        const Arvo::RayTracing::DirectionalLight& l = scene.DirectionalLights[i];
         Oriented(l.DirectionToLight);
         if (NonblackLight(l.Color, l.Intensity))
             state.Insert(EmitterKind::Directional, i);
     }
     for (size_t i = 0; i < scene.PointLights.size(); ++i)
     {
-        const auto& l = scene.PointLights[i];
+        const Arvo::RayTracing::PointLight& l = scene.PointLights[i];
         FinitePoint(l.Position);
         if (NonblackLight(l.Color, l.Intensity))
             state.Insert(EmitterKind::Point, i);
     }
     for (size_t i = 0; i < scene.RectAreaLights.size(); ++i)
     {
-        const auto& l = scene.RectAreaLights[i];
+        const Arvo::RayTracing::RectAreaLight& l = scene.RectAreaLights[i];
         FinitePoint(l.Position);
         Oriented(l.Direction);
         if (!(l.Size.X > 0 && l.Size.Y > 0 && std::isfinite(l.Size.X) && std::isfinite(l.Size.Y)))
@@ -194,13 +202,13 @@ EmissionCatalog BuildCatalog(const Scene& scene)
             state.Insert(EmitterKind::Rectangle, i);
     }
     const bool top = Nonblack(scene.BackgroundTop), bottom = Nonblack(scene.BackgroundBottom);
-    if (top || bottom)
+    if (scene.Environment.Image.IsValid() ? EnvironmentHasRadiance(scene.Environment) : top || bottom)
         state.Insert(EmitterKind::Environment, 0);
     const Affine identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     state.Object(scene, scene, identity, InvalidEmitterIndex);
     for (size_t i = 0; i < scene.Instances.size(); ++i)
     {
-        const auto& instance = scene.Instances[i];
+        const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[i];
         if (i >= InvalidEmitterIndex || instance.GeometryIndex >= scene.Geometries.size() ||
             !scene.Geometries[instance.GeometryIndex])
             throw std::invalid_argument("DXR emitter instance references missing geometry.");

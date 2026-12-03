@@ -39,15 +39,18 @@ uint DenoisingProductionCount(DenoisingPilot p, DenoisingAllocation c)
     double credited = max(rawVariance * double(c.MinimumVarianceFraction), min(rawVariance, prediction));
     double allowed = double(c.AbsoluteError) + double(c.RelativeError) * (first + second) / 2;
     double needed = credited / (allowed * allowed);
-    if (needed != needed) return c.MaximumSamples;
+    if (needed != needed)
+        return c.MaximumSamples;
     const double bounded = clamp(needed, double(c.MinimumSamples), double(c.MaximumSamples));
     // Keep the bounded decision in double; HLSL ceil would narrow it first.
     uint count = uint(bounded);
-    if (double(count) < bounded) ++count;
+    if (double(count) < bounded)
+        ++count;
     if (c.Sequence == DenoisingSobol || c.Sequence == DenoisingBlueNoise)
     {
         uint block = 1;
-        while (block < count) block *= 2;
+        while (block < count)
+            block *= 2;
         count = min(block, c.MaximumSamples);
     }
     return count;

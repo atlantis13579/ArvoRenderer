@@ -24,8 +24,8 @@ bool BoundMotion(const MotionData::RigidMotion& motion, const std::array<double,
         absoluteCorner[component] = std::max(std::abs(minimum[component]), std::abs(maximum[component]));
     }
     const double radius = absoluteCorner[0] + absoluteCorner[1] + absoluteCorner[2];
-    const auto& first = motion.Transform.Start.Translation;
-    const auto& second = motion.Transform.End.Translation;
+    const Arvo::RayTracing::Float3& first = motion.Transform.Start.Translation;
+    const Arvo::RayTracing::Float3& second = motion.Transform.End.Translation;
     const std::array<double, 3> begin{first.X, first.Y, first.Z}, end{second.X, second.Y, second.Z};
     constexpr double ArithmeticBudget = 64;
     constexpr double EpsilonProduct = ArithmeticBudget * std::numeric_limits<float>::epsilon();

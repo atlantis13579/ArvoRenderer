@@ -1,3 +1,4 @@
+#include "PointGiTextures.h"
 #include "PointGiGeometry.h"
 #include "InstancingBuilder.h"
 #include <algorithm>
@@ -88,7 +89,7 @@ struct Transform
     double Sign = 1;
     void Set(const GeometryInstance& instance)
     {
-        const auto& m = instance.ObjectToWorld;
+        const std::array<float, 12>& m = instance.ObjectToWorld;
         for (uint32_t axis = 0; axis < 3; ++axis)
             Columns[axis] = {m[axis], m[axis + 4], m[axis + 8]};
         Translation = {m[3], m[7], m[11]};
@@ -147,6 +148,12 @@ struct Work
             Error = "Metal Point GI surface attributes are nonfinite or unrepresentable";
             return false;
         }
+        area *= SurfaceOpacity(SceneData, SceneData.Materials[surface.Material],
+                               {surface.TexCoord[0], surface.TexCoord[1]});
+        if (!(area > 0))
+        {
+            return true;
+        }
         surface.Area = PackNumber(area);
         surface.RadiusSquared = PackNumber(area / Pi);
         Output.Surfaces.push_back(surface);
@@ -194,8 +201,8 @@ struct Work
                 Corner midpoint[3];
                 for (uint32_t edge = 0; edge < 3; ++edge)
                 {
-                    const auto& a = patch[edge];
-                    const auto& b = patch[(edge + 1) % 3];
+                    const Corner& a = patch[edge];
+                    const Corner& b = patch[(edge + 1) % 3];
                     midpoint[edge] = {Multiply(Add(a.Position, b.Position), 0.5),
                                       Multiply(Add(a.Barycentric, b.Barycentric), 0.5)};
                     if (midpoint[edge].Position == a.Position || midpoint[edge].Position == b.Position)
@@ -212,10 +219,17 @@ struct Work
             }
             const Triple bary =
                 Multiply(Add(Add(patch[0].Barycentric, patch[1].Barycentric), patch[2].Barycentric), 1.0 / 3);
-            const auto interpolate = [&](Float3 a, Float3 b, Float3 c) {
-                return Add(Add(Multiply(Components(a), bary[0]), Multiply(Components(b), bary[1])),
-                           Multiply(Components(c), bary[2]));
+            struct InterpolateCallable
+            {
+                const Triple& bary;
+
+                Triple operator()(Float3 a, Float3 b, Float3 c) const
+                {
+                    return Add(Add(Multiply(Components(a), bary[0]), Multiply(Components(b), bary[1])),
+                               Multiply(Components(c), bary[2]));
+                }
             };
+            const InterpolateCallable interpolate{bary};
             Surface surface{};
             surface.Position = Pack(Add(
                 base, Multiply(Add(Add(patch[0].Position, patch[1].Position), patch[2].Position), 1.0 / 3)));
@@ -237,6 +251,11 @@ struct Work
             surface.Material = triangle.MaterialIndex;
             surface.Primitive = uint32_t(Primitive);
             surface.Patch = patchId++;
+            if (SceneData.Materials[triangle.MaterialIndex].NormalTextureIndex != InvalidRayTextureIndex)
+            {
+                surface.ShadingNormal = Pack(transform.Normal(Components(TriangleTextureNormal(SceneData, triangle,
+                    {surface.TexCoord[0], surface.TexCoord[1]}, float(bary[0]), float(bary[1]), float(bary[2])))));
+            }
             surface.HasTexCoord = 1;
             if (!Append(surface, area))
                 return false;
@@ -280,6 +299,12 @@ struct Work
                 surface.Position =
                     Pack(transform.Map(Add(Components(sphere.Center), Multiply(local, sphere.Radius))));
                 surface.GeometricNormal = surface.ShadingNormal = Pack(transform.Normal(local));
+                const Float3 localNormal{float(local[0]), float(local[1]), float(local[2])};
+                const Float2 uv = SphereTextureCoordinates(localNormal);
+                surface.TexCoord[0] = uv.X;
+                surface.TexCoord[1] = uv.Y;
+                surface.HasTexCoord = 1;
+                surface.ShadingNormal = Pack(transform.Normal(Components(SphereTextureNormal(SceneData, sphere, uv, localNormal))));
                 surface.Color = {1, 1, 1};
                 surface.Material = sphere.MaterialIndex;
                 surface.Primitive = uint32_t(Primitive);
@@ -294,7 +319,7 @@ struct Work
     }
     bool Object(const SceneGeometry& geometry, const Transform& transform)
     {
-        for (const auto& triangle : geometry.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
         {
             if (!Poll())
                 return false;
@@ -307,7 +332,7 @@ struct Work
                 return false;
             ++Primitive;
         }
-        for (const auto& sphere : geometry.Spheres)
+        for (const Arvo::RayTracing::Sphere& sphere : geometry.Spheres)
         {
             if (Primitive >= Invalid || sphere.MaterialIndex >= SceneData.Materials.size())
             {
@@ -384,7 +409,7 @@ bool BuildGeometry(const Scene& scene, const PointGiOptions& options,
     Work work{scene, options, cancelled, error};
     if (!work.Object(scene, Transform{}))
         return false;
-    for (const auto& instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
     {
         Transform transform;
         transform.Set(instance);

@@ -94,7 +94,7 @@ class Construction
     }
     bool Append(const SceneGeometry &source, const GeometryInstance &placement, uint32_t first)
     {
-        const auto& transform = placement.ObjectToWorld;
+        const std::array<float, 12>& transform = placement.ObjectToWorld;
         if (Stop())
             return false;
         if (Count(source) == 0)
@@ -104,14 +104,14 @@ class Construction
         {
             Bounds bounds;
             size_t visited = 0;
-            for (const auto &triangle : source.Triangles)
+            for (const Arvo::RayTracing::Triangle &triangle : source.Triangles)
             {
                 if (visited++ % CancellationStride == 0 && Stop())
                     return false;
                 for (Float3 p : {triangle.Position0, triangle.Position1, triangle.Position2})
                     bounds.Include({p.X, p.Y, p.Z});
             }
-            for (const auto &sphere : source.Spheres)
+            for (const Arvo::RayTracing::Sphere &sphere : source.Spheres)
             {
                 if (visited++ % CancellationStride == 0 && Stop())
                     return false;
@@ -147,7 +147,7 @@ class Construction
             Error = "DXR instance inverse is invalid.";
             return false;
         }
-        const auto &rest = LocalBounds[found->second];
+        const Arvo::RayTracing::DxrInstances::Bounds &rest = LocalBounds[found->second];
         Bounds local;
         if (!SweptLocalBounds(placement.Motion, rest.Low, rest.High, local.Low, local.High))
         {
@@ -197,7 +197,7 @@ class Construction
         {
             if (i % CancellationStride == 0 && Stop())
                 return false;
-            const auto &item = PendingInstances[i].Instance;
+            const Arvo::RayTracing::DxrInstances::Record &item = PendingInstances[i].Instance;
             bounds.Include({item.Minimum[0], item.Minimum[1], item.Minimum[2]});
             bounds.Include({item.Maximum[0], item.Maximum[1], item.Maximum[2]});
         }
@@ -246,9 +246,9 @@ class Construction
         if (Stop() || !Validate(scene, Error) || !Append(scene, GeometryInstance{}, 0))
             return false;
         uint64_t first = Count(scene);
-        for (const auto &instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
         {
-            const auto &geometry = *scene.Geometries[instance.GeometryIndex];
+            const Arvo::RayTracing::SceneGeometry &geometry = *scene.Geometries[instance.GeometryIndex];
             if (!Append(geometry, instance, uint32_t(first)))
                 return false;
             first += Count(geometry);
@@ -256,13 +256,13 @@ class Construction
         if (PendingInstances.empty())
             return true;
         Bounds centers;
-        for (const auto &instance : PendingInstances)
+        for (const Arvo::RayTracing::DxrInstances::Pending &instance : PendingInstances)
             centers.Include(instance.Center);
         for (size_t i = 0; i < PendingInstances.size(); ++i)
         {
             if (i % CancellationStride == 0 && Stop())
                 return false;
-            auto &pending = PendingInstances[i];
+            Arvo::RayTracing::DxrInstances::Pending &pending = PendingInstances[i];
             for (uint32_t a = 0; a < AxisCount; ++a)
             {
                 const double span = centers.High[a] - centers.Low[a];
@@ -293,9 +293,9 @@ class Construction
 bool Validate(const Scene &scene, std::string &error)
 {
     std::vector<const SceneGeometry *> objects{&scene};
-    for (const auto &geometry : scene.Geometries)
+    for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
         objects.push_back(geometry.get());
-    for (const auto *object : objects)
+    for (const Arvo::RayTracing::SceneGeometry *object : objects)
         if (!object || object->Triangles.size() > std::numeric_limits<uint32_t>::max() / AxisCount ||
             Count(*object) >= InvalidRayPrimitiveIndex)
         {
@@ -309,7 +309,7 @@ bool Validate(const Scene &scene, std::string &error)
     }
     uint64_t first = Count(scene);
     uint64_t hardwareCount = uint64_t(!scene.Triangles.empty()) + uint64_t(!scene.Spheres.empty());
-    for (const auto &instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
     {
         if (!ValidateRigidMotion(instance.Motion, error))
             return false;
@@ -318,7 +318,7 @@ bool Validate(const Scene &scene, std::string &error)
             error = "DXR instance references an invalid geometry.";
             return false;
         }
-        const auto &geometry = *scene.Geometries[instance.GeometryIndex];
+        const Arvo::RayTracing::SceneGeometry &geometry = *scene.Geometries[instance.GeometryIndex];
         first += Count(geometry);
         hardwareCount += uint64_t(!geometry.Triangles.empty()) + uint64_t(!geometry.Spheres.empty());
         Record inverse;

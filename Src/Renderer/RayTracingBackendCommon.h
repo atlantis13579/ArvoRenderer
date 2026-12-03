@@ -27,13 +27,15 @@ namespace Detail
         uint32_t OffsetTexels = 0;
         uint32_t Width = 0;
         uint32_t Height = 0;
-        uint32_t Padding = 0;
+        // Zero: one RGBA8 word per texel. One: four IEEE-754 linear RGBA words.
+        uint32_t Format = 0;
     };
 
     struct PackedRayTextureAtlas
     {
+        uint32_t MaterialTextureCount = 0;
         std::vector<PackedRayTextureDescriptor> Descriptors;
-        // Each uint stores RGBA8 with red in the least-significant byte.
+        // Word offsets address either packed RGBA8 or four linear float words.
         std::vector<uint32_t> Texels;
     };
 

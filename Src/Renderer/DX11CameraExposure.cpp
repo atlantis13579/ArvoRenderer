@@ -5,6 +5,21 @@
 
 namespace Arvo::Renderer
 {
+namespace
+{
+Maths::Quaternion NormalizeMotionQuaternion(RayTracing::MotionData::Quaternion value)
+{
+    const float scale = std::max({std::abs(value.X), std::abs(value.Y), std::abs(value.Z), std::abs(value.W)});
+    return Maths::Quaternion(value.X / scale, value.Y / scale, value.Z / scale, value.W / scale).Normalized();
+}
+
+RayTracing::Float3 RotateCameraVector(const Maths::Quaternion& rotation, RayTracing::Float3 value)
+{
+    const Maths::Vector3 result = rotation.Rotate({value.X, value.Y, value.Z});
+    return {result.x, result.y, result.z};
+}
+} // namespace
+
 RayTracing::Camera CameraAtExposureMidpoint(const RayTracing::Camera& camera)
 {
     if (!camera.Motion.Enabled)
@@ -13,21 +28,14 @@ RayTracing::Camera CameraAtExposureMidpoint(const RayTracing::Camera& camera)
     // visibility over exposure. Offline paths integrate time; DXR preview also
     // supplies a zero-width midpoint shutter to its shared camera estimator.
     const float time = (camera.Motion.Interval.Open + camera.Motion.Interval.Close) / 2;
-    const auto unit = [](RayTracing::MotionData::Quaternion q) {
-        const float scale = std::max({std::abs(q.X), std::abs(q.Y), std::abs(q.Z), std::abs(q.W)});
-        return Maths::Quaternion(q.X / scale, q.Y / scale, q.Z / scale, q.W / scale).Normalized();
-    };
-    const auto rotation = Maths::Quaternion::Slerp(unit(camera.Motion.Motion.Start.Rotation),
-                                                   unit(camera.Motion.Motion.End.Rotation), time);
-    const auto rotate = [&](RayTracing::Float3 value) {
-        const auto result = rotation.Rotate({value.X, value.Y, value.Z});
-        return RayTracing::Float3{result.x, result.y, result.z};
-    };
-    auto result = camera;
+    const Maths::Quaternion rotation = Maths::Quaternion::Slerp(
+        NormalizeMotionQuaternion(camera.Motion.Motion.Start.Rotation),
+        NormalizeMotionQuaternion(camera.Motion.Motion.End.Rotation), time);
+    Arvo::RayTracing::Camera result = camera;
     result.Position = camera.Position + camera.Motion.Motion.Start.Translation * (1 - time) +
                       camera.Motion.Motion.End.Translation * time;
-    result.Target = result.Position + rotate(camera.Target - camera.Position);
-    result.Up = rotate(camera.Up);
+    result.Target = result.Position + RotateCameraVector(rotation, camera.Target - camera.Position);
+    result.Up = RotateCameraVector(rotation, camera.Up);
     result.Motion.Enabled = 0;
     return result;
 }

@@ -79,10 +79,16 @@ struct alignas(16) PackedMaterial
     std::uint32_t DiffuseTextureIndex = InvalidRayTextureIndex;
     std::uint32_t SampledEmitter = 0;
     std::uint32_t Model = 0;
-    std::uint32_t Padding = 0;
+    float ExteriorAbbeNumber = 0;
     Vec4 Optical;
     Vec4 ConductorIndex;
     Vec4 ConductorExtinction;
+    uint32_t NormalTextureIndex, OpacityTextureIndex;
+    float Opacity, AlphaCutoff, NormalScale;
+    uint32_t RoughnessTextureIndex = InvalidRayTextureIndex;
+    uint32_t EmissionTextureIndex = InvalidRayTextureIndex;
+    float InteriorAbbeNumber{};
+    Vec4 InteriorAbsorption;
 };
 
 struct alignas(16) PackedLight
@@ -114,9 +120,10 @@ struct PackedScene
 
 static_assert(sizeof(PackedAccelerationNode) == 48 && sizeof(PackedTriangle) == 192 &&
               sizeof(PackedSphere) == 32);
-static_assert(sizeof(PackedMaterial) == 128 && offsetof(PackedMaterial, Model) == 72 &&
+static_assert(sizeof(PackedMaterial) == 176 && offsetof(PackedMaterial, Model) == 72 &&
               offsetof(PackedMaterial, Optical) == 80 && offsetof(PackedMaterial, ConductorIndex) == 96 &&
-              offsetof(PackedMaterial, ConductorExtinction) == 112,
+              offsetof(PackedMaterial, ConductorExtinction) == 112 &&
+              offsetof(PackedMaterial, InteriorAbsorption) == 160,
               "Metal shading upload must match ShadingTypes.metal.");
 bool ValidateGeometry(const SceneGeometry &geometry, size_t materialCount, std::string &error);
 bool Pack(const Scene &scene, AccelerationOptions acceleration, const Detail::CancellationProbe &cancellation,

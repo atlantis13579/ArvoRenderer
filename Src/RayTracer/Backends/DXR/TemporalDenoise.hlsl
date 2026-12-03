@@ -35,7 +35,7 @@ cbuffer TemporalControls : register(b0)
     float3 PreviousEye;
     float FieldOfView;
     float3 PreviousTarget;
-    float ReservedTarget;
+    float PixelAspectRatio;
     float3 PreviousUp;
     float ReservedUp;
 };
@@ -81,7 +81,7 @@ bool PreviousRaster(GuidePixel pixel, out float x, out float y, out float depth)
     if (!isfinite(depth) || depth <= 0)
         return false;
     float vertical = tan(FieldOfView * Pi / (2 * DegreesPerHalfTurn));
-    float horizontal = vertical * float(FilmWidth) / float(FilmHeight);
+    float horizontal = vertical * float(FilmWidth) / float(FilmHeight) * PixelAspectRatio;
     x = (dot(relative, side) / depth / horizontal + 1) * FilmWidth / 2 - PixelMidpoint;
     y = (1 - dot(relative, up) / depth / vertical) * FilmHeight / 2 - PixelMidpoint;
     return isfinite(x) && isfinite(y) && x > -1 && y > -1 && x < FilmWidth && y < FilmHeight;

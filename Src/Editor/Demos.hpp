@@ -19,6 +19,7 @@ struct DemoDescriptor
 
 [[nodiscard]] std::string_view DemoKey(DemoId demo);
 [[nodiscard]] bool ParseDemo(std::string_view key, DemoId& demo);
+void AnimateDragonWater(SceneSnapshot& scene, float seconds);
 
 class DemoCatalog
 {
@@ -27,6 +28,7 @@ public:
 
     [[nodiscard]] static const std::vector<DemoDescriptor>& Descriptors();
     [[nodiscard]] SceneSnapshot Load(DemoId demo) const;
+    [[nodiscard]] SceneSnapshot LoadModelFile(const std::string& path) const;
 
 private:
     [[nodiscard]] SceneSnapshot LoadDragonDemo(const std::filesystem::path& relativePath) const;

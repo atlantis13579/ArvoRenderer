@@ -6,6 +6,18 @@
 
 namespace Arvo::Maths
 {
+	namespace
+	{
+		bool SetGeometryError(std::string* error, const char* message)
+		{
+			if (error != nullptr)
+			{
+				*error = message;
+			}
+			return false;
+		}
+	}
+
 	TriMesh::TriMesh(std::vector<Vector3> vertices, std::vector<std::uint32_t> indices)
 	{
 		if (SetGeometry(std::move(vertices), std::move(indices)))
@@ -17,37 +29,29 @@ namespace Arvo::Maths
 	bool TriMesh::SetGeometry(std::vector<Vector3> vertices, std::vector<std::uint32_t> indices,
 		std::string* error)
 	{
-		auto fail = [error](const char* message) {
-			if (error != nullptr)
-			{
-				*error = message;
-			}
-			return false;
-		};
-
 		if (vertices.empty() || indices.empty() || indices.size() % 3 != 0)
 		{
-			return fail("A triangle mesh requires vertices and triangle-list indices");
+			return SetGeometryError(error, "A triangle mesh requires vertices and triangle-list indices");
 		}
 		constexpr std::size_t MaximumTriangleCount =
 			static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max() / 2u) + 1u;
 		if (vertices.size() > std::numeric_limits<std::uint32_t>::max()
 			|| indices.size() / 3 > MaximumTriangleCount)
 		{
-			return fail("Triangle mesh exceeds the 32-bit acceleration structure limits");
+			return SetGeometryError(error, "Triangle mesh exceeds the 32-bit acceleration structure limits");
 		}
 		for (const Vector3& vertex : vertices)
 		{
 			if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.z))
 			{
-				return fail("Triangle mesh vertices must be finite");
+				return SetGeometryError(error, "Triangle mesh vertices must be finite");
 			}
 		}
 		for (const std::uint32_t index : indices)
 		{
 			if (index >= vertices.size())
 			{
-				return fail("Triangle mesh index is outside the vertex array");
+				return SetGeometryError(error, "Triangle mesh index is outside the vertex array");
 			}
 		}
 

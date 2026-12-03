@@ -10,7 +10,8 @@ __device__ unsigned int AdaptiveSampleBudget(Vec4 moments, unsigned int pilotCou
     const FrameConstants& constants)
 {
     if (pilotCount < 2u || !isfinite(moments.X) || !isfinite(moments.Y)
-        || !isfinite(moments.Z) || !isfinite(moments.W)) return constants.TotalSamples;
+        || !isfinite(moments.Z) || !isfinite(moments.W))
+        return constants.TotalSamples;
     constexpr float LuminanceRed = 0.2126f;
     constexpr float LuminanceGreen = 0.7152f;
     constexpr float LuminanceBlue = 0.0722f;
@@ -27,7 +28,8 @@ __device__ unsigned int AdaptiveSampleBudget(Vec4 moments, unsigned int pilotCou
     if (constants.SamplingSequence == SobolSequence || constants.SamplingSequence == BlueNoiseSequence)
     {
         unsigned int netSize = 1u;
-        while (netSize < target) netSize <<= 1u;
+        while (netSize < target)
+            netSize <<= 1u;
         target = netSize < constants.TotalSamples ? netSize : constants.TotalSamples;
     }
     return target;
@@ -40,7 +42,8 @@ __device__ SampleContext AdaptiveSampleContext(unsigned int x, unsigned int y,
     SampleContext context = MakeSampleContext(x, y, constants.FullWidth, sample,
         pilot ? constants.AdaptivePilotSamples : target,
         pilot ? IndependentSequence : constants.SamplingSequence, constants.SamplingSeed);
-    if (pilot) context.PixelSeed = Hash(context.PixelSeed ^ AdaptivePilotScramble);
+    if (pilot)
+        context.PixelSeed = Hash(context.PixelSeed ^ AdaptivePilotScramble);
     else if (constants.AdaptivePhase == DenoisePilotAPhase)
         context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotAScramble);
     else if (constants.AdaptivePhase == DenoisePilotBPhase)

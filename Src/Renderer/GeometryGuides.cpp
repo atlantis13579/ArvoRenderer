@@ -4,6 +4,22 @@
 
 namespace Arvo::RayTracing
 {
+namespace
+{
+bool IsFiniteGuideVector(Float3 value)
+{
+    return std::isfinite(value.X) && std::isfinite(value.Y) && std::isfinite(value.Z);
+}
+bool MarkCancelled(const Detail::CancellationProbe& cancellation, GeometryGuideResult& result)
+{
+    if (!cancellation || !cancellation())
+        return false;
+    result.Status = RenderStatus::Cancelled;
+    result.Error.clear();
+    return true;
+}
+} // namespace
+
 // Geometry guides precede temporal reconstruction. Schied et al.,
 // "Spatiotemporal Variance-Guided Filtering" (HPG 2017):
 // https://research.nvidia.com/labs/rtr/publication/schied2017spatiotemporal/
@@ -29,7 +45,7 @@ namespace Arvo::RayTracing
 bool ValidateGeometryGuideRequest(const Camera& camera, const RenderSettings& request, std::string& error)
 {
     constexpr uint32_t MaximumExtent = 16384;
-    const auto width = FullImageWidth(request), height = FullImageHeight(request);
+    const uint32_t width = FullImageWidth(request), height = FullImageHeight(request);
     if (!request.Width || !request.Height || !width || !height || width > MaximumExtent ||
         height > MaximumExtent || request.TileX > width || request.Width > width - request.TileX ||
         request.TileY > height || request.Height > height - request.TileY)
@@ -37,17 +53,16 @@ bool ValidateGeometryGuideRequest(const Camera& camera, const RenderSettings& re
         error = "Geometry guide crop lies outside the full image";
         return false;
     }
-    const auto finite = [](Float3 p) {
-        return std::isfinite(p.X) && std::isfinite(p.Y) && std::isfinite(p.Z);
-    };
     const Float3 forward = camera.Target - camera.Position;
     const Float3 side = Cross(forward, camera.Up);
     constexpr float MinimumFov = 1, MaximumFov = 179;
-    if (!finite(camera.Position) || !finite(camera.Target) || !finite(camera.Up) || !finite(forward) ||
-        !finite(side) || !(Dot(forward, forward) > 0) || !std::isfinite(Dot(forward, forward)) ||
+    if (!IsFiniteGuideVector(camera.Position) || !IsFiniteGuideVector(camera.Target) ||
+        !IsFiniteGuideVector(camera.Up) || !IsFiniteGuideVector(forward) ||
+        !IsFiniteGuideVector(side) || !(Dot(forward, forward) > 0) || !std::isfinite(Dot(forward, forward)) ||
         !(Dot(side, side) > 0) || !std::isfinite(Dot(side, side)) ||
         !std::isfinite(camera.VerticalFieldOfViewDegrees) || camera.VerticalFieldOfViewDegrees < MinimumFov ||
-        camera.VerticalFieldOfViewDegrees > MaximumFov)
+        camera.VerticalFieldOfViewDegrees > MaximumFov ||
+        !ValidateCameraPixelAspect(camera.PixelAspectRatio, error))
     {
         error = "Geometry guides require a finite, nondegenerate perspective camera";
         return false;
@@ -79,6 +94,7 @@ Controls PackControls(const Camera& camera, const RenderSettings& request)
             camera.Up.Y,
             camera.Up.Z,
             interval.MaxDistance,
+            camera.PixelAspectRatio,
             {}};
 }
 } // namespace GeometryGuideData
@@ -97,13 +113,13 @@ Float3 FootprintAlbedo(const Scene& scene, const GeometryGuide& center, const Ra
     const Float3 unavailable{-1, -1, -1};
     if (!(center.Flags & GeometryGuide::Surface) || center.MaterialIndex >= scene.Materials.size())
         return unavailable;
-    const auto& material = scene.Materials[center.MaterialIndex];
+    const Arvo::RayTracing::Material& material = scene.Materials[center.MaterialIndex];
     if (!DiffuseOnly(material))
         return unavailable;
     Float3 sum{};
     for (size_t offset : {size_t(0), size_t(1), stride, stride + 1})
     {
-        const auto& hit = taps[offset];
+        const Arvo::RayTracing::RayQueryHit& hit = taps[offset];
         if (!hit.HasHit() || hit.MaterialIndex != center.MaterialIndex)
             return unavailable;
         const Float3 texture = hit.HasTexCoord()
@@ -124,16 +140,9 @@ GeometryGuideResult CaptureGeometryGuides(const Scene& scene, const Camera& came
     GeometryGuideResult result;
     if (!ValidateGeometryGuideRequest(camera, settings, result.Error))
         return result;
-    const auto stopped = [&] {
-        if (!cancellation || !cancellation())
-            return false;
-        result.Status = RenderStatus::Cancelled;
-        result.Error.clear();
-        return true;
-    };
-    if (stopped())
+    if (MarkCancelled(cancellation, result))
         return result;
-    auto controls = GeometryGuideData::PackControls(camera, settings);
+    Arvo::RayTracing::GeometryGuideData::Controls controls = GeometryGuideData::PackControls(camera, settings);
     const bool pinhole = camera.Lens.Radius == 0 && !camera.Motion.Enabled && !HasSceneMotion(scene);
     GeometryGuideImage image{settings.Width, settings.Height, controls.FullWidth, controls.FullHeight,
                              settings.TileX, settings.TileY, pinhole, {}, {}};
@@ -141,6 +150,7 @@ GeometryGuideResult CaptureGeometryGuides(const Scene& scene, const Camera& came
                                settings.Radiometry == RadiometryMode::RGB &&
                                std::any_of(scene.Materials.begin(), scene.Materials.end(), DiffuseOnly);
     image.Pixels.reserve(controls.Count);
+    image.SurfaceAlbedo.reserve(controls.Count);
     if (captureAlbedo)
         image.DiffuseAlbedo.reserve(controls.Count);
 
@@ -155,31 +165,41 @@ GeometryGuideResult CaptureGeometryGuides(const Scene& scene, const Camera& came
         controls.Count = controls.Width * controls.Height;
         std::vector<Ray> rays;
         rays.reserve(size_t(controls.Count) * raysPerPixel);
-        const auto append = [&](const GeometryGuideData::Controls& window,
-                                std::vector<GeometryGuideData::EncodedRay>& encoded) {
-            if (stopped() || !generate(window, encoded, result.Error))
-                return false;
-            if (encoded.size() != window.Count)
+        struct AppendCallable
+        {
+            const CancellationProbe& cancellation;
+            GeometryGuideResult& result;
+            const GenerateGuideRays& generate;
+            std::vector<Ray>& rays;
+
+            bool operator()(const GeometryGuideData::Controls& window,
+                                    std::vector<GeometryGuideData::EncodedRay>& encoded) const
             {
-                result.Error = "Native geometry guide generation returned an incomplete ray array";
-                return false;
+                if (MarkCancelled(cancellation, result) || !generate(window, encoded, result.Error))
+                    return false;
+                if (encoded.size() != window.Count)
+                {
+                    result.Error = "Native geometry guide generation returned an incomplete ray array";
+                    return false;
+                }
+                for (const Arvo::RayTracing::GeometryGuideData::EncodedRay& ray : encoded)
+                    rays.push_back({{ray.OriginX, ray.OriginY, ray.OriginZ},
+                                    {ray.DirectionX, ray.DirectionY, ray.DirectionZ}, ray.Minimum, ray.Maximum});
+                return true;
             }
-            for (const auto& ray : encoded)
-                rays.push_back({{ray.OriginX, ray.OriginY, ray.OriginZ},
-                                {ray.DirectionX, ray.DirectionY, ray.DirectionZ}, ray.Minimum, ray.Maximum});
-            return true;
         };
+        const AppendCallable append{cancellation, result, generate, rays};
 
         std::vector<GeometryGuideData::EncodedRay> centers;
         if (!append(controls, centers))
         {
-            stopped();
+            MarkCancelled(cancellation, result);
             return result;
         }
         if (captureAlbedo)
         {
             // The 2x2 footprint follows absolute film coordinates, including tile halos.
-            auto fine = controls;
+            Arvo::RayTracing::GeometryGuideData::Controls fine = controls;
             fine.Width *= 2;
             fine.Height *= 2;
             fine.FullWidth *= 2;
@@ -190,13 +210,13 @@ GeometryGuideResult CaptureGeometryGuides(const Scene& scene, const Camera& came
             std::vector<GeometryGuideData::EncodedRay> subpixels;
             if (!append(fine, subpixels))
             {
-                stopped();
+                MarkCancelled(cancellation, result);
                 return result;
             }
         }
-        if (stopped() || !ValidateRayQueries(rays, result.Error))
+        if (MarkCancelled(cancellation, result) || !ValidateRayQueries(rays, result.Error))
             return result;
-        auto query = trace(rays);
+        Arvo::RayTracing::RayQueryResult query = trace(rays);
         if (query.Status != RenderStatus::Completed)
         {
             result.Status = query.Status;
@@ -215,10 +235,10 @@ GeometryGuideResult CaptureGeometryGuides(const Scene& scene, const Camera& came
         std::vector<GeometryGuide> guides;
         if (!resolve(controls, centers, captureAlbedo ? centerHits : query.Hits, guides, result.Error))
         {
-            stopped();
+            MarkCancelled(cancellation, result);
             return result;
         }
-        if (stopped())
+        if (MarkCancelled(cancellation, result))
             return result;
         if (guides.size() != controls.Count)
         {
@@ -226,16 +246,32 @@ GeometryGuideResult CaptureGeometryGuides(const Scene& scene, const Camera& came
             return result;
         }
         image.Pixels.insert(image.Pixels.end(), guides.begin(), guides.end());
+        for (uint32_t index = 0; index < controls.Count; ++index)
+        {
+            const RayQueryHit& hit = query.Hits[index];
+            Float3 albedo;
+            if (hit.HasHit() && hit.MaterialIndex < scene.Materials.size())
+            {
+                const Material& material = scene.Materials[hit.MaterialIndex];
+                const Float3 texture = hit.HasTexCoord()
+                    ? SampleDiffuseTexture(scene, material.DiffuseTextureIndex, hit.TexCoord)
+                    : Float3{1, 1, 1};
+                albedo = {material.Albedo.X * hit.Color.X * texture.X,
+                          material.Albedo.Y * hit.Color.Y * texture.Y,
+                          material.Albedo.Z * hit.Color.Z * texture.Z};
+            }
+            image.SurfaceAlbedo.push_back(albedo);
+        }
         if (!captureAlbedo)
             continue;
         const size_t stride = 2 * controls.Width;
         for (uint32_t y = 0; y < controls.Height; ++y)
         {
-            if (stopped())
+            if (MarkCancelled(cancellation, result))
                 return result;
             for (uint32_t x = 0; x < controls.Width; ++x)
             {
-                const auto& center = guides[size_t(y) * controls.Width + x];
+                const Arvo::RayTracing::GeometryGuide& center = guides[size_t(y) * controls.Width + x];
                 const size_t offset = controls.Count + 2 * y * stride + 2 * x;
                 image.DiffuseAlbedo.push_back(FootprintAlbedo(scene, center, &query.Hits[offset], stride));
             }

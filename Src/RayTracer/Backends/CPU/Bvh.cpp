@@ -14,8 +14,10 @@ constexpr uint32_t MaximumLeafPrimitives = 4;
 constexpr float MinimumCentroidExtent = 1.0e-6f;
 float Component(const Float3& value, uint32_t axis)
 {
-    if (axis == 0) return value.X;
-    if (axis == 1) return value.Y;
+    if (axis == 0)
+        return value.X;
+    if (axis == 1)
+        return value.Y;
     return value.Z;
 }
 
@@ -77,8 +79,8 @@ struct BVHNode
 struct BVH::Impl
 {
 public:
-    Impl(const SceneGeometry& scene, CancellationProbe cancellation)
-        : m_Scene(scene)
+    Impl(const SceneGeometry& scene, const Scene& appearance, CancellationProbe cancellation)
+        : m_Scene(scene), Appearance(appearance)
         , m_Cancellation(std::move(cancellation))
     {
         m_Primitives.reserve(scene.Triangles.size() + scene.Spheres.size());
@@ -131,7 +133,8 @@ public:
         uint64_t& primitiveTests,
         bool anyHit = false) const
     {
-        if (m_Nodes.empty()) return false;
+        if (m_Nodes.empty())
+            return false;
 
         bool found = false;
         std::array<uint32_t, LocalStackCapacity> localStack{};
@@ -139,29 +142,41 @@ public:
         uint32_t stackSize = 1;
         localStack[0] = 0;
 
-        const auto push = [&localStack, &overflowStack, &stackSize](uint32_t value)
+        struct TraversalStack
         {
-            if (stackSize < localStack.size()) localStack[stackSize] = value;
-            else overflowStack.push_back(value);
-            ++stackSize;
+            std::array<uint32_t, LocalStackCapacity>& Local;
+            std::vector<uint32_t>& Overflow;
+            uint32_t& Size;
+
+            void Push(uint32_t value) const
+            {
+                if (Size < Local.size())
+                    Local[Size] = value;
+                else
+                    Overflow.push_back(value);
+                ++Size;
+            }
+            uint32_t Pop() const
+            {
+                --Size;
+                if (Size < Local.size())
+                    return Local[Size];
+                const uint32_t value = Overflow.back();
+                Overflow.pop_back();
+                return value;
+            }
         };
-        const auto pop = [&localStack, &overflowStack, &stackSize]()
-        {
-            --stackSize;
-            if (stackSize < localStack.size()) return localStack[stackSize];
-            const uint32_t value = overflowStack.back();
-            overflowStack.pop_back();
-            return value;
-        };
+        const TraversalStack stack{localStack, overflowStack, stackSize};
 
         while (stackSize != 0)
         {
-            const BVHNode& node = m_Nodes[pop()];
-            if (!IntersectBounds(node.BoundingBox, ray, closestHit.Distance)) continue;
+            const BVHNode& node = m_Nodes[stack.Pop()];
+            if (!IntersectBounds(node.BoundingBox, ray, closestHit.Distance))
+                continue;
             if (!node.IsLeaf())
             {
-                push(node.RightChild);
-                push(node.LeftChild);
+                stack.Push(node.RightChild);
+                stack.Push(node.LeftChild);
                 continue;
             }
 
@@ -175,16 +190,17 @@ public:
                 bool primitiveHit = false;
                 if (primitive.Type == PrimitiveType::Triangle)
                 {
-                    primitiveHit = IntersectTriangle(m_Scene.Triangles[primitive.Index], primitive.Index, ray, candidate);
+                    primitiveHit = IntersectTriangle(Appearance, m_Scene.Triangles[primitive.Index], primitive.Index, ray, candidate);
                 }
                 else
                 {
-                    primitiveHit = IntersectSphere(m_Scene.Spheres[primitive.Index], static_cast<uint32_t>(m_Scene.Triangles.size()) + primitive.Index, ray, candidate);
+                    primitiveHit = IntersectSphere(Appearance, m_Scene.Spheres[primitive.Index], static_cast<uint32_t>(m_Scene.Triangles.size()) + primitive.Index, ray, candidate);
                 }
                 if (primitiveHit)
                 {
                     // Shadow rays only need an occluder inside their finite interval.
-                    if (anyHit) return true;
+                    if (anyHit)
+                        return true;
                     closestHit = candidate;
                     found = true;
                 }
@@ -224,7 +240,8 @@ private:
         const uint32_t count = end - begin;
         const Float3 extent = centroidBounds.Maximum - centroidBounds.Minimum;
         uint32_t axis = extent.Y > extent.X ? 1u : 0u;
-        if (Component(extent, 2) > Component(extent, axis)) axis = 2;
+        if (Component(extent, 2) > Component(extent, axis))
+            axis = 2;
         if (count <= MaximumLeafPrimitives || Component(extent, axis) < MinimumCentroidExtent)
         {
             m_Nodes[nodeIndex].FirstPrimitive = begin;
@@ -265,20 +282,24 @@ private:
             const float maximum = Component(bounds.Maximum, axis);
             if (direction == 0.0f)
             {
-                if (origin < minimum || origin > maximum) return false;
+                if (origin < minimum || origin > maximum)
+                    return false;
                 continue;
             }
             float distance0 = (minimum - origin) / direction;
             float distance1 = (maximum - origin) / direction;
-            if (distance0 > distance1) std::swap(distance0, distance1);
+            if (distance0 > distance1)
+                std::swap(distance0, distance1);
             nearDistance = std::max(nearDistance, distance0);
             farDistance = std::min(farDistance, distance1);
-            if (nearDistance > farDistance) return false;
+            if (nearDistance > farDistance)
+                return false;
         }
         return true;
     }
 
     const SceneGeometry& m_Scene;
+    const Scene& Appearance;
     CancellationProbe m_Cancellation;
     std::vector<PrimitiveReference> m_Primitives;
     std::vector<BVHNode> m_Nodes;
@@ -288,8 +309,8 @@ private:
 
 namespace Arvo::RayTracing::Cpu
 {
-BVH::BVH(const SceneGeometry& scene, CancellationProbe cancellation)
-    : Implementation(std::make_unique<Impl>(scene, std::move(cancellation))) {}
+BVH::BVH(const SceneGeometry& scene, const Scene& appearance, CancellationProbe cancellation)
+    : Implementation(std::make_unique<Impl>(scene, appearance, std::move(cancellation))) {}
 BVH::~BVH() = default;
 bool BVH::WasCancelled() const { return Implementation->WasCancelled(); }
 bool BVH::Intersect(const Ray& ray, Hit& hit, uint64_t& tests, bool anyHit) const

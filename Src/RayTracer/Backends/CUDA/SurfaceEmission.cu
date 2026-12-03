@@ -30,7 +30,8 @@ __device__ float Peak(float3 v) { return fmaxf(fabsf(v.x),fmaxf(fabsf(v.y),fabsf
 __device__ float Length(float3 v)
 {
     float scale=Peak(v);
-    if (!(scale > 0)) return 0;
+    if (!(scale > 0))
+        return 0;
     v=Divide(v,scale);
     return scale*sqrtf(Dot(v,v));
 }
@@ -38,8 +39,10 @@ __device__ Metric ShapeMetric(Source source)
 {
     Metric metric{};
     metric.Scale=fmaxf(Peak(source.AxisX),Peak(source.AxisY));
-    if (source.Kind==Ellipsoid) metric.Scale=fmaxf(metric.Scale,Peak(source.AxisZ));
-    if (!(metric.Scale > 0) || !isfinite(metric.Scale)) return Metric{};
+    if (source.Kind==Ellipsoid)
+        metric.Scale=fmaxf(metric.Scale,Peak(source.AxisZ));
+    if (!(metric.Scale > 0) || !isfinite(metric.Scale))
+        return Metric{};
     metric.X=source.AxisX; metric.Y=source.AxisY; metric.Z=source.AxisZ;
     metric.CofactorZ=Cross(metric.X,metric.Y);
     if (source.Kind==Ellipsoid)
@@ -55,7 +58,8 @@ __device__ float3 TransformCofactor(Metric m,float3 n)
 { return Add(Add(Times(m.CofactorX,n.x),Times(m.CofactorY,n.y)),Times(m.CofactorZ,n.z)); }
 __device__ float AreaDensity(Metric m,float jacobian,float reference)
 {
-    if (!(m.Scale > 0 && jacobian > 0)) return 0;
+    if (!(m.Scale > 0 && jacobian > 0))
+        return 0;
     // Normalize sign/length calculations, not the matrix's physical area scale.
     float density=reference/jacobian;
     return density > 0 && isfinite(density) ? density : 0;
@@ -64,35 +68,41 @@ __device__ float AreaDensity(Metric m,float jacobian,float reference)
 __device__ float2 Pdf(Source source,float3 normal,float3 direction)
 {
     Metric metric=ShapeMetric(source);
-    if (!(metric.Scale > 0)) return make_float2(0,0);
+    if (!(metric.Scale > 0))
+        return make_float2(0,0);
     float position=0;
     if (source.Kind==Triangle)
     {
         float twiceArea=Length(metric.CofactorZ);
         position=AreaDensity(metric,twiceArea,2);
-        if (!(position > 0)) return make_float2(0,0);
+        if (!(position > 0))
+            return make_float2(0,0);
         normal=Divide(metric.CofactorZ,twiceArea);
     }
     else if (source.Kind==Ellipsoid && metric.Orientation!=0)
     {
         float3 local=make_float3(Dot(metric.X,normal),Dot(metric.Y,normal),Dot(metric.Z,normal));
         float length=Length(local);
-        if (!(length > 0)) return make_float2(0,0);
+        if (!(length > 0))
+            return make_float2(0,0);
         position=AreaDensity(metric,Length(TransformCofactor(metric,Divide(local,length))),1/(4*Pi));
     }
-    if (!(position > 0)) return make_float2(0,0);
+    if (!(position > 0))
+        return make_float2(0,0);
     return make_float2(position,SideProbability*fabsf(Dot(normal,direction))/Pi);
 }
 __device__ Sample Emit(Source source,float2 positionU,float2 directionU)
 {
     Sample sample{};
     Metric metric=ShapeMetric(source);
-    if (!(metric.Scale > 0)) return sample;
+    if (!(metric.Scale > 0))
+        return sample;
     if (source.Kind==Triangle)
     {
         float twiceArea=Length(metric.CofactorZ);
         sample.PositionPdf=AreaDensity(metric,twiceArea,2);
-        if (!(sample.PositionPdf > 0)) return Sample{};
+        if (!(sample.PositionPdf > 0))
+            return Sample{};
         sample.Normal=Divide(metric.CofactorZ,twiceArea);
         float root=sqrtf(positionU.x);
         sample.Origin=Add(source.Origin,Add(Times(source.AxisX,root*(1-positionU.y)),Times(source.AxisY,root*positionU.y)));
@@ -104,15 +114,18 @@ __device__ Sample Emit(Source source,float2 positionU,float2 directionU)
         float3 cofactor=TransformCofactor(metric,local);
         float jacobian=Length(cofactor);
         sample.PositionPdf=AreaDensity(metric,jacobian,1/(4*Pi));
-        if (!(sample.PositionPdf > 0)) return Sample{};
+        if (!(sample.PositionPdf > 0))
+            return Sample{};
         sample.Normal=Times(Divide(cofactor,jacobian),metric.Orientation < 0 ? -1.0f : 1.0f);
         sample.Origin=Add(source.Origin,Add(Add(Times(source.AxisX,local.x),Times(source.AxisY,local.y)),Times(source.AxisZ,local.z)));
     }
-    else return sample;
+    else
+        return sample;
     bool front=directionU.x < SideProbability;
     float radialU=front ? directionU.x/SideProbability : (directionU.x-SideProbability)/SideProbability;
     float cosine=sqrtf(fmaxf(0,1-radialU));
-    if (!(cosine > 0)) return Sample{};
+    if (!(cosine > 0))
+        return Sample{};
     float radius=sqrtf(radialU),phi=2*Pi*directionU.y;
     float3 reference=fabsf(sample.Normal.y) < ParallelThreshold ? make_float3(0,1,0) : make_float3(1,0,0);
     float3 tangent=Cross(reference,sample.Normal); tangent=Divide(tangent,Length(tangent));

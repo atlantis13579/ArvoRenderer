@@ -53,10 +53,13 @@ namespace RayTracing
         // bilinear repeat with a V flip; invalid references sample opaque
         // white. Shared ownership lets adapters alias storage without copying.
         std::shared_ptr<const std::vector<uint8_t>> PixelsRGBA8;
+        // Linear RGBA, with one float per component. When present this storage
+        // takes precedence over RGBA8 and preserves radiance above display white.
+        std::shared_ptr<const std::vector<float>> PixelsRGBA32F;
 
         [[nodiscard]] bool IsValid() const noexcept
         {
-            if (Width == 0 || Height == 0 || !PixelsRGBA8)
+            if (Width == 0 || Height == 0 || (!PixelsRGBA8 && !PixelsRGBA32F))
             {
                 return false;
             }
@@ -70,7 +73,8 @@ namespace RayTracing
             const size_t pixelCount = width * height;
             return pixelCount <=
                        std::numeric_limits<size_t>::max() / ComponentsPerPixel &&
-                   PixelsRGBA8->size() == pixelCount * ComponentsPerPixel;
+                   (PixelsRGBA32F ? PixelsRGBA32F->size() : PixelsRGBA8->size()) ==
+                       pixelCount * ComponentsPerPixel;
         }
     };
 
@@ -84,8 +88,9 @@ namespace RayTracing
     };
 
     // Isotropic GGX slope, not a perceptual roughness remapping. Zero is an
-    // exact delta surface. Positive slopes below this supported numerical
-    // range are rejected instead of silently changing their scattering measure.
+    // exact delta surface. Authored positive slopes below this numerical range
+    // are rejected. Filtered slope-map values preserve exact zero and bound
+    // positive slopes to this minimum.
     inline constexpr float MinimumMicrofacetSlope = 0.001f;
     inline constexpr float MinimumSubsurfaceMeanFreePath = 0.001f;
     inline constexpr float MaximumSubsurfaceMeanFreePath = 10000.0f;
@@ -98,6 +103,11 @@ namespace RayTracing
         float MicrofacetSlope = 0.2f;
         float ExteriorIndex = 1.0f;
         float InteriorIndex = 1.5f;
+        // Abbe numbers at the d line; zero keeps a wavelength-independent IOR.
+        float ExteriorAbbeNumber = 0;
+        float InteriorAbbeNumber = 0;
+        // Beer-Lambert absorption per world unit inside a dielectric boundary.
+        Float3 InteriorAbsorption = Float3(0, 0, 0);
         // Analytic RGB constants relative to the exterior medium, not measured spectra.
         Float3 ConductorIndex = Float3(0.2f, 0.2f, 0.2f);
         Float3 ConductorExtinction = Float3(3.0f, 3.0f, 3.0f);
@@ -111,6 +121,11 @@ namespace RayTracing
         {
             return Model == other.Model && MicrofacetSlope == other.MicrofacetSlope
                 && ExteriorIndex == other.ExteriorIndex && InteriorIndex == other.InteriorIndex
+                && ExteriorAbbeNumber == other.ExteriorAbbeNumber
+                && InteriorAbbeNumber == other.InteriorAbbeNumber
+                && InteriorAbsorption.X == other.InteriorAbsorption.X
+                && InteriorAbsorption.Y == other.InteriorAbsorption.Y
+                && InteriorAbsorption.Z == other.InteriorAbsorption.Z
                 && ConductorIndex.X == other.ConductorIndex.X && ConductorIndex.Y == other.ConductorIndex.Y
                 && ConductorIndex.Z == other.ConductorIndex.Z
                 && ConductorExtinction.X == other.ConductorExtinction.X
@@ -137,6 +152,16 @@ namespace RayTracing
         float Shininess = 1.0f;
         float Reflectivity = 0.0f;
         uint32_t DiffuseTextureIndex = InvalidRayTextureIndex;
+        // Linear red channel multiplies the authored GGX slope.
+        uint32_t RoughnessTextureIndex = InvalidRayTextureIndex;
+        // Linear radiance multiplies Emission; encoded images are decoded before filtering.
+        uint32_t EmissionTextureIndex = InvalidRayTextureIndex;
+        uint32_t NormalTextureIndex = InvalidRayTextureIndex;
+        uint32_t OpacityTextureIndex = InvalidRayTextureIndex;
+        float Opacity = 1;
+        // Zero uses stochastic coverage. A positive value selects an authored cutout threshold.
+        float AlphaCutoff = 0;
+        float NormalScale = 1;
         // The same emitter is sampled explicitly; integrators avoid counting
         // its mesh emission a second time after their direct-light estimator.
         bool SampledEmitter = false;
@@ -210,6 +235,15 @@ namespace RayTracing
         MotionData::RigidMotion Motion;
     };
 
+    struct EnvironmentLight
+    {
+        // Latitude-longitude image: north pole in the first row, +X at u=0.
+        RayTexture Image;
+        float Intensity = 1;
+        // Right-handed rotation around world +Y.
+        float RotationRadians = 0;
+    };
+
     struct Scene : SceneGeometry
     {
         std::vector<Material> Materials;
@@ -221,6 +255,7 @@ namespace RayTracing
         std::vector<DirectionalLight> DirectionalLights;
         std::vector<PointLight> PointLights;
         std::vector<RectAreaLight> RectAreaLights;
+        EnvironmentLight Environment;
         // Linear environment colors. Equal defaults match the realtime clear.
         Float3 BackgroundTop = Float3(0.02f, 0.02f, 0.025f);
         Float3 BackgroundBottom = Float3(0.02f, 0.02f, 0.025f);
@@ -239,6 +274,7 @@ namespace RayTracing
     };
     inline constexpr float MinimumFocusDistance = 0.001f;
     ARVO_RENDERER_API bool ValidateCameraLens(const CameraLens& lens, std::string& error);
+    ARVO_RENDERER_API bool ValidateCameraPixelAspect(float pixelAspect, std::string& error);
 
     struct Camera
     {
@@ -246,6 +282,8 @@ namespace RayTracing
         Float3 Target = Float3(0.0f, 0.0f, 0.0f);
         Float3 Up = Float3(0.0f, 1.0f, 0.0f);
         float VerticalFieldOfViewDegrees = 60.0f;
+        // Width of a pixel relative to its height; 1 gives square pixels.
+        float PixelAspectRatio = 1.0f;
         CameraLens Lens;
         MotionData::Exposure Motion;
     };
@@ -271,12 +309,17 @@ namespace RayTracing
         float Anisotropy = 0;
         bool operator==(const MediumOptions& other) const
         {
-            const auto same = [](Float3 a, Float3 b) { return a.X == b.X && a.Y == b.Y && a.Z == b.Z; };
-            return Enabled == other.Enabled && same(Minimum, other.Minimum) && same(Maximum, other.Maximum)
-                && same(Absorption, other.Absorption) && same(Scattering, other.Scattering)
+            return Enabled == other.Enabled && SameVector(Minimum, other.Minimum) && SameVector(Maximum, other.Maximum)
+                && SameVector(Absorption, other.Absorption) && SameVector(Scattering, other.Scattering)
                 && Anisotropy == other.Anisotropy;
         }
         bool operator!=(const MediumOptions& other) const { return !(*this == other); }
+
+    private:
+        static bool SameVector(Float3 a, Float3 b)
+        {
+            return a.X == b.X && a.Y == b.Y && a.Z == b.Z;
+        }
     };
     ARVO_RENDERER_API bool ValidateMediumOptions(Algorithm, const MediumOptions&, std::string& error);
 
@@ -296,6 +339,37 @@ namespace RayTracing
         RadiometryMode Radiometry = RadiometryMode::RGB;
         Camera View;
         std::vector<uint32_t> Counts;
+    };
+
+    enum class RenderProgressStage : uint8_t
+    {
+        Queued,
+        PreparingScene,
+        PreparingShaders,
+        PackingScene,
+        UploadingScene,
+        BuildingAcceleration,
+        Rendering,
+        ReadingBack,
+        ConvertingImage,
+        PreparingGuides,
+        Denoising
+    };
+
+    struct RenderProgress
+    {
+        void Set(RenderProgressStage stage) noexcept
+        {
+            Stage.store(stage, std::memory_order_release);
+        }
+
+        [[nodiscard]] RenderProgressStage Get() const noexcept
+        {
+            return Stage.load(std::memory_order_acquire);
+        }
+
+    private:
+        std::atomic<RenderProgressStage> Stage{RenderProgressStage::Queued};
     };
 
     struct RenderSettings
@@ -321,6 +395,7 @@ namespace RayTracing
         MediumOptions Medium;
         MicropolygonOptions Micropolygons;
         std::shared_ptr<const MicropolygonPlan> DicingPlan;
+        std::shared_ptr<RenderProgress> Progress;
         ReconstructionOptions Reconstruction;
         MetropolisOptions Metropolis;
         PhotonMappingOptions Photons;
@@ -369,24 +444,35 @@ namespace RayTracing
             error = "Unknown integration algorithm.";
             return false;
         }
-        if (!ValidateTransportOptions(settings.Integrator, settings.Transport, error)) return false;
-        if (!ValidateRadiometry(settings.Integrator, settings.Radiometry, error)) return false;
-        if (!ValidateAdaptiveOptions(settings.Integrator, settings.Adaptive, settings.SamplesPerPixel, error)) return false;
-        if (!ValidateSamplePlan(settings, error)) return false;
-        if (!ValidateMediumOptions(settings.Integrator, settings.Medium, error)) return false;
-        if (!ValidateMicropolygonOptions(settings.Micropolygons, error)) return false;
-        if (!ValidateMetropolisOptions(settings.Metropolis, error)) return false;
-        if (!ValidatePhotonMappingOptions(settings.Photons, error)) return false;
-        if (!ValidateProgressivePhotonOptions(settings.ProgressivePhotons, error)) return false;
+        if (!ValidateTransportOptions(settings.Integrator, settings.Transport, error))
+            return false;
+        if (!ValidateRadiometry(settings.Integrator, settings.Radiometry, error))
+            return false;
+        if (!ValidateAdaptiveOptions(settings.Integrator, settings.Adaptive, settings.SamplesPerPixel, error))
+            return false;
+        if (!ValidateSamplePlan(settings, error))
+            return false;
+        if (!ValidateMediumOptions(settings.Integrator, settings.Medium, error))
+            return false;
+        if (!ValidateMicropolygonOptions(settings.Micropolygons, error))
+            return false;
+        if (!ValidateMetropolisOptions(settings.Metropolis, error))
+            return false;
+        if (!ValidatePhotonMappingOptions(settings.Photons, error))
+            return false;
+        if (!ValidateProgressivePhotonOptions(settings.ProgressivePhotons, error))
+            return false;
         if (!ValidateVertexConnectionMergingOptions(settings.Vcm, error))
             return false;
-        if (!ValidatePointGiOptions(settings.PointGi, error)) return false;
+        if (!ValidatePointGiOptions(settings.PointGi, error))
+            return false;
         if (settings.Integrator == Algorithm::MetropolisLightTransport && settings.Sampling != SampleSequence::Independent)
         {
             error = "MLT uses independent primary samples and Markov mutations, not a camera sample sequence.";
             return false;
         }
-        if (!ValidateAcceleration({settings.Acceleration, settings.BvhPolicy}, error)) return false;
+        if (!ValidateAcceleration({settings.Acceleration, settings.BvhPolicy}, error))
+            return false;
         if (!FindSampler(settings.Sampling))
         {
             error = "Unknown sampling sequence.";
@@ -574,6 +660,8 @@ namespace RayTracing
         std::vector<GeometryGuide> Pixels;
         // Local spatial reconstruction only. A negative triplet marks an ineligible footprint.
         std::vector<Float3> DiffuseAlbedo;
+        // Authored surface reflectance at the central guide ray, for image export.
+        std::vector<Float3> SurfaceAlbedo;
     };
     struct GeometryGuideResult
     {

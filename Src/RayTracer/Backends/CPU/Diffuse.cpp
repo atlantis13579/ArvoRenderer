@@ -25,7 +25,7 @@ BsdfSample SampleDiffuse(Float3 view, float reflectance, Float2 variates, bool i
     const float radius = std::sqrt(std::max(0.0f, 1 - cosine * cosine));
     const float azimuth = 2 * DiffusePi * variates.Y;
     const Float3 light(radius * std::cos(azimuth), radius * std::sin(azimuth), cosine);
-    const auto evaluation = EvaluateDiffuse(view, light, reflectance, importance);
+    const Arvo::RayTracing::Cpu::BsdfEvaluation evaluation = EvaluateDiffuse(view, light, reflectance, importance);
     return {light,
             evaluation.Value,
             evaluation.Pdf,

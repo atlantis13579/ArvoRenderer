@@ -16,7 +16,10 @@ kernel void ArvoQueryRays(
     device const PackedAccelerationNode *nodes [[buffer(0)]], device const uint *primitiveRefs [[buffer(1)]],
     device const PackedTriangle *triangles [[buffer(2)]], device const PackedSphere *spheres [[buffer(3)]],
     constant FrameConstants &constants [[buffer(4)]], device const EncodedRay *rays [[buffer(5)]],
-    device QueryHit *hits [[buffer(6)]], device const InstanceRecord *instances [[buffer(13)]],
+    device QueryHit *hits [[buffer(6)]],
+    device const PackedMaterial* materials [[buffer(7)]],
+    device const PackedTextureDescriptor* textures [[buffer(10)]],
+    device const uint* textureTexels [[buffer(11)]], device const InstanceRecord *instances [[buffer(13)]],
     device const InstanceNode *instanceNodes [[buffer(14)]], device atomic_uint *instanceError [[buffer(15)]],
     uint gridIndex [[thread_position_in_grid]])
 {
@@ -25,7 +28,8 @@ kernel void ArvoQueryRays(
         return;
     const uint index = constants.PixelBegin + gridIndex;
     const SceneGeometryBuffers geometry = {{nodes, primitiveRefs, triangles, spheres, constants.NodeCount,
-                                            constants.TriangleCount, constants.Acceleration},
+                                            constants.TriangleCount, constants.Acceleration, 0,
+            {materials, textures, textureTexels, constants.MaterialCount, constants.TextureCount}},
                                            instances,
                                            instanceNodes,
                                            instanceError,

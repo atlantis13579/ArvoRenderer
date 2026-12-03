@@ -34,28 +34,44 @@ static_assert(sizeof(Integrators) / sizeof(Integrators[0]) == static_cast<size_t
 
 const AccelerationInfo* FindAcceleration(AccelerationType type)
 {
-    for (const auto& info : Accelerators) if (info.Id == type) return &info;
+    for (const Arvo::RayTracing::AccelerationInfo &info : Accelerators)
+        if (info.Id == type)
+            return &info;
     return nullptr;
 }
 
 bool ParseAcceleration(std::string_view key, AccelerationType& type)
 {
-    for (const auto& info : Accelerators)
-        if (key == info.Key) { type = info.Id; return true; }
+    for (const Arvo::RayTracing::AccelerationInfo& info : Accelerators)
+        if (key == info.Key)
+        {
+            type = info.Id;
+            return true;
+        }
     return false;
 }
 
 bool ValidateAcceleration(AccelerationType type, std::string& error)
 {
-    const auto* info = FindAcceleration(type);
-    if (!info) { error = "Unknown acceleration structure"; return false; }
-    if (!info->Implemented) { error = std::string(info->Label) + " is not implemented"; return false; }
+    const Arvo::RayTracing::AccelerationInfo* info = FindAcceleration(type);
+    if (!info)
+    {
+        error = "Unknown acceleration structure";
+        return false;
+    }
+    if (!info->Implemented)
+    {
+        error = std::string(info->Label) + " is not implemented";
+        return false;
+    }
     return true;
 }
 
 const IntegratorInfo* FindIntegrator(Algorithm algorithm)
 {
-    for (const auto& info : Integrators) if (info.Id == algorithm) return &info;
+    for (const Arvo::RayTracing::IntegratorInfo &info : Integrators)
+        if (info.Id == algorithm)
+            return &info;
     return nullptr;
 }
 
@@ -81,22 +97,35 @@ const char* GeometryModeKey(GeometryMode mode)
 
 bool ParseGeometryMode(std::string_view key, GeometryMode& mode)
 {
-    for (auto candidate : {GeometryMode::Flat, GeometryMode::Instanced})
-        if (key == GeometryModeKey(candidate)) { mode = candidate; return true; }
+    for (Arvo::RayTracing::GeometryMode candidate : {GeometryMode::Flat, GeometryMode::Instanced})
+        if (key == GeometryModeKey(candidate))
+        {
+            mode = candidate;
+            return true;
+        }
     return false;
 }
 
 bool ParseBvhBuildPolicy(std::string_view key, BvhBuildPolicy& policy)
 {
-    for (auto candidate : {BvhBuildPolicy::Default, BvhBuildPolicy::SpatialSplits})
-        if (key == BvhBuildKey(candidate)) { policy = candidate; return true; }
+    for (Arvo::RayTracing::BvhBuildPolicy candidate : {BvhBuildPolicy::Default, BvhBuildPolicy::SpatialSplits})
+        if (key == BvhBuildKey(candidate))
+        {
+            policy = candidate;
+            return true;
+        }
     return false;
 }
 
 bool ValidateAcceleration(AccelerationOptions options, std::string& error)
 {
-    if (!ValidateAcceleration(options.Type, error)) return false;
-    if (!BvhBuildKey(options.BvhPolicy)) { error = "Unknown BVH build policy"; return false; }
+    if (!ValidateAcceleration(options.Type, error))
+        return false;
+    if (!BvhBuildKey(options.BvhPolicy))
+    {
+        error = "Unknown BVH build policy";
+        return false;
+    }
     if (options.Type != AccelerationType::Bvh && options.BvhPolicy != BvhBuildPolicy::Default)
     {
         error = "Spatial splits require BVH acceleration";
@@ -107,14 +136,19 @@ bool ValidateAcceleration(AccelerationOptions options, std::string& error)
 
 bool ParseIntegrator(std::string_view key, Algorithm& algorithm)
 {
-    for (const auto& info : Integrators)
-        if (key == info.Key) { algorithm = info.Id; return true; }
+    for (const Arvo::RayTracing::IntegratorInfo& info : Integrators)
+        if (key == info.Key)
+        {
+            algorithm = info.Id;
+            return true;
+        }
     return false;
 }
 
 bool SupportsIntegrator(BackendType backend, Algorithm algorithm)
 {
-    if (!FindIntegrator(algorithm)) return false;
+    if (!FindIntegrator(algorithm))
+        return false;
     switch (backend)
     {
     case BackendType::CPU:
@@ -129,8 +163,12 @@ bool SupportsIntegrator(BackendType backend, Algorithm algorithm)
 
 bool ValidateIntegrator(BackendType backend, Algorithm algorithm, std::string& error)
 {
-    const auto* info = FindIntegrator(algorithm);
-    if (!info) { error = "Unknown rendering integrator"; return false; }
+    const Arvo::RayTracing::IntegratorInfo* info = FindIntegrator(algorithm);
+    if (!info)
+    {
+        error = "Unknown rendering integrator";
+        return false;
+    }
     if (!SupportsIntegrator(backend, algorithm))
     {
         error = std::string(info->Label) + " is not implemented on the selected backend";
@@ -163,7 +201,8 @@ bool ValidateAdaptiveOptions(Algorithm algorithm, const AdaptiveOptions& options
     else if (options.Enabled && algorithm != Algorithm::RayTracing && algorithm != Algorithm::PathTracing
         && algorithm != Algorithm::DistributedRayTracing)
         error = "Adaptive sampling requires an implemented camera-sample integrator";
-    else return true;
+    else
+        return true;
     return false;
 }
 
@@ -193,7 +232,8 @@ bool ValidateTransportOptions(Algorithm algorithm, const TransportOptions& optio
              algorithm != Algorithm::PointBasedGlobalIllumination &&
              algorithm != Algorithm::VertexConnectionMerging && options != TransportOptions{})
         error = "The selected integrator does not support path transport options";
-    else return true;
+    else
+        return true;
     return false;
 }
 
@@ -211,7 +251,8 @@ bool ValidateMetropolisOptions(const MetropolisOptions& options, std::string& er
     else if (!std::isfinite(options.MutationScale) || options.MutationScale < MinimumMutationScale ||
              options.MutationScale > MaximumMutationScale)
         error = "MLT mutation scale must be in [0.0001, 0.5]";
-    else return true;
+    else
+        return true;
     return false;
 }
 
@@ -224,7 +265,8 @@ bool ValidatePhotonMappingOptions(const PhotonMappingOptions& options, std::stri
     else if (!std::isfinite(options.RadiusScale) || options.RadiusScale < MinimumRadiusScale ||
              options.RadiusScale > MaximumRadiusScale)
         error = "Photon radius scale must be in [0.0001, 0.5]";
-    else return true;
+    else
+        return true;
     return false;
 }
 
@@ -239,7 +281,8 @@ bool ValidateProgressivePhotonOptions(const ProgressivePhotonOptions& options, s
         error = "PPM initial radius scale must be in [0.0001, 0.5]";
     else if (!std::isfinite(options.Alpha) || options.Alpha <= 0 || options.Alpha >= 1)
         error = "PPM alpha must be finite and strictly between zero and one";
-    else return true;
+    else
+        return true;
     return false;
 }
 
@@ -270,7 +313,8 @@ bool ValidatePointGiOptions(const PointGiOptions& options, std::string& error)
     else if (!options.DirectSamples || options.DirectSamples > MaximumBakeSamples ||
              !options.GatherSamples || options.GatherSamples > MaximumBakeSamples)
         error = "Point GI direct and gather bake samples must be in [1, 65536]";
-    else return true;
+    else
+        return true;
     return false;
 }
 
@@ -300,8 +344,12 @@ const char* MisKey(MisHeuristic heuristic)
 
 bool ParseMis(std::string_view key, MisHeuristic& heuristic)
 {
-    for (const auto candidate : {MisHeuristic::None, MisHeuristic::Balance, MisHeuristic::Power})
-        if (key == MisKey(candidate)) { heuristic = candidate; return true; }
+    for (const Arvo::RayTracing::MisHeuristic candidate : {MisHeuristic::None, MisHeuristic::Balance, MisHeuristic::Power})
+        if (key == MisKey(candidate))
+        {
+            heuristic = candidate;
+            return true;
+        }
     return false;
 }
 
@@ -313,7 +361,9 @@ const SamplerInfo* FindSampler(SampleSequence sequence)
         {SampleSequence::Sobol, "sobol", "QMC (padded Sobol)"},
         {SampleSequence::BlueNoise, "blue-noise", "Blue noise (screen space)"}
     };
-    for (const auto& sampler : Samplers) if (sampler.Id == sequence) return &sampler;
+    for (const Arvo::RayTracing::SamplerInfo &sampler : Samplers)
+        if (sampler.Id == sequence)
+            return &sampler;
     return nullptr;
 }
 
@@ -321,8 +371,12 @@ bool ParseSampler(std::string_view key, SampleSequence& sequence)
 {
     for (uint32_t index = 0; index < static_cast<uint32_t>(SampleSequence::Count); ++index)
     {
-        const auto* info = FindSampler(static_cast<SampleSequence>(index));
-        if (key == info->Key) { sequence = info->Id; return true; }
+        const Arvo::RayTracing::SamplerInfo* info = FindSampler(static_cast<SampleSequence>(index));
+        if (key == info->Key)
+        {
+            sequence = info->Id;
+            return true;
+        }
     }
     return false;
 }

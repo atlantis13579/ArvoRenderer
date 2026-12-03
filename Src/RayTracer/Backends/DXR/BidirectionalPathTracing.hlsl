@@ -37,7 +37,7 @@ static const uint PassPixelBytes = ColorChannels * PassChannelBytes;
 #include "EmitterData.hlsl"
 #include "BidirectionalMis.hlsl"
 
-struct TextureInfo { uint OffsetTexels, Width, Height, Reserved; };
+struct TextureInfo { uint OffsetTexels, Width, Height, Format; };
 struct PathVertex
 {
     float3 Position;
@@ -52,6 +52,8 @@ struct PathVertex
     float ForwardPdf;
     float3 Throughput;
     float ReversePdf;
+    float2 TexCoord;
+    uint HasTexCoord, TexturePadding;
 };
 struct Subpath
 {
@@ -66,6 +68,7 @@ struct PathCounters { uint2 Primary, Shadow, Reflection; };
 StructuredBuffer<MaterialData> Materials : register(t3);
 StructuredBuffer<TextureInfo> Textures : register(t5);
 StructuredBuffer<uint> TextureTexels : register(t6);
+#include "SurfaceTextures.hlsl"
 StructuredBuffer<PackedEmitter> Emitters : register(t13);
 RWStructuredBuffer<uint> OutputPixels : register(u0);
 RWStructuredBuffer<uint> Statistics : register(u1);
@@ -139,27 +142,17 @@ CameraEndpointFrame SensorFrame()
 }
 float3 OffsetVertex(PathVertex vertex, float3 direction)
 {
-    if (vertex.Kind == VolumeNode) return vertex.Position;
+    if (vertex.Kind == VolumeNode)
+        return vertex.Position;
     float sign = dot(vertex.GeometricNormal, direction) >= 0 ? 1 : -1;
     return vertex.Position + vertex.GeometricNormal * (sign * RayEpsilon);
-}
-float DecodeChannel(uint byte)
-{
-    static const float ByteRange = 255, Threshold = 0.04045f;
-    static const float LinearSlope = 12.92f, NonlinearScale = 1.055f, NonlinearOffset = 0.055f;
-    static const float Exponent = 2.4f;
-    float value = float(byte) / ByteRange;
-    return value <= Threshold ? value / LinearSlope
-                              : pow((value + NonlinearOffset) / NonlinearScale, Exponent);
 }
 float3 TextureSample(TextureInfo texture, int2 texel)
 {
     int2 size = int2(texture.Width, texture.Height);
     texel = (texel % size + size) % size;
-    uint encoded = TextureTexels[texture.OffsetTexels + texel.y * texture.Width + texel.x];
-    static const uint ByteMask = 0xffu, GreenShift = 8u, BlueShift = 16u;
-    return float3(DecodeChannel(encoded & ByteMask), DecodeChannel((encoded >> GreenShift) & ByteMask),
-                  DecodeChannel((encoded >> BlueShift) & ByteMask));
+    return TextureReadReflectance(TextureTexels, texture.OffsetTexels +
+        (texel.y * texture.Width + texel.x) * TextureWordStride(texture.Format), texture.Format);
 }
 float3 SurfaceColor(Payload hit)
 {
@@ -169,7 +162,7 @@ float3 SurfaceColor(Payload hit)
     TextureInfo texture = Textures[index];
     if (texture.Width == 0 || texture.Height == 0 || texture.Height > TextureTexelCount / texture.Width ||
         texture.OffsetTexels > TextureTexelCount ||
-        texture.Width * texture.Height > TextureTexelCount - texture.OffsetTexels)
+        texture.Width * texture.Height > (TextureTexelCount - texture.OffsetTexels) / TextureWordStride(texture.Format))
         return hit.Color;
     float2 location = frac(float2(hit.TexCoord.x, 1 - hit.TexCoord.y)) *
                       float2(texture.Width, texture.Height) - 0.5f;
@@ -183,9 +176,12 @@ SurfaceBsdf VertexScattering(PathVertex vertex, float3 incoming, uint mode)
     Payload attributes = (Payload)0;
     attributes.Normal = dot(vertex.ShadingNormal, incoming) < 0 ? -vertex.ShadingNormal : vertex.ShadingNormal;
     attributes.GeometricNormal = vertex.GeometricNormal;
-    attributes.Flags = dot(vertex.GeometricNormal, incoming) > 0 ? SurfaceFrontFaceFlag : 0;
+    attributes.Flags = (dot(vertex.GeometricNormal, incoming) > 0 ? SurfaceFrontFaceFlag : 0) |
+        (vertex.HasTexCoord != 0 ? SurfaceTexCoordFlag : 0);
+    attributes.TexCoord = vertex.TexCoord;
     MaterialData material = Materials[vertex.Material];
-    if (material.Model == MaterialLegacy) material.Model = MaterialDiffuse;
+    if (material.Model == MaterialLegacy)
+        material.Model = MaterialDiffuse;
     return MakeSurfaceBsdf(material, attributes, incoming, vertex.Color, mode);
 }
 SurfaceEvaluation EvaluateVertex(PathVertex vertex, float3 incoming, float3 outgoing, uint mode)
@@ -232,7 +228,8 @@ SurfaceSample ScatterVertex(PathVertex vertex, uint mode, float2 directionVariat
     {
         SurfaceSample mirror = (SurfaceSample)0;
         float3 outgoing = reflect(-vertex.Incoming, bsdf.Normal);
-        if (!SurfaceDirectionValid(bsdf, outgoing, dot(outgoing, bsdf.Normal))) return mirror;
+        if (!SurfaceDirectionValid(bsdf, outgoing, dot(outgoing, bsdf.Normal)))
+            return mirror;
         mirror.Direction = outgoing;
         mirror.Weight = SurfaceAdjointCorrection(bsdf, outgoing).xxx;
         mirror.Pdf = mirror.ReversePdf = mirrorProbability;
@@ -259,11 +256,14 @@ uint EmitterAt(uint primitive, bool escaped)
 bool IntersectRectangle(PackedEmitter source, float3 origin, float3 direction, float maximum,
                         inout float nearest)
 {
-    if (source.Kind != PackedEmitterRectangle) return false;
+    if (source.Kind != PackedEmitterRectangle)
+        return false;
     float denominator = dot(source.Direction, direction);
-    if (denominator == 0) return false;
+    if (denominator == 0)
+        return false;
     float distance = dot(source.Direction, source.Origin - origin) / denominator;
-    if (!(distance > RayEpsilon && distance < maximum && distance <= nearest)) return false;
+    if (!(distance > RayEpsilon && distance < maximum && distance <= nearest))
+        return false;
     float3 helper = abs(source.Direction.y) < BasisParallelThreshold ? float3(0, 1, 0) : float3(1, 0, 0);
     float3 tangent = normalize(cross(helper, source.Direction)), bitangent = cross(source.Direction, tangent);
     float3 relative = origin + distance * direction - source.Origin;
@@ -276,7 +276,7 @@ float3 SourceRadiance(uint index, float3 direction)
 {
     PackedEmitter source = Emitters[index];
     if (source.Kind == PackedEmitterEnvironment)
-        return lerp(source.BackgroundBottom, source.BackgroundTop, (1 - direction.y) / 2);
+        return EnvironmentRadiance(source.BackgroundBottom, source.BackgroundTop, -direction);
     if (source.Kind == PackedEmitterRectangle)
         return dot(source.Direction, direction) > 0 ? source.Strength / (source.Width * source.Height)
                                                    : float3(0, 0, 0);
@@ -286,10 +286,12 @@ bool Shadowed(float3 origin, float3 direction, float maximum, inout PathCounters
 {
     IncrementLocalCounter(rays.Shadow);
     Payload hit = CastRay(origin, direction, RayEpsilon, maximum);
-    if ((hit.Flags & SurfaceHitFlag) != 0) return true;
+    if ((hit.Flags & SurfaceHitFlag) != 0)
+        return true;
     float nearest = maximum;
     for (uint index = 0; index < EmitterCount; ++index)
-        if (IntersectRectangle(Emitters[index], origin, direction, maximum, nearest)) return true;
+        if (IntersectRectangle(Emitters[index], origin, direction, maximum, nearest))
+            return true;
     return false;
 }
 bool VisibleSegment(float3 begin, float3 end, inout PathCounters rays)
@@ -310,13 +312,24 @@ void ExtendSubpath(inout Subpath path, float3 origin, float3 direction, float3 b
     [loop]
     while (path.Count < path.Limit)
     {
-        if (!all(isfinite(beta))) { ReportArithmeticError(); return; }
-        if (!any(beta > 0)) return;
-        if (path.Mode == TransportRadiance && path.Count == 1) IncrementLocalCounter(rays.Primary);
-        else IncrementLocalCounter(rays.Reflection);
+        if (!all(isfinite(beta)))
+        {
+            ReportArithmeticError();
+            return;
+        }
+        if (!any(beta > 0))
+            return;
+        if (path.Mode == TransportRadiance && path.Count == 1)
+            IncrementLocalCounter(rays.Primary);
+        else
+            IncrementLocalCounter(rays.Reflection);
         Payload hit = CastRay(origin, direction, RayEpsilon, MaximumRayDistance);
         bool surface = (hit.Flags & SurfaceHitFlag) != 0;
-        if (surface && hit.MaterialIndex >= MaterialCount) { ReportArithmeticError(); return; }
+        if (surface && hit.MaterialIndex >= MaterialCount)
+        {
+            ReportArithmeticError();
+            return;
+        }
         float nearest = surface ? asfloat(hit.DistanceBits) + RayEpsilon : MaximumRayDistance;
         uint rectangle = InvalidPrimitiveIndex;
         for (uint emitter = 0; emitter < EmitterCount; ++emitter)
@@ -346,7 +359,10 @@ void ExtendSubpath(inout Subpath path, float3 origin, float3 direction, float3 b
                 vertex.Material = interiorMaterial;
                 vertex.Throughput *= flight.Weight;
                 if (!all(isfinite(vertex.Position)) || !all(isfinite(vertex.Throughput)))
-                { ReportArithmeticError(); return; }
+                {
+                    ReportArithmeticError();
+                    return;
+                }
                 ++path.Count;
                 if (path.Count == path.Limit)
                 {
@@ -359,7 +375,8 @@ void ExtendSubpath(inout Subpath path, float3 origin, float3 direction, float3 b
                 vertex.ReversePdf = phase.ReversePdf;
                 vertex.Event = phase.Event;
                 PathVertices[destination] = vertex;
-                if (!(phase.Pdf > 0)) return;
+                if (!(phase.Pdf > 0))
+                    return;
                 beta = vertex.Throughput * phase.Weight;
                 direction = phase.Direction;
                 origin = vertex.Position;
@@ -386,6 +403,8 @@ void ExtendSubpath(inout Subpath path, float3 origin, float3 direction, float3 b
             vertex.GeometricNormal = hit.GeometricNormal;
             vertex.Material = hit.MaterialIndex;
             vertex.Color = SurfaceColor(hit);
+            vertex.TexCoord = hit.TexCoord;
+            vertex.HasTexCoord = uint((hit.Flags & SurfaceTexCoordFlag) != 0);
             vertex.Emitter = EmitterAt(hit.PrimitiveIndex, false);
         }
         ++path.Count;
@@ -401,7 +420,8 @@ void ExtendSubpath(inout Subpath path, float3 origin, float3 direction, float3 b
         vertex.ReversePdf = continuation.ReversePdf;
         vertex.Event = continuation.Event;
         PathVertices[destination] = vertex;
-        if (continuation.Event == 0 || !(continuation.Pdf > 0)) return;
+        if (continuation.Event == 0 || !(continuation.Pdf > 0))
+            return;
         beta *= continuation.Weight;
         direction = continuation.Direction;
         origin = OffsetVertex(vertex, direction);
@@ -418,7 +438,8 @@ Subpath CameraSubpath(uint first, SampleContext samples, bool insideTile, inout 
     path.Mode = TransportRadiance;
     path.Raster = CameraPixelRaster(samples.PixelX, samples.PixelY, FullWidth, FullHeight, Sample2D(samples, 0));
     CameraEndpointSample sensor = SampleCameraEndpoint(SensorFrame(), path.Raster, Sample2D(samples, CameraLensDimension));
-    if ((sensor.Flags & CameraEndpointValid) == 0) return path;
+    if ((sensor.Flags & CameraEndpointValid) == 0)
+        return path;
     path.EndpointFlags = sensor.Flags;
     path.PositionPdf = sensor.PositionPdf;
     path.DirectionPdf = sensor.DirectionPdf;
@@ -430,7 +451,8 @@ Subpath CameraSubpath(uint first, SampleContext samples, bool insideTile, inout 
     root.Throughput = 1;
     root.Emitter = InvalidPrimitiveIndex;
     PathVertices[first] = root;
-    if (insideTile) ExtendSubpath(path, sensor.Origin, sensor.Direction, float3(1, 1, 1), samples, rays);
+    if (insideTile)
+        ExtendSubpath(path, sensor.Origin, sensor.Direction, float3(1, 1, 1), samples, rays);
     return path;
 }
 Subpath LightSubpath(uint first, SampleContext samples, inout PathCounters rays)
@@ -443,7 +465,8 @@ Subpath LightSubpath(uint first, SampleContext samples, inout PathCounters rays)
         Sample2D(samples, ChooseSourceDimension).x, Sample2D(samples, SourcePointDimension),
         Sample2D(samples, SourceRayDimension));
     EmissionSample ray = endpoint.Emission;
-    if ((ray.Flags & EmissionValid) == 0) return path;
+    if ((ray.Flags & EmissionValid) == 0)
+        return path;
     path.Count = 1;
     path.EndpointFlags = ray.Flags;
     path.PositionPdf = ray.PositionPdf;
@@ -465,7 +488,8 @@ Subpath LightSubpath(uint first, SampleContext samples, inout PathCounters rays)
 
 PathVertex CompleteVertex(Subpath light, Subpath camera, uint s, uint t, uint index, PathVertex sensor)
 {
-    if (index == s + t - 1) return sensor;
+    if (index == s + t - 1)
+        return sensor;
     uint slot = index < s ? light.First + index : camera.First + s + t - 1 - index;
     return PathVertices[slot];
 }
@@ -481,8 +505,10 @@ CameraEndpointEvaluation CameraMeasure(Subpath path)
 uint SegmentInterior(PathVertex origin, PathVertex destination)
 {
     // Scene validation guarantees separated, outward-facing closed SSS solids.
-    if (origin.Kind == VolumeNode) return origin.Material;
-    if (destination.Kind == VolumeNode) return destination.Material;
+    if (origin.Kind == VolumeNode)
+        return origin.Material;
+    if (destination.Kind == VolumeNode)
+        return destination.Material;
     float3 segment = destination.Position - origin.Position;
     if (origin.Kind == SurfaceNode && Materials[origin.Material].Optical.w > 0 &&
         dot(origin.GeometricNormal, segment) < 0)
@@ -505,18 +531,22 @@ PathDensity SurfaceMeasure(float probability, uint event, PathVertex origin, Pat
         (destination.Kind == VolumeNode ? PathVolumeDestination : PathSurfaceDestination);
     density = ConvertPathDensity(density, destination.Position - origin.Position,
                                  destination.GeometricNormal, target);
-    if (!PathPdfExists(density) || infinite) return density;
+    if (!PathPdfExists(density) || infinite)
+        return density;
     uint interior = SegmentInterior(origin, destination);
     if (interior == InvalidPrimitiveIndex)
     {
-        if (target == PathVolumeDestination) return EmptyPathDensity();
+        if (target == PathVolumeDestination)
+            return EmptyPathDensity();
         return density;
     }
     float meanFreePath = Materials[interior].Optical.w;
     density.Log2Value -= length(destination.Position - origin.Position) /
                          meanFreePath * log2(exp(1.0f));
-    if (target == PathVolumeDestination) density.Log2Value -= log2(meanFreePath);
-    if (!isfinite(density.Log2Value)) return EmptyPathDensity();
+    if (target == PathVolumeDestination)
+        density.Log2Value -= log2(meanFreePath);
+    if (!isfinite(density.Log2Value))
+        return EmptyPathDensity();
     return density;
 }
 // Reconstruct every density on this completed light-to-camera path. The two
@@ -526,12 +556,15 @@ float ConnectionWeight(Subpath light, Subpath camera, uint s, uint t, PathVertex
                        CameraEndpointEvaluation cameraMeasure, uint emitter, uint flags, float3 emissionDirection)
 {
     uint count = s + t;
-    if (count == 2) return s == 0 ? 1.0f : 0.0f;
+    if (count == 2)
+        return s == 0 ? 1.0f : 0.0f;
     bool infinite = (flags & EmissionInfinite) != 0;
     BidirectionalVertexPdf densities[BdptMaximumVertices];
     BidirectionalStrategy cuts[BdptMaximumStrategies];
-    for (uint clear = 0; clear < BdptMaximumVertices; ++clear) densities[clear] = (BidirectionalVertexPdf)0;
-    for (uint clearCut = 0; clearCut < BdptMaximumStrategies; ++clearCut) cuts[clearCut] = (BidirectionalStrategy)0;
+    for (uint clear = 0; clear < BdptMaximumVertices; ++clear)
+        densities[clear] = (BidirectionalVertexPdf)0;
+    for (uint clearCut = 0; clearCut < BdptMaximumStrategies; ++clearCut)
+        cuts[clearCut] = (BidirectionalStrategy)0;
     for (uint i = 1; i + 1 < count; ++i)
     {
         PathVertex previous = CompleteVertex(light, camera, s, t, i - 1, sensor);
@@ -564,8 +597,10 @@ float ConnectionWeight(Subpath light, Subpath camera, uint s, uint t, PathVertex
     bool deltaDirection = (source.Flags & EmissionDeltaDirection) != 0;
     PathDensity position = MakePathDensity(deltaPosition ? 1 : source.Position, deltaPosition ? PathDirac : PathArea);
     PathDensity direction = MakePathDensity(deltaDirection ? 1 : source.Direction, deltaDirection ? PathDirac : PathSolidAngle);
-    if (infinite) densities[1].Forward = ProjectedDiskDensity(position, first.GeometricNormal, launch);
-    else densities[1].Forward = SurfaceMeasure(deltaDirection ? 1 : source.Direction,
+    if (infinite)
+        densities[1].Forward = ProjectedDiskDensity(position, first.GeometricNormal, launch);
+    else
+        densities[1].Forward = SurfaceMeasure(deltaDirection ? 1 : source.Direction,
         deltaDirection ? ScatteringDelta : 0, root, first, false);
     densities[0].Flags = deltaPosition || deltaDirection ? PathEndpointNotIntersectable : 0;
     PathVertex last = CompleteVertex(light, camera, s, t, count - 2, sensor);
@@ -575,9 +610,12 @@ float ConnectionWeight(Subpath light, Subpath camera, uint s, uint t, PathVertex
     for (uint cut = 0; cut < count; ++cut)
     {
         cuts[cut].Enabled = cut <= light.Limit && count - cut <= camera.Limit;
-        if (cut == 0) cuts[cut].LightEndpoint = MakePathDensity(1, PathDirac);
-        else if (infinite) cuts[cut].LightEndpoint = direction;
-        else cuts[cut].LightEndpoint = position;
+        if (cut == 0)
+            cuts[cut].LightEndpoint = MakePathDensity(1, PathDirac);
+        else if (infinite)
+            cuts[cut].LightEndpoint = direction;
+        else
+            cuts[cut].LightEndpoint = position;
         cuts[cut].CameraEndpoint = MakePathDensity(pinhole ? 1 : cameraMeasure.PositionPdf, pinhole ? PathDirac : PathArea);
         cuts[cut].LightSelection = cut == 0 ? 1 : source.SelectionProbability;
         cuts[cut].SampleCount = 1;
@@ -588,10 +626,16 @@ float ConnectionWeight(Subpath light, Subpath camera, uint s, uint t, PathVertex
 float3 CameraEmission(Subpath light, Subpath camera, uint t)
 {
     PathVertex terminal = PathVertices[camera.First + t - 1];
-    if (terminal.Emitter >= EmitterCount) return 0;
-    float3 value = terminal.Throughput * SourceRadiance(terminal.Emitter, terminal.Incoming);
-    if (!all(isfinite(value))) { ReportArithmeticError(); return 0; }
-    if (!any(value > 0)) return 0;
+    if (terminal.Emitter >= EmitterCount)
+        return 0;
+    float3 value = terminal.Throughput * (IsSurfaceEmitter(Emitters[terminal.Emitter]) ? EmitterHitValue(Emitters[terminal.Emitter], terminal.TexCoord, terminal.HasTexCoord) : SourceRadiance(terminal.Emitter, terminal.Incoming));
+    if (!all(isfinite(value)))
+    {
+        ReportArithmeticError();
+        return 0;
+    }
+    if (!any(value > 0))
+        return 0;
     EmitterEndpointDensity endpoint = EmitterEndpointPdf(Emitters, EmitterCount, SourceDomain(),
         terminal.Emitter, terminal.GeometricNormal, terminal.Incoming);
     return value * ConnectionWeight(light, camera, 0, t, PathVertices[camera.First], CameraMeasure(camera),
@@ -600,7 +644,8 @@ float3 CameraEmission(Subpath light, Subpath camera, uint t)
 float3 DirectConnection(Subpath light, Subpath camera, uint t, inout PathCounters rays)
 {
     PathVertex from = PathVertices[camera.First + t - 1], source = PathVertices[light.First];
-    if (from.Kind != SurfaceNode && from.Kind != VolumeNode) return 0;
+    if (from.Kind != SurfaceNode && from.Kind != VolumeNode)
+        return 0;
     bool infinite = (light.EndpointFlags & EmissionInfinite) != 0;
     bool deltaPosition = (light.EndpointFlags & EmissionDeltaPosition) != 0;
     float3 outgoing = -light.EmissionDirection;
@@ -609,24 +654,32 @@ float3 DirectConnection(Subpath light, Subpath camera, uint t, inout PathCounter
     {
         float3 difference = source.Position - from.Position;
         float squaredDistance = dot(difference, difference);
-        if (!(squaredDistance > 0) || !isfinite(squaredDistance)) return 0;
+        if (!(squaredDistance > 0) || !isfinite(squaredDistance))
+            return 0;
         outgoing = difference * rsqrt(squaredDistance);
         geometry = (deltaPosition ? 1 : abs(dot(source.GeometricNormal, outgoing))) / squaredDistance;
     }
     SurfaceEvaluation bsdf = EvaluateVertex(from, from.Incoming, outgoing, TransportRadiance);
     float probability = light.SourceProbability * (infinite ? light.DirectionPdf : light.PositionPdf);
     float cosine = from.Kind == VolumeNode ? 1 : abs(dot(from.ShadingNormal, outgoing));
-    float3 value = from.Throughput * bsdf.Value * SourceRadiance(source.Emitter, -outgoing) *
+    float3 value = from.Throughput * bsdf.Value * (IsSurfaceEmitter(Emitters[source.Emitter]) ? source.Throughput * probability : SourceRadiance(source.Emitter, -outgoing)) *
                    (geometry * cosine / probability *
                     (infinite ? 1 : SegmentTransmittance(from, source)));
-    if (!all(isfinite(value))) { ReportArithmeticError(); return 0; }
-    if (!any(value > 0)) return 0;
+    if (!all(isfinite(value)))
+    {
+        ReportArithmeticError();
+        return 0;
+    }
+    if (!any(value > 0))
+        return 0;
     if (infinite)
     {
-        if (Shadowed(OffsetVertex(from, outgoing), outgoing, MaximumRayDistance, rays)) return 0;
+        if (Shadowed(OffsetVertex(from, outgoing), outgoing, MaximumRayDistance, rays))
+            return 0;
     }
     else if (!VisibleSegment(OffsetVertex(from, outgoing),
-                             deltaPosition ? source.Position : OffsetVertex(source, -outgoing), rays)) return 0;
+                             deltaPosition ? source.Position : OffsetVertex(source, -outgoing), rays))
+        return 0;
     return value * ConnectionWeight(light, camera, 1, t, PathVertices[camera.First], CameraMeasure(camera),
                                      source.Emitter, light.EndpointFlags, light.EmissionDirection);
 }
@@ -636,14 +689,16 @@ float3 SurfaceConnection(Subpath light, Subpath camera, uint s, uint t, float2 l
     PathVertex from = PathVertices[light.First + s - 1], to = PathVertices[camera.First + t - 1];
     raster = camera.Raster;
     if ((from.Kind != SurfaceNode && from.Kind != VolumeNode) ||
-        (t > 1 && to.Kind != SurfaceNode && to.Kind != VolumeNode)) return 0;
+        (t > 1 && to.Kind != SurfaceNode && to.Kind != VolumeNode))
+        return 0;
     PathVertex sensor = PathVertices[camera.First];
     CameraEndpointEvaluation sensorMeasure = CameraMeasure(camera);
     float3 direction, target, value;
     if (t == 1)
     {
         CameraConnectionSample connection = SampleCameraConnection(SensorFrame(), from.Position, lens);
-        if ((connection.Flags & CameraEndpointValid) == 0) return 0;
+        if ((connection.Flags & CameraEndpointValid) == 0)
+            return 0;
         direction = connection.Direction;
         target = connection.Position;
         SurfaceEvaluation bsdf = EvaluateVertex(from, from.Incoming, direction, TransportImportance);
@@ -658,7 +713,8 @@ float3 SurfaceConnection(Subpath light, Subpath camera, uint s, uint t, float2 l
     {
         float3 difference = to.Position - from.Position;
         float squaredDistance = dot(difference, difference);
-        if (!(squaredDistance > 0) || !isfinite(squaredDistance)) return 0;
+        if (!(squaredDistance > 0) || !isfinite(squaredDistance))
+            return 0;
         direction = difference * rsqrt(squaredDistance);
         SurfaceEvaluation a = EvaluateVertex(from, from.Incoming, direction, TransportImportance);
         SurfaceEvaluation b = EvaluateVertex(to, to.Incoming, -direction, TransportRadiance);
@@ -669,8 +725,13 @@ float3 SurfaceConnection(Subpath light, Subpath camera, uint s, uint t, float2 l
                 (geometry * SegmentTransmittance(from, to));
         target = OffsetVertex(to, -direction);
     }
-    if (!all(isfinite(value))) { ReportArithmeticError(); return 0; }
-    if (!any(value > 0) || !VisibleSegment(OffsetVertex(from, direction), target, rays)) return 0;
+    if (!all(isfinite(value)))
+    {
+        ReportArithmeticError();
+        return 0;
+    }
+    if (!any(value > 0) || !VisibleSegment(OffsetVertex(from, direction), target, rays))
+        return 0;
     uint emitter = PathVertices[light.First].Emitter;
     return value * ConnectionWeight(light, camera, s, t, sensor, sensorMeasure, emitter,
                                      light.EndpointFlags, light.EmissionDirection);
@@ -679,7 +740,8 @@ bool TilePixel(uint2 global, out uint index)
 {
     index = 0;
     uint2 offset = uint2(TileX, TileY);
-    if (any(global < offset) || any(global - offset >= uint2(Width, Height))) return false;
+    if (any(global < offset) || any(global - offset >= uint2(Width, Height)))
+        return false;
     index = (global.y - TileY) * Width + global.x - TileX;
     return true;
 }
@@ -701,7 +763,8 @@ void TracePair(uint local)
     Subpath camera = CameraSubpath(first + BdptMaximumVertices, samples, owned, rays);
     Subpath light = LightSubpath(first, samples, rays);
     float3 cameraValue = 0;
-    for (uint t = 2; t <= camera.Count; ++t) cameraValue += CameraEmission(light, camera, t);
+    for (uint t = 2; t <= camera.Count; ++t)
+        cameraValue += CameraEmission(light, camera, t);
     if (light.Count != 0 && camera.Count != 0)
     {
         for (uint direct = 2; direct <= camera.Count && direct < camera.Limit; ++direct)
@@ -715,16 +778,19 @@ void TracePair(uint local)
             {
                 float2 raster;
                 float3 value = SurfaceConnection(light, camera, s, t, lens, raster, rays);
-                if (t > 1) cameraValue += value;
+                if (t > 1)
+                    cameraValue += value;
                 else if (any(value > 0) && CameraInRaster(raster))
                 {
                     uint target;
-                    if (TilePixel(uint2(raster * float2(FullWidth, FullHeight)), target)) AddRadiance(target, value);
+                    if (TilePixel(uint2(raster * float2(FullWidth, FullHeight)), target))
+                        AddRadiance(target, value);
                 }
             }
         }
     }
-    if (owned) AddRadiance(pixel, cameraValue);
+    if (owned)
+        AddRadiance(pixel, cameraValue);
     AddStatistic(PrimaryCounterWord, rays.Primary);
     AddStatistic(ShadowCounterWord, rays.Shadow);
     AddStatistic(ReflectionCounterWord, rays.Reflection);
@@ -747,24 +813,39 @@ uint DisplayPixel(float3 value)
 void RayGen()
 {
     uint2 dispatch = DispatchRaysIndex().xy;
-    if (Stage == ConnectStage) { TracePair(dispatch.x); return; }
+    if (Stage == ConnectStage)
+    {
+        TracePair(dispatch.x);
+        return;
+    }
     uint pixel = dispatch.y * Width + dispatch.x;
     if (Stage == ClearStage)
     {
         for (uint word = 0; word < ColorChannels * SplatSumWordCount; ++word)
             PassRadiance.Store(pixel * PassPixelBytes + word * WordBytes, 0);
-        if (PassIndex == 0) LinearFilm[pixel] = (LinearFilmPixel)0;
-        if (pixel == 0) PathErrors.Store(0, 0);
+        if (PassIndex == 0)
+            LinearFilm[pixel] = (LinearFilmPixel)0;
+        if (pixel == 0)
+            PathErrors.Store(0, 0);
         return;
     }
-    if (Stage != CommitStage) return;
+    if (Stage != CommitStage)
+        return;
     float3 observation;
     for (uint channel = 0; channel < ColorChannels; ++channel)
         observation[channel] = SplatRound(PassRadiance, pixel * PassPixelBytes + channel * PassChannelBytes);
-    if (!all(isfinite(observation))) { ReportArithmeticError(); return; }
+    if (!all(isfinite(observation)))
+    {
+        ReportArithmeticError();
+        return;
+    }
     LinearFilmPixel film = LinearFilm[pixel];
     AccumulateFilmSample(film, observation);
-    if (!all(isfinite(film.MeanRadiance)) || !isfinite(film.LuminanceM2)) { ReportArithmeticError(); return; }
+    if (!all(isfinite(film.MeanRadiance)) || !isfinite(film.LuminanceM2))
+    {
+        ReportArithmeticError();
+        return;
+    }
     LinearFilm[pixel] = film;
     if (film.SampleCount == SamplesPerPixel)
     {

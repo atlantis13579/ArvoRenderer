@@ -16,7 +16,8 @@
     {
         const float origin = Component(ray.Origin, axis);
         const float direction = Component(ray.Direction, axis);
-        if (direction == 0.0f) return below ? origin <= plane : origin >= plane;
+        if (direction == 0.0f)
+            return below ? origin <= plane : origin >= plane;
         const float planeDistance = (plane - origin) / direction;
         if (below == (direction > 0.0f))
             cell.FarDistance = fminf(cell.FarDistance, planeDistance);
@@ -37,7 +38,8 @@
         unsigned long long& primitiveTests)
     {
         hit.PrimitiveIndex = InvalidPrimitiveIndex;
-        if (constants.NodeCount == 0u) return false;
+        if (constants.NodeCount == 0u)
+            return false;
         BihCell root = {0u, ray.MinimumDistance, fminf(ray.MaximumDistance, hit.Distance)};
         const PackedAccelerationNode rootNode = nodes[0];
         const Vec3 lower = {rootNode.MinX, rootNode.MinY, rootNode.MinZ};
@@ -45,7 +47,8 @@
         for (unsigned int axis = 0u; axis < BihLeafAxis; ++axis)
         {
             if (!ClipBihHalfSpace(ray, axis, Component(lower, axis), false, root)
-                || !ClipBihHalfSpace(ray, axis, Component(upper, axis), true, root)) return false;
+                || !ClipBihHalfSpace(ray, axis, Component(upper, axis), true, root))
+                return false;
         }
 
         BihCell pending[BihStackCapacity];
@@ -55,7 +58,8 @@
         while (pendingCount != 0u)
         {
             BihCell cell = pending[--pendingCount];
-            if (cell.NearDistance > hit.Distance) continue;
+            if (cell.NearDistance > hit.Distance)
+                continue;
             cell.FarDistance = fminf(cell.FarDistance, hit.Distance);
             const PackedAccelerationNode node = nodes[cell.NodeIndex];
             if (node.SplitAxis != BihLeafAxis)
@@ -73,8 +77,10 @@
                     pending[pendingCount++] = leftFirst ? right : left;
                     pending[pendingCount++] = leftFirst ? left : right;
                 }
-                else if (visitLeft) pending[pendingCount++] = left;
-                else if (visitRight) pending[pendingCount++] = right;
+                else if (visitLeft)
+                    pending[pendingCount++] = left;
+                else if (visitRight)
+                    pending[pendingCount++] = right;
                 continue;
             }
             for (unsigned int offset = 0u; offset < node.PrimitiveCount; ++offset)
@@ -86,14 +92,16 @@
                 Hit candidate = hit;
                 ++primitiveTests;
                 const bool accepted = sphere
-                    ? IntersectSphere(spheres[reference & ~SphereBit], ray, candidate)
-                    : IntersectTriangle(triangles[reference], ray, candidate);
+                    ? IntersectSphere(spheres[reference & ~SphereBit], constants, ray, candidate)
+                    : IntersectTriangle(triangles[reference], constants, ray, candidate);
                 if (!accepted || candidate.Distance > hit.Distance
-                    || (candidate.Distance == hit.Distance && originalIndex >= hit.PrimitiveIndex)) continue;
+                    || (candidate.Distance == hit.Distance && originalIndex >= hit.PrimitiveIndex))
+                    continue;
                 candidate.PrimitiveIndex = originalIndex;
                 hit = candidate;
                 found = true;
-                if (anyHit) return true;
+                if (anyHit)
+                    return true;
             }
         }
         return found;

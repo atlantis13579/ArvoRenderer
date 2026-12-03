@@ -75,6 +75,8 @@ struct PathVertex
     float Forward;
     packed_float3 Beta;
     float Reverse;
+    float2 TexCoord;
+    uint HasTexCoord, TexturePadding;
 };
 struct Path
 {
@@ -88,7 +90,7 @@ struct ThreadStatistics
 {
     uint2 Primary, Shadow, Reflection, Tests;
 };
-static_assert(sizeof(PathVertex) == 96 && sizeof(BidirectionalControls) == 32 &&
+static_assert(sizeof(PathVertex) == 112 && sizeof(BidirectionalControls) == 32 &&
                   sizeof(FrameConstants) == 240,
               "Metal BDPT upload layout mismatch");
 void IncrementCounter(thread uint2& count)
@@ -99,6 +101,7 @@ void IncrementCounter(thread uint2& count)
 }
 #include "ExtendedFloat.metal"
 #include "TraversalTypes.metal"
+#include "SurfaceTextures.metal"
 #include "Triangle.metal"
 #include "Sphere.metal"
 #include "Bvh.metal"
@@ -162,7 +165,8 @@ RayData Ray(float3 origin, float3 direction, float maximum = MaximumRayDistance)
 }
 float3 Offset(PathVertex vertexData, float3 direction)
 {
-    if (vertexData.Kind == VolumeKind) return float3(vertexData.Position);
+    if (vertexData.Kind == VolumeKind)
+        return float3(vertexData.Position);
     float3 geometry = float3(vertexData.Geometry);
     return float3(vertexData.Position) + geometry * (dot(geometry, direction) >= 0 ? RayEpsilon : -RayEpsilon);
 }
@@ -177,10 +181,8 @@ float3 LoadTexel(TransportContext context, PackedTextureDescriptor texture, int 
 {
     x = (x % int(texture.Width) + int(texture.Width)) % int(texture.Width);
     y = (y % int(texture.Height) + int(texture.Height)) % int(texture.Height);
-    uint bits = context.Texels[texture.OffsetTexels + uint(y) * texture.Width + uint(x)];
-    const uint ByteMask = 0xffu, GreenShift = 8, BlueShift = 16;
-    return float3(LinearChannel(bits & ByteMask), LinearChannel((bits >> GreenShift) & ByteMask),
-                  LinearChannel((bits >> BlueShift) & ByteMask));
+    return TextureReadReflectance(context.Texels, texture.OffsetTexels +
+        (uint(y) * texture.Width + uint(x)) * TextureWordStride(texture.Format), texture.Format);
 }
 float3 HitColor(TransportContext context, HitData hit)
 {
@@ -209,10 +211,12 @@ SurfaceBsdf ScatteringFrame(TransportContext context, PathVertex vertexData, flo
     hit.Normal = dot(normal, view) < 0 ? -normal : normal;
     hit.GeometricNormal = geometry;
     hit.FrontFace = dot(geometry, view) > 0;
+    hit.TexCoord = vertexData.TexCoord;
+    hit.HasTexCoord = vertexData.HasTexCoord;
     PackedMaterial material = context.Materials[vertexData.Material];
     if (material.Model == MaterialLegacy)
         material.Model = MaterialDiffuse;
-    return MakeSurfaceBsdf(material, hit, view, float3(vertexData.Color), context.Frame->TransportFlags, mode);
+    return MakeSurfaceBsdf(context.Geometry.Object.Surface, material, hit, view, float3(vertexData.Color), context.Frame->TransportFlags, mode);
 }
 SurfaceEvaluation Evaluate(TransportContext context, PathVertex vertexData, float3 view, float3 direction,
                            uint mode)
@@ -239,7 +243,7 @@ SurfaceSample Continue(TransportContext context, PathVertex vertexData, uint mod
 {
     if (vertexData.Kind == VolumeKind)
     {
-        auto phase = SubsurfaceSampleDirection(-float3(vertexData.View),
+        SubsurfaceDirection phase = SubsurfaceSampleDirection(-float3(vertexData.View),
             context.Materials[vertexData.Material].ConductorIndex.w, directionU,
             (context.Frame->TransportFlags & ImportanceBit) != 0);
         return {phase.Direction, float3(phase.Weight), phase.Pdf, phase.Pdf, 1, ScatteringGlossy};
@@ -292,10 +296,13 @@ bool IntersectEmitter(PackedEmitter emitter, RayData ray, thread float& distance
     distance = candidate;
     return true;
 }
-float3 Emission(PackedEmitter source, float3 direction)
+float3 Emission(EnvironmentMapData environment, PackedEmitter source, float3 direction)
 {
     if (source.Kind == PackedEmitterEnvironment)
-        return mix(float3(source.BackgroundBottom), float3(source.BackgroundTop), (1 - direction.y) / 2);
+    {
+        return EnvironmentRadiance(environment, float3(source.BackgroundBottom),
+                                   float3(source.BackgroundTop), -direction);
+    }
     if (source.Kind == PackedEmitterRectangle)
         return dot(float3(source.Direction), direction) > 0
                    ? float3(source.Strength) / (source.Width * source.Height)
@@ -378,7 +385,7 @@ void Extend(TransportContext context, thread Path& path, RayData ray, float3 bet
             float endpoint = rectangle != InvalidPrimitiveIndex ? nearest :
                 (found ? hit.Distance : ray.MaximumDistance);
             uint dimension = domain ^ (path.Count * BounceSeedMultiplier);
-            auto flight = SubsurfaceFreeFlight(interior.Optical.w,
+            SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
                 float3(interior.AlbedoReflectivity.xyz) * interior.ConductorExtinction.w,
                 ray.Direction, endpoint, Sample2D(samples, dimension ^ InteriorFlightDimension).x);
             if (flight.Scattered)
@@ -398,13 +405,14 @@ void Extend(TransportContext context, thread Path& path, RayData ray, float3 bet
                     context.Vertices[slot] = vertexData;
                     return;
                 }
-                auto phase = Continue(context, vertexData, path.Mode,
+                SurfaceSample phase = Continue(context, vertexData, path.Mode,
                                       Sample2D(samples, dimension ^ InteriorPhaseDimension), 0);
                 vertexData.Forward = phase.Pdf;
                 vertexData.Reverse = phase.ReversePdf;
                 vertexData.Event = phase.Event;
                 context.Vertices[slot] = vertexData;
-                if (!(phase.Pdf > 0)) return;
+                if (!(phase.Pdf > 0))
+                    return;
                 beta = float3(vertexData.Beta) * phase.Weight;
                 ray = Ray(float3(vertexData.Position), phase.Direction);
                 continue;
@@ -430,6 +438,8 @@ void Extend(TransportContext context, thread Path& path, RayData ray, float3 bet
             vertexData.Geometry = packed_float3(hit.GeometricNormal);
             vertexData.Material = hit.MaterialIndex;
             vertexData.Color = packed_float3(HitColor(context, hit));
+            vertexData.TexCoord = hit.TexCoord;
+            vertexData.HasTexCoord = hit.HasTexCoord;
             vertexData.Source = SourceIndex(context, hit.PrimitiveIndex, false);
         }
         ++path.Count;
@@ -491,7 +501,7 @@ Path LightPath(TransportContext context, uint begin, SampleContext samples,
     path.Limit = context.Frame->MaxReflectionBounces + 1 + 2;
     path.Mode = TransportImportance;
     EmitterEndpoint endpoint =
-        SampleEmitterEndpoint(context.Emitters, context.Batch->Sources, EmissionBounds(context),
+        SampleEmitterEndpoint(context.Geometry.Object.Surface, context.Emitters, context.Batch->Sources, EmissionBounds(context),
                               Sample2D(samples, EmitterDimension).x, Sample2D(samples, OriginDimension),
                               Sample2D(samples, RayDimension));
     EmissionSample emission = endpoint.Emission;
@@ -535,8 +545,10 @@ CameraEndpointEvaluation CameraPdf(Path path)
 uint SegmentInterior(TransportContext context, PathVertex from, PathVertex to)
 {
     // Scene validation guarantees separated, outward-facing closed SSS solids.
-    if (from.Kind == VolumeKind) return from.Material;
-    if (to.Kind == VolumeKind) return to.Material;
+    if (from.Kind == VolumeKind)
+        return from.Material;
+    if (to.Kind == VolumeKind)
+        return to.Material;
     float3 segment = float3(to.Position) - float3(from.Position);
     if (from.Kind == SurfaceKind && context.Materials[from.Material].Optical.w > 0 &&
         dot(float3(from.Geometry), segment) < 0)
@@ -561,14 +573,16 @@ PathDensity VertexDensity(TransportContext context, float pdf, uint event, PathV
         (to.Kind == VolumeKind ? PathVolumeDestination : PathSurfaceDestination);
     density = ConvertPathDensity(density, float3(to.Position) - float3(from.Position),
                                  float3(to.Geometry), target);
-    if (!PathDensityValid(density) || infinite) return density;
+    if (!PathDensityValid(density) || infinite)
+        return density;
     uint interior = SegmentInterior(context, from, to);
     if (interior == InvalidPrimitiveIndex)
         return target == PathVolumeDestination ? PathDensity{} : density;
     float meanFreePath = context.Materials[interior].Optical.w;
     density.Log2Value -= length(float3(to.Position) - float3(from.Position)) /
                          meanFreePath * log2(exp(1.0f));
-    if (target == PathVolumeDestination) density.Log2Value -= log2(meanFreePath);
+    if (target == PathVolumeDestination)
+        density.Log2Value -= log2(meanFreePath);
     return isfinite(density.Log2Value) ? density : PathDensity{};
 }
 // Neighbor directions change at the connection. Re-evaluate their BSDF PDFs
@@ -616,7 +630,7 @@ float Weight(TransportContext context, Path light, Path camera, uint s, uint t, 
     PathVertex first = CompleteVertex(context, light, camera, s, t, 1, lens);
     float3 launch = infinite ? emissionDirection : normalize(float3(first.Position) - float3(root.Position));
     EmitterEndpointDensity emitter =
-        EmitterEndpointPdf(context.Emitters, context.Batch->Sources, EmissionBounds(context), source,
+        EmitterEndpointPdf(ReadEnvironmentMap(context.Textures, context.Texels, context.Frame->TextureCount), context.Emitters, context.Batch->Sources, EmissionBounds(context), source,
                            float3(root.Geometry), launch);
     bool deltaPosition = (emitter.Flags & EmissionDeltaPosition) != 0;
     bool deltaDirection = (emitter.Flags & EmissionDeltaDirection) != 0;
@@ -654,7 +668,7 @@ float3 HitEmission(TransportContext context, Path light, Path camera, uint t)
     PathVertex hit = context.Vertices[camera.Begin + t - 1];
     if (hit.Source >= context.Batch->Sources)
         return float3(0);
-    float3 value = float3(hit.Beta) * Emission(context.Emitters[hit.Source], float3(hit.View));
+    float3 value = float3(hit.Beta) * (IsSurfaceEmitter(context.Emitters[hit.Source]) ? EmitterHitValue(context.Geometry.Object.Surface, context.Emitters[hit.Source], hit.TexCoord, hit.HasTexCoord) : Emission(ReadEnvironmentMap(context.Textures, context.Texels, context.Frame->TextureCount), context.Emitters[hit.Source], float3(hit.View)));
     if (!all(isfinite(value)))
     {
         ReportFailure(context);
@@ -663,7 +677,7 @@ float3 HitEmission(TransportContext context, Path light, Path camera, uint t)
     if (!Positive(value))
         return float3(0);
     EmitterEndpointDensity emitter =
-        EmitterEndpointPdf(context.Emitters, context.Batch->Sources, EmissionBounds(context), hit.Source,
+        EmitterEndpointPdf(ReadEnvironmentMap(context.Textures, context.Texels, context.Frame->TextureCount), context.Emitters, context.Batch->Sources, EmissionBounds(context), hit.Source,
                            float3(hit.Geometry), float3(hit.View));
     return value * Weight(context, light, camera, 0, t, context.Vertices[camera.Begin], CameraPdf(camera),
                           hit.Source, emitter.Flags, float3(hit.View));
@@ -690,7 +704,7 @@ float3 ConnectSource(TransportContext context, Path light, Path camera, uint t,
     SurfaceEvaluation bsdf = Evaluate(context, surface, float3(surface.View), direction, TransportRadiance);
     float density = light.SourcePmf * (infinite ? light.DirectionPdf : light.PositionPdf);
     float cosine = surface.Kind == VolumeKind ? 1 : fabs(dot(float3(surface.Normal), direction));
-    float3 value = float3(surface.Beta) * bsdf.Value * Emission(context.Emitters[source.Source], -direction) *
+    float3 value = float3(surface.Beta) * bsdf.Value * (IsSurfaceEmitter(context.Emitters[source.Source]) ? float3(source.Beta) * density : Emission(ReadEnvironmentMap(context.Textures, context.Texels, context.Frame->TextureCount), context.Emitters[source.Source], -direction)) *
                    (cosine * geometry / density *
                     (infinite ? 1 : SegmentTransmittance(context, surface, source)));
     if (!all(isfinite(value)))
@@ -843,7 +857,8 @@ kernel void ArvoBidirectionalPairs(
     if (local >= batch.PathCount)
         return;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         traversalError,

@@ -1,3 +1,4 @@
+#include "RayTracer/Backends/CPU/EnvironmentMap.h"
 #include "RayTracer/Backends/CPU/BidirectionalPathTracing.h"
 #include "RayTracer/Backends/CPU/BidirectionalMis.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
@@ -46,7 +47,8 @@ bool Valid(BdptWalkOptions options)
 }
 Float3 Offset(const BdptVertex& vertex, Float3 direction)
 {
-    if (vertex.Type == BdptVertexType::Volume) return vertex.Position;
+    if (vertex.Type == BdptVertexType::Volume)
+        return vertex.Position;
     const float side = Dot(vertex.Hit.GeometricNormal, direction) >= 0 ? 1.0f : -1.0f;
     return vertex.Position + vertex.Hit.GeometricNormal * (side * RayEpsilon);
 }
@@ -67,8 +69,10 @@ uint32_t SegmentInterior(const Scene& scene, const BdptVertex& source, const Bdp
     // Validated SSS solids are closed, outward facing and separated from other
     // geometry. The boundary side and adjacent volume vertices identify the
     // unique material traversed by a straight path-space edge.
-    if (source.Type == BdptVertexType::Volume) return source.Hit.MaterialIndex;
-    if (target.Type == BdptVertexType::Volume) return target.Hit.MaterialIndex;
+    if (source.Type == BdptVertexType::Volume)
+        return source.Hit.MaterialIndex;
+    if (target.Type == BdptVertexType::Volume)
+        return target.Hit.MaterialIndex;
     const Float3 displacement = target.Position - source.Position;
     if (source.Type == BdptVertexType::Surface &&
         scene.Materials[source.Hit.MaterialIndex].SubsurfaceMeanFreePath > 0 &&
@@ -83,7 +87,8 @@ uint32_t SegmentInterior(const Scene& scene, const BdptVertex& source, const Bdp
 float SegmentTransmittance(const Scene& scene, const BdptVertex& source, const BdptVertex& target)
 {
     const uint32_t interior = SegmentInterior(scene, source, target);
-    if (interior == InvalidRayPrimitiveIndex) return 1;
+    if (interior == InvalidRayPrimitiveIndex)
+        return 1;
     const float distance = std::sqrt(Dot(target.Position - source.Position,
                                          target.Position - source.Position));
     return std::exp(-distance / scene.Materials[interior].SubsurfaceMeanFreePath);
@@ -114,7 +119,7 @@ uint32_t FindEmitter(const PreparedEmissionScene& emitters, uint32_t primitive, 
 {
     for (uint32_t i = 0; i < emitters.Sources.size(); ++i)
     {
-        const auto& source = emitters.Sources[i];
+        const Arvo::RayTracing::PackedEmitter& source = emitters.Sources[i];
         if (environment ? source.Kind == EmitterKind::Environment
                         : (primitive != InvalidRayPrimitiveIndex && source.Primitive == primitive))
             return i;
@@ -142,10 +147,14 @@ bool IntersectRectangle(const PackedEmitter& source, const Ray& ray, float& dist
     distance = t;
     return true;
 }
-Float3 EmitterValue(const PackedEmitter& source, Float3 outgoing)
+Float3 EmitterValue(const EnvironmentDistribution* environment, const PackedEmitter& source, Float3 outgoing)
 {
     if (source.Kind == EmitterKind::Environment)
     {
+        if (environment && environment->Light.Image.IsValid())
+        {
+            return EnvironmentRadiance(environment->Light, -outgoing);
+        }
         const float fraction = (1 - outgoing.Y) / 2;
         return source.BackgroundBottom * (1 - fraction) + source.BackgroundTop * fraction;
     }
@@ -205,7 +214,7 @@ void Walk(const Scene& scene, const SceneAccelerator& accelerator, Ray ray, Floa
             const float endpoint = rectangle != InvalidEmitterIndex ? rectangleDistance :
                 (found ? hit.Distance : ray.MaxDistance);
             const uint32_t dimension = stream ^ (path.Count * BounceSeedMultiplier);
-            const auto flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
+            const Arvo::RayTracing::Cpu::SubsurfaceFlight flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
                 interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction, endpoint,
                 Sample2D(samples, dimension ^ InteriorFlightDimension).X);
             if (flight.Scattered)
@@ -223,8 +232,9 @@ void Walk(const Scene& scene, const SceneAccelerator& accelerator, Ray ray, Floa
                     return;
                 }
                 ++path.Count;
-                if (path.Count == options.MaximumVertices) break;
-                const auto phase = SampleSubsurfaceDirection(ray.Direction, interior.SubsurfaceAnisotropy,
+                if (path.Count == options.MaximumVertices)
+                    break;
+                const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, interior.SubsurfaceAnisotropy,
                     Sample2D(samples, dimension ^ InteriorPhaseDimension), options.ImportanceSampling);
                 if (!(phase.Pdf > 0))
                 {
@@ -339,8 +349,8 @@ SurfaceEvaluation EvaluateBidirectionalScattering(const Scene& scene, const Bdpt
     const float diffuseFraction = legacy ? 1 - std::clamp(material.Reflectivity, 0.0f, 1.0f) : 1;
     if (legacy)
         material.Model = MaterialModel::Diffuse;
-    const SurfaceBsdf bsdf(material, Facing(vertex, view), view, vertex.SurfaceColor, mode);
-    auto result = bsdf.Evaluate(outgoing, importance);
+    const SurfaceBsdf bsdf(scene, material, Facing(vertex, view), view, vertex.SurfaceColor, mode);
+    Arvo::RayTracing::Cpu::SurfaceEvaluation result = bsdf.Evaluate(outgoing, importance);
     result.Value = result.Value * diffuseFraction;
     result.Pdf *= diffuseFraction;
     result.ReversePdf *= diffuseFraction;
@@ -351,7 +361,7 @@ SurfaceSample SampleBidirectionalScattering(const Scene& scene, const BdptVertex
 {
     if (vertex.Type == BdptVertexType::Volume)
     {
-        const auto phase = SampleSubsurfaceDirection(-vertex.ToPrevious,
+        const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(-vertex.ToPrevious,
             scene.Materials[vertex.Hit.MaterialIndex].SubsurfaceAnisotropy, variates, importance);
         return {phase.Direction, Float3(phase.Weight, phase.Weight, phase.Weight), phase.Pdf,
                 phase.Pdf, 1, ScatteringGlossy};
@@ -359,7 +369,7 @@ SurfaceSample SampleBidirectionalScattering(const Scene& scene, const BdptVertex
     if (vertex.Type != BdptVertexType::Surface)
         return {};
     Material material = scene.Materials[vertex.Hit.MaterialIndex];
-    const auto hit = Facing(vertex, vertex.ToPrevious);
+    const Arvo::RayTracing::Cpu::SurfaceHit hit = Facing(vertex, vertex.ToPrevious);
     const bool legacy = material.Model == MaterialModel::Legacy;
     const float mirrorFraction = legacy ? std::clamp(material.Reflectivity, 0.0f, 1.0f) : 0;
     if (legacy && lobeVariate < mirrorFraction)
@@ -382,8 +392,8 @@ SurfaceSample SampleBidirectionalScattering(const Scene& scene, const BdptVertex
     }
     if (legacy)
         material.Model = MaterialModel::Diffuse;
-    const SurfaceBsdf bsdf(material, hit, vertex.ToPrevious, vertex.SurfaceColor, mode);
-    auto result = bsdf.Sample(variates, lobeVariate, importance);
+    const SurfaceBsdf bsdf(scene, material, hit, vertex.ToPrevious, vertex.SurfaceColor, mode);
+    Arvo::RayTracing::Cpu::SurfaceSample result = bsdf.Sample(variates, lobeVariate, importance);
     result.Pdf *= 1 - mirrorFraction;
     result.ReversePdf *= 1 - mirrorFraction;
     return result;
@@ -410,7 +420,7 @@ BdptSubpath GenerateCameraSubpath(const Scene& scene, const SceneAccelerator& ac
         path.Termination = BdptTermination::NullEndpoint;
         return path;
     }
-    auto& root = path.Vertices[path.Count++];
+    Arvo::RayTracing::Cpu::BdptVertex& root = path.Vertices[path.Count++];
     root.Type = BdptVertexType::Camera;
     root.Position = path.Camera.Origin;
     root.Hit.GeometricNormal = camera.Forward;
@@ -438,16 +448,16 @@ BdptSubpath GenerateLightSubpath(const Scene& scene, const SceneAccelerator& acc
         path.Termination = BdptTermination::Cancelled;
         return path;
     }
-    path.Light = SampleEmitterEndpoint(emitters, Sample2D(samples, SourceDimension).X,
+    path.Light = SampleEmitterEndpoint(scene, emitters, Sample2D(samples, SourceDimension).X,
                                        Sample2D(samples, SourcePositionDimension),
                                        Sample2D(samples, SourceDirectionDimension));
-    const auto& emission = path.Light.Emission;
+    const Arvo::RayTracing::Cpu::EmissionSample& emission = path.Light.Emission;
     if (!(emission.Flags & EmissionValid))
     {
         path.Termination = BdptTermination::NullEndpoint;
         return path;
     }
-    auto& root = path.Vertices[path.Count++];
+    Arvo::RayTracing::Cpu::BdptVertex& root = path.Vertices[path.Count++];
     root.Type = BdptVertexType::Emitter;
     root.Position = emission.Origin;
     root.Hit.GeometricNormal = emission.Normal;
@@ -498,22 +508,41 @@ float ConnectionMis(const Scene& scene, const PreparedEmissionScene& emitters, c
     vertex[count - 1] = &cameraRoot;
     const bool infinite = (light.Light.Emission.Flags & EmissionInfinite) != 0;
     std::array<BidirectionalVertexPdf, MaximumBidirectionalVertices> pdf{};
-    auto direction = [&](uint32_t from, uint32_t to) {
-        if (to == 0 && infinite)
-            return -light.Light.Emission.Direction;
-        return Normalize(vertex[to]->Position - vertex[from]->Position);
+    struct DirectionCallable
+    {
+        const bool& infinite;
+        const BdptSubpath& light;
+        std::array<const BdptVertex *, MaximumBidirectionalVertices>& vertex;
+
+        Float3 operator()(uint32_t from, uint32_t to) const
+        {
+            if (to == 0 && infinite)
+                return -light.Light.Emission.Direction;
+            return Normalize(vertex[to]->Position - vertex[from]->Position);
+        }
     };
-    auto convert = [&](PathDensity density, uint32_t from, uint32_t to) {
-        if (to == 0 && infinite) return density;
-        return ConvertToVertex(scene, density, *vertex[from], *vertex[to]);
+    DirectionCallable direction{infinite, light, vertex};
+    struct ConvertCallable
+    {
+        const bool& infinite;
+        const Scene& scene;
+        std::array<const BdptVertex *, MaximumBidirectionalVertices>& vertex;
+
+        PathDensity operator()(PathDensity density, uint32_t from, uint32_t to) const
+        {
+            if (to == 0 && infinite)
+                return density;
+            return ConvertToVertex(scene, density, *vertex[from], *vertex[to]);
+        }
     };
+    ConvertCallable convert{infinite, scene, vertex};
     for (uint32_t i = 1; i + 1 < count; ++i)
     {
         float forward = 0, reverse = 0;
         uint32_t event = ScatteringNone;
         if (i == s - 1 || i == s)
         {
-            const auto evaluation =
+            const Arvo::RayTracing::Cpu::SurfaceEvaluation evaluation =
                 EvaluateBidirectionalScattering(scene, *vertex[i], direction(i, i - 1), direction(i, i + 1),
                                                 TransportMode::Importance, importance);
             forward = evaluation.Pdf;
@@ -521,7 +550,7 @@ float ConnectionMis(const Scene& scene, const PreparedEmissionScene& emitters, c
         }
         else
         {
-            const auto& sample = vertex[i]->Continuation;
+            const Arvo::RayTracing::Cpu::SurfaceSample& sample = vertex[i]->Continuation;
             forward = i < s ? sample.Pdf : sample.ReversePdf;
             reverse = i < s ? sample.ReversePdf : sample.Pdf;
             event = sample.Event;
@@ -532,7 +561,7 @@ float ConnectionMis(const Scene& scene, const PreparedEmissionScene& emitters, c
         pdf[i - 1].Reverse = convert(DirectionDensity(reverse, event), i, i - 1);
     }
     const Float3 emittedDirection = infinite ? light.Light.Emission.Direction : direction(0, 1);
-    const auto emission = EmitterEndpointPdf(emitters, light.Light.EmitterIndex,
+    const Arvo::RayTracing::Cpu::EmitterEndpointDensity emission = EmitterEndpointPdf(emitters, light.Light.EmitterIndex,
                                              vertex[0]->Hit.GeometricNormal, emittedDirection);
     const PathDensity positionPdf =
         MakePathDensity(emission.Flags & EmissionDeltaPosition ? 1 : emission.Position,
@@ -552,7 +581,7 @@ float ConnectionMis(const Scene& scene, const PreparedEmissionScene& emitters, c
     std::array<BidirectionalStrategy, MaximumBidirectionalStrategies> strategies{};
     for (uint32_t cut = 0; cut < count; ++cut)
     {
-        auto& strategy = strategies[cut];
+        Arvo::RayTracing::BidirectionalStrategy& strategy = strategies[cut];
         strategy.Enabled = cut <= light.VertexLimit && count - cut <= camera.VertexLimit;
         strategy.LightEndpoint =
             cut == 0 ? MakePathDensity(1, PathMeasure::Dirac) : (infinite ? emissionDirection : positionPdf);
@@ -570,7 +599,7 @@ bool OccludedScene(const SceneAccelerator& accelerator, const PreparedEmissionSc
     uint64_t tests = 0;
     bool blocked = accelerator.Occluded(ray, tests);
     if (!blocked)
-        for (const auto& source : emitters.Sources)
+        for (const Arvo::RayTracing::PackedEmitter& source : emitters.Sources)
             if (source.Kind == EmitterKind::Rectangle)
             {
                 ++tests;
@@ -615,8 +644,8 @@ BdptConnection ConnectBidirectionalSubpaths(const Scene& scene, const SceneAccel
         light.Termination == BdptTermination::NumericalFailure ||
         camera.Termination == BdptTermination::NumericalFailure)
         return result;
-    const auto& l = light.Vertices[s - 1];
-    const auto& c = camera.Vertices[t - 1];
+    const Arvo::RayTracing::Cpu::BdptVertex& l = light.Vertices[s - 1];
+    const Arvo::RayTracing::Cpu::BdptVertex& c = camera.Vertices[t - 1];
     if ((l.Type != BdptVertexType::Surface && l.Type != BdptVertexType::Volume) ||
         (t > 1 && c.Type != BdptVertexType::Surface && c.Type != BdptVertexType::Volume))
         return result;
@@ -626,11 +655,11 @@ BdptConnection ConnectBidirectionalSubpaths(const Scene& scene, const SceneAccel
     result.Splat = t == 1;
     if (t == 1)
     {
-        const auto connection = SampleCameraConnection(frame, l.Position, lensVariates);
+        const Arvo::RayTracing::Cpu::CameraConnectionSample connection = SampleCameraConnection(frame, l.Position, lensVariates);
         if (!(connection.Flags & CameraEndpointValid))
             return result;
         lightDirection = connection.Direction;
-        const auto bsdf = EvaluateBidirectionalScattering(scene, l, l.ToPrevious, lightDirection,
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation bsdf = EvaluateBidirectionalScattering(scene, l, l.ToPrevious, lightDirection,
                                                           TransportMode::Importance, importance);
         const float lightCosine = l.Type == BdptVertexType::Volume ? 1 :
             std::abs(Dot(l.Hit.Normal, lightDirection));
@@ -648,9 +677,9 @@ BdptConnection ConnectBidirectionalSubpaths(const Scene& scene, const SceneAccel
         if (!(squaredDistance > 0) || !std::isfinite(squaredDistance))
             return result;
         lightDirection = segment / std::sqrt(squaredDistance);
-        const auto fLight = EvaluateBidirectionalScattering(scene, l, l.ToPrevious, lightDirection,
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation fLight = EvaluateBidirectionalScattering(scene, l, l.ToPrevious, lightDirection,
                                                             TransportMode::Importance, importance);
-        const auto fCamera = EvaluateBidirectionalScattering(scene, c, c.ToPrevious, -lightDirection,
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation fCamera = EvaluateBidirectionalScattering(scene, c, c.ToPrevious, -lightDirection,
                                                              TransportMode::Radiance, importance);
         const float lightCosine = l.Type == BdptVertexType::Volume ? 1 :
             std::abs(Dot(l.Hit.Normal, lightDirection));
@@ -661,7 +690,7 @@ BdptConnection ConnectBidirectionalSubpaths(const Scene& scene, const SceneAccel
             Multiply(Multiply(l.Throughput, fLight.Value), Multiply(c.Throughput, fCamera.Value)) *
             (geometry * SegmentTransmittance(scene, l, c));
         cameraTarget = Offset(c, -lightDirection);
-        const auto& endpoint = camera.Camera;
+        const Arvo::RayTracing::Cpu::CameraEndpointSample& endpoint = camera.Camera;
         cameraPdf = {endpoint.Raster, endpoint.Importance, endpoint.PositionPdf, endpoint.DirectionPdf,
                      endpoint.Flags};
         result.Raster = endpoint.Raster;
@@ -684,11 +713,11 @@ BdptConnection ConnectBidirectionalEmitter(const Scene& scene, const SceneAccele
     if (light.Count == 0 || t < 2 || t > camera.Count || t >= MaximumBidirectionalVertices ||
         light.Light.EmitterIndex >= emitters.Sources.size() || (cancellation && cancellation()))
         return result;
-    const auto& c = camera.Vertices[t - 1];
+    const Arvo::RayTracing::Cpu::BdptVertex& c = camera.Vertices[t - 1];
     if (c.Type != BdptVertexType::Surface && c.Type != BdptVertexType::Volume)
         return result;
-    const auto& emission = light.Light.Emission;
-    const auto& source = emitters.Sources[light.Light.EmitterIndex];
+    const Arvo::RayTracing::Cpu::EmissionSample& emission = light.Light.Emission;
+    const Arvo::RayTracing::PackedEmitter& source = emitters.Sources[light.Light.EmitterIndex];
     const bool infinite = (emission.Flags & EmissionInfinite) != 0;
     Float3 direction, value;
     float geometry = 1;
@@ -706,11 +735,11 @@ BdptConnection ConnectBidirectionalEmitter(const Scene& scene, const SceneAccele
                         : std::abs(Dot(light.Vertices[0].Hit.GeometricNormal, direction))) /
                    squaredDistance;
     }
-    const auto bsdf = EvaluateBidirectionalScattering(scene, c, c.ToPrevious, direction,
+    const Arvo::RayTracing::Cpu::SurfaceEvaluation bsdf = EvaluateBidirectionalScattering(scene, c, c.ToPrevious, direction,
                                                       TransportMode::Radiance, importance);
     const float density = infinite ? emission.DirectionPdf : emission.PositionPdf;
     value =
-        Multiply(Multiply(c.Throughput, bsdf.Value), EmitterValue(source, -direction)) *
+        Multiply(Multiply(c.Throughput, bsdf.Value), (IsSurfaceEmitter(source) ? emission.Value : EmitterValue(emitters.Environment.get(), source, -direction))) *
         ((c.Type == BdptVertexType::Volume ? 1 : std::abs(Dot(c.Hit.Normal, direction))) * geometry /
          (light.Light.SelectionProbability * density) *
          (infinite ? 1 : SegmentTransmittance(scene, c, light.Vertices[0])));
@@ -729,7 +758,7 @@ BdptConnection ConnectBidirectionalEmitter(const Scene& scene, const SceneAccele
                                     : Offset(light.Vertices[0], -direction),
                                 statistics))
         return result;
-    const auto& endpoint = camera.Camera;
+    const Arvo::RayTracing::Cpu::CameraEndpointSample& endpoint = camera.Camera;
     const CameraEndpointEvaluation cameraPdf{endpoint.Raster, endpoint.Importance, endpoint.PositionPdf,
                                              endpoint.DirectionPdf, endpoint.Flags};
     result.MisWeight = ConnectionMis(scene, emitters, light, 1, camera, t, camera.Vertices[0], cameraPdf,
@@ -746,11 +775,11 @@ BdptConnection EvaluateBidirectionalEmitterHit(const Scene& scene, const Prepare
     BdptConnection result;
     if (t < 2 || t > camera.Count || t > MaximumBidirectionalVertices)
         return result;
-    const auto& hit = camera.Vertices[t - 1];
+    const Arvo::RayTracing::Cpu::BdptVertex& hit = camera.Vertices[t - 1];
     if (hit.EmitterIndex >= emitters.Sources.size())
         return result;
-    const auto& source = emitters.Sources[hit.EmitterIndex];
-    const Float3 value = Multiply(hit.Throughput, EmitterValue(source, hit.ToPrevious));
+    const Arvo::RayTracing::PackedEmitter& source = emitters.Sources[hit.EmitterIndex];
+    const Float3 value = Multiply(hit.Throughput, (IsSurfaceEmitter(source) ? EmitterHitValue(scene, source, hit.Hit.TexCoord, hit.Hit.HasTexCoord) : EmitterValue(emitters.Environment.get(), source, hit.ToPrevious)));
     if (!Finite(value) || !Positive(value))
         return result;
     // Only endpoint metadata is needed for the s=0 comparison. The completed
@@ -761,11 +790,11 @@ BdptConnection EvaluateBidirectionalEmitterHit(const Scene& scene, const Prepare
     endpoint.VertexLimit = lightLimit;
     endpoint.Vertices[0] = hit;
     endpoint.Light.EmitterIndex = hit.EmitterIndex;
-    const auto density =
+    const Arvo::RayTracing::Cpu::EmitterEndpointDensity density =
         EmitterEndpointPdf(emitters, hit.EmitterIndex, hit.Hit.GeometricNormal, hit.ToPrevious);
     endpoint.Light.Emission.Flags = density.Flags;
     endpoint.Light.Emission.Direction = hit.ToPrevious;
-    const auto& c = camera.Camera;
+    const Arvo::RayTracing::Cpu::CameraEndpointSample& c = camera.Camera;
     const CameraEndpointEvaluation cameraPdf{c.Raster, c.Importance, c.PositionPdf, c.DirectionPdf, c.Flags};
     result.MisWeight = ConnectionMis(scene, emitters, endpoint, 0, camera, t, camera.Vertices[0], cameraPdf,
                                      importance, heuristic);
@@ -792,7 +821,7 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
         return false;
     }
     const PreparedEmissionScene emitters = PrepareEmitters(scene);
-    for (const auto& source : emitters.Sources)
+    for (const Arvo::RayTracing::PackedEmitter& source : emitters.Sources)
         if (!(source.Flags & EmitterCastsShadows))
         {
             error = "BDPT requires shadow casting on every emitter.";
@@ -824,10 +853,17 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
     };
     std::vector<PathContributions> batch(PathBatchSize);
     std::vector<Float3> pass(film.Pixels.size());
-    const auto inside = [&](uint32_t x, uint32_t y) {
-        return x >= settings.TileX && y >= settings.TileY && x - settings.TileX < settings.Width &&
-               y - settings.TileY < settings.Height;
+    struct InsideCallable
+    {
+        const RenderSettings& settings;
+
+        bool operator()(uint32_t x, uint32_t y) const
+        {
+            return x >= settings.TileX && y >= settings.TileY && x - settings.TileX < settings.Width &&
+                   y - settings.TileY < settings.Height;
+        }
     };
+    const InsideCallable inside{settings};
     for (uint32_t sample = 0; sample < settings.SamplesPerPixel; ++sample)
     {
         std::fill(pass.begin(), pass.end(), Float3());
@@ -839,17 +875,17 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
             std::fill(batch.begin(), batch.begin() + count, PathContributions{});
             dispatch(count, [&](uint32_t slot) {
                 const uint32_t index = first + slot, x = index % full.Width, y = index / full.Width;
-                const auto samples = MakeSampleContext(full, x, y, sample);
+                const Arvo::RayTracing::Cpu::SampleContext samples = MakeSampleContext(full, x, y, sample);
                 const Float2 jitter = Sample2D(samples, 0);
                 const Float2 raster = CameraPixelRaster(x, y, full.Width, full.Height, jitter);
-                auto& output = batch[slot];
+                PathContributions& output = batch[slot];
                 output.HasCamera = inside(x, y);
                 output.CameraPixel =
                     output.HasCamera ? (y - settings.TileY) * settings.Width + x - settings.TileX : 0;
-                const auto light = GenerateLightSubpath(
+                const Arvo::RayTracing::Cpu::BdptSubpath light = GenerateLightSubpath(
                     scene, accelerator, emitters, samples,
                     {maximumVertices, settings.Transport.ImportanceSampling}, statistics, cancellation);
-                auto eye = GenerateCameraSubpath(
+                Arvo::RayTracing::Cpu::BdptSubpath eye = GenerateCameraSubpath(
                     scene, accelerator, camera, raster, samples,
                     {output.HasCamera ? maximumVertices : 1, settings.Transport.ImportanceSampling},
                     statistics, cancellation, &emitters);
@@ -881,7 +917,7 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
                 {
                     const Float2 lens =
                         Sample2D(samples, ConnectionLensDimension ^ (s * BounceSeedMultiplier));
-                    const auto connection =
+                    const Arvo::RayTracing::Cpu::BdptConnection connection =
                         ConnectBidirectionalSubpaths(scene, accelerator, emitters, camera, light, s, eye, 1,
                                                      lens, settings.Transport.ImportanceSampling,
                                                      settings.Transport.Mis, statistics, cancellation);
@@ -903,7 +939,7 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
             // worker-count changes bit-identical, without storing a whole pass's paths.
             for (uint32_t slot = 0; slot < count; ++slot)
             {
-                const auto& output = batch[slot];
+                const PathContributions& output = batch[slot];
                 if (output.Failed)
                 {
                     error = "BDPT encountered an unrepresentable path density or throughput.";
@@ -913,12 +949,12 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
                     pass[output.CameraPixel] = pass[output.CameraPixel] + output.CameraValue;
                 for (uint32_t i = 0; i < output.SplatCount; ++i)
                 {
-                    const auto& splat = output.Splats[i];
+                    const Splat& splat = output.Splats[i];
                     const uint32_t x = std::min(uint32_t(splat.Raster.X * full.Width), full.Width - 1);
                     const uint32_t y = std::min(uint32_t(splat.Raster.Y * full.Height), full.Height - 1);
                     if (inside(x, y))
                     {
-                        auto& pixel = pass[size_t(y - settings.TileY) * settings.Width + x - settings.TileX];
+                        Arvo::RayTracing::Float3& pixel = pass[size_t(y - settings.TileY) * settings.Width + x - settings.TileX];
                         pixel = pixel + splat.Value;
                     }
                 }
@@ -927,7 +963,7 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
         // One independent pass is the sample, including every incoming splat.
         // N image-wide light paths per pass cancel the normalized film-cell area;
         // never divide these splats by N a second time.
-        for (const auto& value : pass)
+        for (const Arvo::RayTracing::Float3& value : pass)
             if (!Finite(value))
             {
                 error = "BDPT film overflow.";

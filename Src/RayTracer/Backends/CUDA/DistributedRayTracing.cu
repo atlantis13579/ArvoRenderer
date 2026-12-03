@@ -7,6 +7,8 @@
 // Dielectric interiors sample free flights and HG phase events before the next
 // boundary; the surface estimator still omits diffuse indirect continuation.
 #include <cuda_runtime.h>
+#include "TextureTexels.cuh"
+#include "EnvironmentMap.cuh"
 #include <math_constants.h>
 #include <cfloat>
 #include "InstanceLayout.h"
@@ -129,7 +131,7 @@ namespace
         unsigned int OffsetTexels;
         unsigned int Width;
         unsigned int Height;
-        unsigned int Padding;
+        unsigned int Format;
     };
 
     struct __align__(16) PackedLight
@@ -201,9 +203,12 @@ namespace
         float FocusDistance;
         unsigned int SamplingSeed;
         unsigned int SamplingPadding[3];
+        const PackedMaterial* SurfaceMaterials;
+        const PackedTexture* SurfaceTextureDescriptors;
+        const unsigned* SurfaceTextureTexels;
     };
 
-    static_assert(sizeof(FrameConstants) == 272 && offsetof(FrameConstants, InstanceRecords) == 224
+    static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224
         && offsetof(FrameConstants, InstanceError) == 240, "CUDA instance constant ABI mismatch.");
 
     struct __align__(16) GroupStatistics
@@ -237,7 +242,7 @@ namespace
     };
 
     static_assert(sizeof(PackedTriangle) == 192, "CUDA triangle ABI mismatch.");
-    static_assert(sizeof(PackedMaterial) == 128, "CUDA material ABI mismatch.");
+    static_assert(sizeof(PackedMaterial) == 176, "CUDA material ABI mismatch.");
     static_assert(sizeof(PackedTexture) == 16, "CUDA texture ABI mismatch.");
 
     __device__ Vec3 ToVec3(const Vec4& value)
@@ -265,12 +270,6 @@ namespace
         return {left.X * right.X, left.Y * right.Y, left.Z * right.Z};
     }
 
-    __device__ float SRGBToLinear(float value)
-    {
-        return value <= 0.04045f
-            ? value / 12.92f
-            : powf((value + 0.055f) / 1.055f, 2.4f);
-    }
 
     __device__ unsigned int WrapIndex(long long value, unsigned int size)
     {
@@ -280,13 +279,10 @@ namespace
             wrapped < 0 ? wrapped + signedSize : wrapped);
     }
 
-    __device__ Vec3 DecodeDiffuseTexel(unsigned int packed)
+    __device__ Vec3 ReadDiffuseTexel(const unsigned* words, unsigned address, unsigned format)
     {
-        constexpr float InverseByte = 1.0f / 255.0f;
-        return {
-            SRGBToLinear(static_cast<float>(packed & 0xffu) * InverseByte),
-            SRGBToLinear(static_cast<float>((packed >> 8u) & 0xffu) * InverseByte),
-            SRGBToLinear(static_cast<float>((packed >> 16u) & 0xffu) * InverseByte)};
+        const float3 linear = ArvoCudaTexture::ReadReflectance(words, address, format);
+        return {linear.x, linear.y, linear.z};
     }
 
     __device__ Vec3 SampleDiffuseTexture(
@@ -308,7 +304,7 @@ namespace
         if (descriptor.Width == 0u || descriptor.Height == 0u
             || descriptor.OffsetTexels >= constants.TextureTexelCount
             || texelCount > static_cast<unsigned long long>(
-                constants.TextureTexelCount - descriptor.OffsetTexels))
+                (constants.TextureTexelCount - descriptor.OffsetTexels) / ArvoCudaTexture::WordStride(descriptor.Format)))
         {
             return {1.0f, 1.0f, 1.0f};
         }
@@ -328,12 +324,13 @@ namespace
         const unsigned int ix1 = WrapIndex(x0 + 1, descriptor.Width);
         const unsigned int iy0 = WrapIndex(y0, descriptor.Height);
         const unsigned int iy1 = WrapIndex(y0 + 1, descriptor.Height);
-        const unsigned int row0 = descriptor.OffsetTexels + iy0 * descriptor.Width;
-        const unsigned int row1 = descriptor.OffsetTexels + iy1 * descriptor.Width;
-        const Vec3 color00 = DecodeDiffuseTexel(textureTexels[row0 + ix0]);
-        const Vec3 color10 = DecodeDiffuseTexel(textureTexels[row0 + ix1]);
-        const Vec3 color01 = DecodeDiffuseTexel(textureTexels[row1 + ix0]);
-        const Vec3 color11 = DecodeDiffuseTexel(textureTexels[row1 + ix1]);
+        const unsigned int stride = ArvoCudaTexture::WordStride(descriptor.Format);
+        const unsigned int row0 = descriptor.OffsetTexels + iy0 * descriptor.Width * stride;
+        const unsigned int row1 = descriptor.OffsetTexels + iy1 * descriptor.Width * stride;
+        const Vec3 color00 = ReadDiffuseTexel(textureTexels, row0 + ix0 * stride, descriptor.Format);
+        const Vec3 color10 = ReadDiffuseTexel(textureTexels, row0 + ix1 * stride, descriptor.Format);
+        const Vec3 color01 = ReadDiffuseTexel(textureTexels, row1 + ix0 * stride, descriptor.Format);
+        const Vec3 color11 = ReadDiffuseTexel(textureTexels, row1 + ix1 * stride, descriptor.Format);
         const Vec3 top = Add(
             Multiply(color00, 1.0f - blendX),
             Multiply(color10, blendX));
@@ -361,7 +358,8 @@ namespace
     __device__ Vec3 Normalize(const Vec3& value)
     {
         const float lengthSquared = Dot(value, value);
-        if (lengthSquared <= 1.0e-20f) return {0.0f, 0.0f, 0.0f};
+        if (lengthSquared <= 1.0e-20f)
+            return {0.0f, 0.0f, 0.0f};
         return Multiply(value, rsqrtf(lengthSquared));
     }
 
@@ -395,6 +393,7 @@ namespace
 #include "Adaptive.cu"
 #include "ThinLens.cu"
 
+#include "SurfaceTextures.cu"
 #include "Triangle.cu"
 #include "Sphere.cu"
 #include "Bvh.cu"
@@ -402,6 +401,7 @@ namespace
 #include "Bih.cu"
 #include "Dispatch.cu"
 #include "MultipleImportance.cu"
+#include "Importance.cu"
 #include "SurfaceScattering.cu"
 #include "DirectLighting.cu"
 #include "VolumeLighting.cu"
@@ -424,10 +424,11 @@ namespace
 
     __device__ Vec3 Background(const FrameConstants& constants, const Vec3& direction)
     {
-        const float blend = fminf(1.0f, fmaxf(0.0f, direction.Y * 0.5f + 0.5f));
-        return Add(
-            Multiply(constants.BackgroundBottom, 1.0f - blend),
-            Multiply(constants.BackgroundTop, blend));
+        const float3 value = ArvoCudaEnvironment::Evaluate(ArvoCudaEnvironment::Read(constants),
+            make_float3(constants.BackgroundBottom.X, constants.BackgroundBottom.Y, constants.BackgroundBottom.Z),
+            make_float3(constants.BackgroundTop.X, constants.BackgroundTop.Y, constants.BackgroundTop.Z),
+            make_float3(direction.X, direction.Y, direction.Z));
+        return {value.x, value.y, value.z};
     }
 
     __device__ void AccumulateLightSample(
@@ -606,7 +607,8 @@ extern "C" __global__ void TracePixelsKernel(
         for (unsigned int sampleOffset = 0; sampleOffset < constants.SampleCount; ++sampleOffset)
         {
             const unsigned int sample = constants.SampleBegin + sampleOffset;
-            if (sample >= target) break;
+            if (sample >= target)
+                break;
             ++primaryRays;
             const SampleContext samples = AdaptiveSampleContext(x + constants.TileX, y + constants.TileY, sample, target, constants);
             float jitterX = 0.5f;
@@ -633,7 +635,7 @@ extern "C" __global__ void TracePixelsKernel(
             {
                 const float shutterSample = cameraExposure.Open == cameraExposure.Close
                     ? 0 : Sample2D(samples, TimeSampleDimension).x;
-                const auto exposureRay = SampleCameraMotion(
+                const MotionCameraRay exposureRay = SampleCameraMotion(
                     make_float3(ray.Origin.X, ray.Origin.Y, ray.Origin.Z),
                     make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z),
                     make_float3(constants.CameraPosition.X, constants.CameraPosition.Y, constants.CameraPosition.Z),
@@ -661,7 +663,11 @@ extern "C" __global__ void TracePixelsKernel(
                 const bool found = IntersectScene(
                     nodes, primitiveRefs, triangles, spheres, constants,
                     ray, false, hit, primitiveTests, sceneTime);
-                if (bounce == 0 && found && !hit.FrontFace && materials[hit.MaterialIndex].Optical.W > 0)
+                if (bounce == 0 && found && !hit.FrontFace &&
+                    (materials[hit.MaterialIndex].Optical.W > 0 ||
+                     materials[hit.MaterialIndex].InteriorAbsorption.X > 0 ||
+                     materials[hit.MaterialIndex].InteriorAbsorption.Y > 0 ||
+                     materials[hit.MaterialIndex].InteriorAbsorption.Z > 0))
                     interiorMaterial = hit.MaterialIndex;
                 const PhysicalScene scene{nodes, primitiveRefs, triangles, spheres, &constants, {}, sceneTime};
                 if (interiorMaterial != InvalidPrimitiveIndex)
@@ -669,16 +675,27 @@ extern "C" __global__ void TracePixelsKernel(
                     constexpr unsigned FreeFlightScramble = 0x7a4d2e91u, PhaseScramble = 0x3c6ef372u;
                     const unsigned domain = (bounce + 1) * BounceSeedMultiplier;
                     const PackedMaterial interior = materials[interiorMaterial];
-                    const MediumParameters medium = SubsurfaceInterior(interior);
-                    const float scale = interior.ConductorExtinction.W;
-                    const SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.W,
-                        make_float3(interior.AlbedoReflectivity.X * scale,
-                            interior.AlbedoReflectivity.Y * scale, interior.AlbedoReflectivity.Z * scale),
-                        make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z),
-                        found ? hit.Distance : ray.MaximumDistance,
-                        Sample2D(samples, domain ^ FreeFlightScramble).x);
+                    MediumParameters medium{};
+                    SubsurfaceFlight flight{make_float3(1, 1, 1),
+                        found ? hit.Distance : ray.MaximumDistance, 0};
+                    if (interior.Optical.W > 0)
+                    {
+                        medium = SubsurfaceInterior(interior);
+                        const float scale = interior.ConductorExtinction.W;
+                        flight = SubsurfaceFreeFlight(interior.Optical.W,
+                            make_float3(interior.AlbedoReflectivity.X * scale,
+                                interior.AlbedoReflectivity.Y * scale, interior.AlbedoReflectivity.Z * scale),
+                            make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z),
+                            found ? hit.Distance : ray.MaximumDistance,
+                            Sample2D(samples, domain ^ FreeFlightScramble).x);
+                    }
                     throughput = Multiply(throughput, Vec3{flight.Weight.x, flight.Weight.y, flight.Weight.z});
-                    if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0) break;
+                    throughput = Multiply(throughput, Vec3{
+                        expf(-interior.InteriorAbsorption.X * flight.Distance),
+                        expf(-interior.InteriorAbsorption.Y * flight.Distance),
+                        expf(-interior.InteriorAbsorption.Z * flight.Distance)});
+                    if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
+                        break;
                     if (flight.Scattered)
                     {
                         const Vec3 position = Add(ray.Origin, Multiply(ray.Direction, flight.Distance));
@@ -686,7 +703,8 @@ extern "C" __global__ void TracePixelsKernel(
                         volumeScene.Medium = medium;
                         radiance = Add(radiance, Multiply(throughput, VolumeDirectLighting(volumeScene, lights,
                             position, ray.Direction, samples, bounce, shadowRays, primitiveTests)));
-                        if (bounce == constants.MaxReflectionBounces) break;
+                        if (bounce == constants.MaxReflectionBounces)
+                            break;
                         const SubsurfaceDirection phase = SubsurfaceSampleDirection(
                             make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z), medium.Anisotropy,
                             Sample2D(samples, domain ^ PhaseScramble), (constants.TransportFlags & ImportanceBit) != 0);
@@ -700,11 +718,14 @@ extern "C" __global__ void TracePixelsKernel(
                 }
                 if (!found)
                 {
-                    radiance = Add(radiance, Multiply(throughput, Background(constants, ray.Direction)));
+                    if (includeRegisteredEmission || !ArvoCudaEnvironment::Has(ArvoCudaEnvironment::Read(constants)))
+                    {
+                        radiance = Add(radiance, Multiply(throughput, Background(constants, ray.Direction)));
+                    }
                     break;
                 }
-                const PackedMaterial material = materials[
-                    hit.MaterialIndex < constants.MaterialCount ? hit.MaterialIndex : 0];
+                const PackedMaterial material = ApplyEmissionTexture(constants, materials[
+                    hit.MaterialIndex < constants.MaterialCount ? hit.MaterialIndex : 0], make_float2(hit.TexCoordX, hit.TexCoordY), hit.HasTexCoord);
                 Vec3 textureColor = {1.0f, 1.0f, 1.0f};
                 if (hit.HasTexCoord != 0u)
                 {
@@ -725,27 +746,34 @@ extern "C" __global__ void TracePixelsKernel(
                 const Vec3 viewDirection = Normalize(Multiply(ray.Direction, -1.0f));
                 if (material.Model != LegacyMaterial)
                 {
-                    const PhysicalSurface bsdf = MakePhysicalSurface(material, hit, viewDirection, surface);
+                    const PhysicalSurface bsdf = MakePhysicalSurface(constants, material, hit, viewDirection, surface);
                     const Vec3 emission = includeRegisteredEmission || material.SampledEmitter == 0
                         ? ToVec3(material.Emission) : Vec3{};
                     const Vec3 lighting = PhysicalDirectLighting(scene, lights, bsdf, position,
                         samples, bounce, shadowRays, primitiveTests,
-                        interiorMaterial == InvalidPrimitiveIndex ? 0 : materials[interiorMaterial].Optical.W);
+                        interiorMaterial == InvalidPrimitiveIndex ? 0 : materials[interiorMaterial].Optical.W,
+                        interiorMaterial == InvalidPrimitiveIndex ? Vec3{} :
+                            ToVec3(materials[interiorMaterial].InteriorAbsorption));
                     radiance = Add(radiance, Multiply(throughput, Add(emission, lighting)));
                     // Distributed tracing stops at diffuse surfaces; it estimates
                     // glossy/specular transport without adding diffuse GI or roulette.
-                    if (material.Model == DiffuseMaterial || bounce == constants.MaxReflectionBounces) break;
+                    if (material.Model == DiffuseMaterial || bounce == constants.MaxReflectionBounces)
+                        break;
                     const unsigned dimension = (bounce + 1) * BounceSeedMultiplier;
                     const PhysicalSample continuation = SamplePhysical(bsdf, Sample2D(samples, dimension),
                         Sample2D(samples, dimension ^ LobeSelectionScramble).x, true);
-                    if (continuation.Event == 0 || continuation.Pdf <= 0) break;
+                    if (continuation.Event == 0 || continuation.Pdf <= 0)
+                        break;
                     throughput = Multiply(throughput, continuation.Weight);
-                    if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0) break;
+                    if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
+                        break;
                     ray.Origin = PhysicalRayOrigin(bsdf, position, continuation.Direction);
                     ray.Direction = continuation.Direction;
                     ray.MinimumDistance = RayEpsilon;
                     ray.MaximumDistance = MaximumRayDistance;
-                    if (material.Optical.W > 0 && (continuation.Event & ArvoCuda::ScatteringTransmission) != 0)
+                    if ((material.Optical.W > 0 || material.InteriorAbsorption.X > 0 ||
+                         material.InteriorAbsorption.Y > 0 || material.InteriorAbsorption.Z > 0) &&
+                        (continuation.Event & ArvoCuda::ScatteringTransmission) != 0)
                         interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidPrimitiveIndex;
                     includeRegisteredEmission = false;
                     ++reflectionRays;
@@ -893,10 +921,14 @@ extern "C" __global__ void TracePixelsKernel(
                 }
                 if (!includeRegisteredEmission && material.SampledEmitter != 0)
                     direct = Subtract(direct, ToVec3(material.Emission));
+                direct = Add(direct, LegacyEnvironmentLighting(scene, position, hit.Normal, viewDirection,
+                    diffuse, ToVec3(material.Specular), material.AmbientShininess.W, false,
+                    samples, bounce, shadowRays, primitiveTests));
                 const float reflectivity = fminf(1.0f, fmaxf(0.0f, material.AlbedoReflectivity.W));
 
                 radiance = Add(radiance, Multiply(Multiply(throughput, direct), 1.0f - reflectivity));
-                if (reflectivity <= 0.0f || bounce == constants.MaxReflectionBounces) break;
+                if (reflectivity <= 0.0f || bounce == constants.MaxReflectionBounces)
+                    break;
                 const float exponent = fmaxf(material.AmbientShininess.W, 1.0f);
                 const unsigned int dimension = ((bounce + 1u) * BounceSeedMultiplier);
                 const float2 reflectionSample = Sample2D(samples, dimension);
@@ -911,7 +943,8 @@ extern "C" __global__ void TracePixelsKernel(
                 const Vec3 outgoing = Normalize(Add(Add(Multiply(tangent, lobeSine * cosf(azimuth)),
                     Multiply(bitangent, lobeSine * sinf(azimuth))), Multiply(reflection, lobeCosine)));
                 const float surfaceCosine = fmaxf(0.0f, Dot(hit.Normal, outgoing));
-                if (surfaceCosine <= 0.0f) break;
+                if (surfaceCosine <= 0.0f)
+                    break;
                 throughput = Multiply(throughput, reflectivity * (exponent + 2.0f) / (exponent + 1.0f) * surfaceCosine);
                 ray.Origin = Add(position, Multiply(hit.Normal, RayEpsilon));
                 ray.Direction = outgoing;

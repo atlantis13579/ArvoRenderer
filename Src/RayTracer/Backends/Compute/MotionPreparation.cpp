@@ -23,8 +23,8 @@ bool SweptBounds(const MotionData::RigidMotion& motion, const std::array<double,
             return false;
         reach += std::max(std::abs(low), std::abs(high));
     }
-    const auto& first = motion.Transform.Start.Translation;
-    const auto& last = motion.Transform.End.Translation;
+    const Arvo::RayTracing::Float3& first = motion.Transform.Start.Translation;
+    const Arvo::RayTracing::Float3& last = motion.Transform.End.Translation;
     const std::array<double, 3> start{first.X, first.Y, first.Z}, finish{last.X, last.Y, last.Z};
     constexpr double RoundoffSteps = 64;
     constexpr double ProductError = RoundoffSteps * std::numeric_limits<float>::epsilon();

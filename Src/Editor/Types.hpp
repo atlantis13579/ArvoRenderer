@@ -81,11 +81,14 @@ struct ImageAsset
     std::uint32_t Width = 0;
     std::uint32_t Height = 0;
     std::vector<std::uint8_t> PixelsRGBA8;
+    // Optional full-range source data. RGBA8 remains the display preview.
+    std::vector<float> PixelsRGBA32F;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
-        return Width > 0 && Height > 0 &&
-               PixelsRGBA8.size() == static_cast<std::size_t>(Width) * Height * 4U;
+        return Width > 0 && Height > 0 && PixelsRGBA8.size() % 4U == 0 &&
+               static_cast<std::uint64_t>(Width) * Height == PixelsRGBA8.size() / 4U &&
+               (PixelsRGBA32F.empty() || PixelsRGBA32F.size() == PixelsRGBA8.size());
     }
 };
 
@@ -102,11 +105,19 @@ struct Material
     float Shininess = 0.0f;
     float Opacity = 1.0f;
     std::string DiffuseTexture;
+    std::string RoughnessTexture;
+    std::string EmissionTexture;
     std::string NormalTexture;
     std::string OpacityTexture;
+    std::string DisplacementTexture;
+    // Signed fraction of the model's largest source-space extent.
+    float DisplacementScale = 0.02f;
     std::shared_ptr<const ImageAsset> DiffuseImage;
+    std::shared_ptr<const ImageAsset> RoughnessImage;
+    std::shared_ptr<const ImageAsset> EmissionImage;
     std::shared_ptr<const ImageAsset> NormalImage;
     std::shared_ptr<const ImageAsset> OpacityImage;
+    std::shared_ptr<const ImageAsset> DisplacementImage;
     bool ScatteringEdited = false;
 };
 
@@ -129,6 +140,7 @@ struct Camera
     Float3 Target{0.0f, 0.5f, 0.0f};
     Float3 Up{0.0f, 1.0f, 0.0f};
     float VerticalFieldOfViewDegrees = 60.0f;
+    float PixelAspectRatio = 1.0f;
     RayTracing::CameraLens Lens;
     RayTracing::MotionData::Exposure Motion;
 };
@@ -155,12 +167,14 @@ enum class DemoId
 {
     CornellBox,
     SponzaAtrium,
-    StanfordDragon
+    StanfordDragon,
+    ImportedModel
 };
 
 struct SceneSnapshot
 {
     DemoId Demo = DemoId::CornellBox;
+    std::string ModelPath;
     // Geometry/material changes invalidate resident scene resources.
     std::uint64_t Revision = 0;
     // Camera changes invalidate only rendered pixels, not scene resources.
@@ -171,6 +185,9 @@ struct SceneSnapshot
     std::vector<SceneNode> Nodes;
     // Linear radiance seen through openings and by rays that escape the scene.
     Float3 EnvironmentRadiance{0.02f, 0.02f, 0.025f};
+    RayTracing::EnvironmentLight Environment;
+    // UTF-8 absolute path or path relative to each worker's content directory.
+    std::string EnvironmentPath;
 };
 
 enum class FillMode

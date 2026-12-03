@@ -49,17 +49,20 @@ struct Exposure
     uint32_t Enabled = 0, Reserved = 0;
     bool operator==(const Exposure& other) const
     {
-        const auto samePose = [](const Pose& a, const Pose& b) {
-            return a.Rotation.X == b.Rotation.X && a.Rotation.Y == b.Rotation.Y &&
-                   a.Rotation.Z == b.Rotation.Z && a.Rotation.W == b.Rotation.W &&
-                   a.Translation.X == b.Translation.X && a.Translation.Y == b.Translation.Y &&
-                   a.Translation.Z == b.Translation.Z;
-        };
         return Enabled == other.Enabled && Interval.Open == other.Interval.Open &&
-               Interval.Close == other.Interval.Close && samePose(Motion.Start, other.Motion.Start) &&
-               samePose(Motion.End, other.Motion.End);
+               Interval.Close == other.Interval.Close && SamePose(Motion.Start, other.Motion.Start) &&
+               SamePose(Motion.End, other.Motion.End);
     }
     bool operator!=(const Exposure& other) const { return !(*this == other); }
+
+private:
+    static bool SamePose(const Pose& a, const Pose& b)
+    {
+        return a.Rotation.X == b.Rotation.X && a.Rotation.Y == b.Rotation.Y &&
+               a.Rotation.Z == b.Rotation.Z && a.Rotation.W == b.Rotation.W &&
+               a.Translation.X == b.Translation.X && a.Translation.Y == b.Translation.Y &&
+               a.Translation.Z == b.Translation.Z;
+    }
 };
 struct Bounds
 {

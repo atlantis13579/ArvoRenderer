@@ -31,9 +31,12 @@ namespace Arvo::RayTracing::Dxr
 
         void SetComponent(Float3& value, uint32_t axis, float component)
         {
-            if (axis == 0) value.X = component;
-            else if (axis == 1) value.Y = component;
-            else value.Z = component;
+            if (axis == 0)
+                value.X = component;
+            else if (axis == 1)
+                value.Y = component;
+            else
+                value.Z = component;
         }
 
         struct Bounds
@@ -89,8 +92,10 @@ namespace Arvo::RayTracing::Dxr
                     m_Error = "DXR kd-tree exceeds 32-bit primitive indexing.";
                     return false;
                 }
-                if (Cancelled()) return false;
-                if (count == 0) return true;
+                if (Cancelled())
+                    return false;
+                if (count == 0)
+                    return true;
                 m_ReferenceLimit = std::min(uint64_t(InvalidRayPrimitiveIndex),
                     count * MaximumReferencesPerPrimitive);
                 // Raw HLSL loads use 32-bit byte offsets, even though the
@@ -102,7 +107,8 @@ namespace Arvo::RayTracing::Dxr
                 Bounds world;
                 for (const Triangle& triangle : m_Scene.Triangles)
                 {
-                    if (PeriodicCancellation()) return false;
+                    if (PeriodicCancellation())
+                        return false;
                     Bounds bounds;
                     bounds.Include(triangle.Position0);
                     bounds.Include(triangle.Position1);
@@ -113,7 +119,8 @@ namespace Arvo::RayTracing::Dxr
                 }
                 for (const Sphere& sphere : m_Scene.Spheres)
                 {
-                    if (PeriodicCancellation()) return false;
+                    if (PeriodicCancellation())
+                        return false;
                     const Float3 radius(sphere.Radius, sphere.Radius, sphere.Radius);
                     Bounds bounds;
                     bounds.Include(sphere.Center - radius);
@@ -135,7 +142,8 @@ namespace Arvo::RayTracing::Dxr
         private:
             bool Cancelled()
             {
-                if (!m_Cancelled || !m_Cancelled()) return false;
+                if (!m_Cancelled || !m_Cancelled())
+                    return false;
                 m_Error = "DXR kd-tree construction was cancelled.";
                 return true;
             }
@@ -153,7 +161,8 @@ namespace Arvo::RayTracing::Dxr
                 node.Count = static_cast<uint32_t>(indices.size());
                 for (uint32_t index : indices)
                 {
-                    if (PeriodicCancellation()) return false;
+                    if (PeriodicCancellation())
+                        return false;
                     m_Tree.PrimitiveIndices.push_back(index);
                 }
                 return true;
@@ -162,7 +171,8 @@ namespace Arvo::RayTracing::Dxr
             bool BuildNode(uint32_t nodeIndex, const Bounds& cell,
                 const std::vector<uint32_t>& indices, uint32_t depth)
             {
-                if (Cancelled()) return false;
+                if (Cancelled())
+                    return false;
                 const double parentArea = cell.Area();
                 if (indices.size() <= LeafPrimitiveLimit || depth == KdMaximumDepth
                     || !(parentArea > 0) || m_Tree.Nodes.size() + 2 > m_NodeLimit)
@@ -184,13 +194,15 @@ namespace Arvo::RayTracing::Dxr
                         size_t lowCount = 0, highCount = 0;
                         for (uint32_t index : indices)
                         {
-                            if (PeriodicCancellation()) return false;
+                            if (PeriodicCancellation())
+                                return false;
                             const Bounds& bounds = m_PrimitiveBounds[index];
                             lowCount += Component(bounds.Minimum, axis) <= plane;
                             highCount += Component(bounds.Maximum, axis) >= plane;
                         }
                         const uint64_t addedReferences = lowCount + highCount - indices.size();
-                        if (m_ReferenceCount + addedReferences > m_ReferenceLimit) continue;
+                        if (m_ReferenceCount + addedReferences > m_ReferenceLimit)
+                            continue;
                         Bounds low = cell, high = cell;
                         SetComponent(low.Maximum, axis, plane);
                         SetComponent(high.Minimum, axis, plane);
@@ -206,17 +218,21 @@ namespace Arvo::RayTracing::Dxr
                         }
                     }
                 }
-                if (bestAxis == KdLeafAxis) return MakeLeaf(nodeIndex, indices);
+                if (bestAxis == KdLeafAxis)
+                    return MakeLeaf(nodeIndex, indices);
 
                 std::vector<uint32_t> low, high;
                 low.reserve(bestLowCount);
                 high.reserve(bestHighCount);
                 for (uint32_t index : indices)
                 {
-                    if (PeriodicCancellation()) return false;
+                    if (PeriodicCancellation())
+                        return false;
                     const Bounds& bounds = m_PrimitiveBounds[index];
-                    if (Component(bounds.Minimum, bestAxis) <= bestSplit) low.push_back(index);
-                    if (Component(bounds.Maximum, bestAxis) >= bestSplit) high.push_back(index);
+                    if (Component(bounds.Minimum, bestAxis) <= bestSplit)
+                        low.push_back(index);
+                    if (Component(bounds.Maximum, bestAxis) >= bestSplit)
+                        high.push_back(index);
                 }
                 m_ReferenceCount += low.size() + high.size() - indices.size();
                 const uint32_t firstChild = static_cast<uint32_t>(m_Tree.Nodes.size());

@@ -90,87 +90,101 @@ bool RunDispatches(const DispatchPlan& plan, uint32_t passes, WalkControls walk,
     frame.CameraPathBase = plan.CameraBase;
     frame.LensPathIndex = plan.LensPath;
     frame.IndexCapacity = frame.BucketCount = plan.IndexCapacity;
-    auto issue = [&](uint32_t stage, uint32_t begin, uint32_t count, uint32_t output, uint32_t& unfinished) {
-        walk.Stage = stage;
-        walk.PathBegin = begin;
-        walk.PathCount = count;
-        walk.OutputBegin = output;
-        frame.WorkBegin = begin;
-        frame.WorkCount = count;
-        const DispatchStep step{walk, frame, count, UsesStatistics(stage)};
-        unfinished = 0;
-        if (!submit(step, unfinished))
-            return false;
-        if (unfinished > count)
+    struct Scheduler
+    {
+        const DispatchPlan& plan;
+        WalkControls& walk;
+        FrameControls& frame;
+        Submit& submit;
+        std::string& error;
+
+        bool issue(uint32_t stage, uint32_t begin, uint32_t count, uint32_t output, uint32_t& unfinished) const
         {
-            error = "DXR VCM returned an invalid unfinished-lane count.";
-            return false;
-        }
-        return true;
-    };
-    auto linear = [&](uint32_t stage, uint32_t total, uint32_t batch) {
-        for (uint32_t begin = 0; begin < total;)
-        {
-            const uint32_t count = std::min(batch, total - begin);
-            uint32_t unfinished;
-            if (!issue(stage, begin, count, stage == LightStage ? begin : 0, unfinished))
+            walk.Stage = stage;
+            walk.PathBegin = begin;
+            walk.PathCount = count;
+            walk.OutputBegin = output;
+            frame.WorkBegin = begin;
+            frame.WorkCount = count;
+            const DispatchStep step{walk, frame, count, UsesStatistics(stage)};
+            unfinished = 0;
+            if (!submit(step, unfinished))
                 return false;
-            begin += count;
-        }
-        return true;
-    };
-    auto sort = [&] {
-        for (uint64_t span = 2; span <= plan.IndexCapacity; span *= 2)
-        {
-            frame.SortSpan = uint32_t(span);
-            for (uint32_t distance = uint32_t(span / 2); distance > 0; distance /= 2)
+            if (unfinished > count)
             {
-                frame.SortDistance = distance;
-                if (!linear(SortStage, plan.IndexCapacity, LinearBatch))
-                    return false;
-            }
-        }
-        return true;
-    };
-    auto finish = [&](uint32_t stage, uint32_t begin, uint32_t count, uint64_t limit) {
-        for (uint64_t attempt = 0; attempt < limit; ++attempt)
-        {
-            uint32_t unfinished;
-            if (!issue(stage, begin, count, 0, unfinished))
+                error = "DXR VCM returned an invalid unfinished-lane count.";
                 return false;
-            if (unfinished == 0)
-                return true;
+            }
+            return true;
         }
-        error = "DXR VCM failed to finish a bounded merge or film reduction.";
-        return false;
+        bool linear(uint32_t stage, uint32_t total, uint32_t batch) const
+        {
+            for (uint32_t begin = 0; begin < total;)
+            {
+                const uint32_t count = std::min(batch, total - begin);
+                uint32_t unfinished;
+                if (!issue(stage, begin, count, stage == LightStage ? begin : 0, unfinished))
+                    return false;
+                begin += count;
+            }
+            return true;
+        }
+        bool sort() const
+        {
+            for (uint64_t span = 2; span <= plan.IndexCapacity; span *= 2)
+            {
+                frame.SortSpan = uint32_t(span);
+                for (uint32_t distance = uint32_t(span / 2); distance > 0; distance /= 2)
+                {
+                    frame.SortDistance = distance;
+                    if (!linear(SortStage, plan.IndexCapacity, LinearBatch))
+                        return false;
+                }
+            }
+            return true;
+        }
+        bool finish(uint32_t stage, uint32_t begin, uint32_t count, uint64_t limit) const
+        {
+            for (uint64_t attempt = 0; attempt < limit; ++attempt)
+            {
+                uint32_t unfinished;
+                if (!issue(stage, begin, count, 0, unfinished))
+                    return false;
+                if (unfinished == 0)
+                    return true;
+            }
+            error = "DXR VCM failed to finish a bounded merge or film reduction.";
+            return false;
+        }
     };
+    const Scheduler scheduler{plan, walk, frame, submit, error};
     walk.PassIndex = 0;
-    if (!linear(InitializeStage, plan.Pixels, LinearBatch))
+    if (!scheduler.linear(InitializeStage, plan.Pixels, LinearBatch))
         return false;
     for (uint32_t pass = 0; pass < passes; ++pass)
     {
         walk.PassIndex = pass;
-        if (!linear(LightStage, plan.LightPaths, TransportBatch) ||
-            !linear(GridStage, plan.IndexCapacity, LinearBatch) || !sort())
+        if (!scheduler.linear(LightStage, plan.LightPaths, TransportBatch) ||
+            !scheduler.linear(GridStage, plan.IndexCapacity, LinearBatch) || !scheduler.sort())
             return false;
         for (uint32_t pixel = 0; pixel < plan.Pixels;)
         {
             const uint32_t count = std::min(plan.CameraCapacity, plan.Pixels - pixel);
             frame.CameraPixelBegin = pixel;
             uint32_t unfinished;
-            if (!issue(CameraStage, pixel, count, plan.CameraBase, unfinished) ||
-                !issue(EstimateStage, 0, count, 0, unfinished) ||
-                !finish(MergeStage, 0, count, plan.MergeIterations))
+            if (!scheduler.issue(CameraStage, pixel, count, plan.CameraBase, unfinished) ||
+                !scheduler.issue(EstimateStage, 0, count, 0, unfinished) ||
+                !scheduler.finish(MergeStage, 0, count, plan.MergeIterations))
                 return false;
             pixel += count;
         }
         // No camera cache remains live when splats overwrite the spatial index.
-        if (!linear(SplatStage, plan.IndexCapacity, TransportBatch) || !sort())
+        if (!scheduler.linear(SplatStage, plan.IndexCapacity, TransportBatch) || !scheduler.sort())
             return false;
         for (uint32_t pixel = 0; pixel < plan.Pixels;)
         {
             const uint32_t count = std::min(TransportBatch, plan.Pixels - pixel);
-            if (!finish(CommitStage, pixel, count, plan.CommitIterations))
+            if (!scheduler.finish(CommitStage, pixel, count, plan.CommitIterations))
                 return false;
             pixel += count;
         }

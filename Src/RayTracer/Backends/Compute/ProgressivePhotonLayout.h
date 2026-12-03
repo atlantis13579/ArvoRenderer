@@ -26,6 +26,8 @@ struct alignas(16) VisiblePoint
     uint32_t Reserved;
     Vector Throughput;
     uint32_t Padding;
+    float TexCoordX, TexCoordY;
+    uint32_t HasTexCoord, TexturePadding;
 };
 struct alignas(16) Pixel
 {
@@ -56,6 +58,6 @@ struct alignas(16) Controls
     uint32_t SlotsPerPath, Buckets, Begin, Count;
     uint32_t Pass, LightBegin, LightCount, Reserved;
 };
-static_assert(sizeof(VisiblePoint) == 96 && sizeof(Pixel) == 176);
+static_assert(sizeof(VisiblePoint) == 112 && sizeof(Pixel) == 176);
 static_assert(sizeof(Photon) == 64 && sizeof(Controls) == 80);
 } // namespace Arvo::RayTracing::ComputePpm

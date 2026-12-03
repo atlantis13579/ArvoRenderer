@@ -1,4 +1,6 @@
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
+#include "SurfaceTextures.h"
+#include "RayTracer/Backends/CPU/InteriorAbsorption.h"
 #include <algorithm>
 #include <cmath>
 
@@ -10,11 +12,12 @@ namespace Arvo::RayTracing::Cpu
 // that cross the wrong side; the shading frame defines the BSDF and its PDFs.
 // Uniform proposals deliberately retain zero-contribution samples. Rejection
 // sampling would require a different normalization in both continuation and MIS.
-SurfaceBsdf::SurfaceBsdf(const Material& material, const SurfaceHit& hit, Float3 view, Float3 surface,
+SurfaceBsdf::SurfaceBsdf(const Scene& scene, const Material& material, const SurfaceHit& hit, Float3 view, Float3 surface,
                          TransportMode mode)
     : Material_(material), Normal_(hit.Normal), GeometricNormal_(hit.GeometricNormal),
       IncidentIndex_(hit.FrontFace ? material.ExteriorIndex : material.InteriorIndex),
       TransmittedIndex_(hit.FrontFace ? material.InteriorIndex : material.ExteriorIndex),
+      MicrofacetSlope_(SurfaceRoughness(scene, material, hit)),
       ViewGeometryCosine_(std::abs(Dot(Normalize(view), hit.GeometricNormal))), Mode_(mode),
       FrontFace_(hit.FrontFace)
 {
@@ -44,7 +47,7 @@ bool SurfaceBsdf::SupportedHemisphere(Float3 world, bool transmission) const
 bool SurfaceBsdf::IsDelta() const
 {
     return Material_.Model != MaterialModel::Diffuse &&
-           (Material_.MicrofacetSlope == 0 ||
+           (MicrofacetSlope_ == 0 ||
             (Material_.Model == MaterialModel::Dielectric && IncidentIndex_ == TransmittedIndex_));
 }
 float SurfaceBsdf::Cosine(Float3 direction) const
@@ -58,8 +61,18 @@ Float3 SurfaceBsdf::Offset(Float3 position, Float3 direction) const
 }
 float SurfaceBsdf::ConnectionMeanFreePath(Float3 direction, float currentInterior) const
 {
-    if (Material_.SubsurfaceMeanFreePath == 0) return currentInterior;
+    if (Material_.SubsurfaceMeanFreePath == 0)
+        return currentInterior;
     return Dot(GeometricNormal_, direction) < 0 ? Material_.SubsurfaceMeanFreePath : 0;
+}
+Float3 SurfaceBsdf::ConnectionAbsorption(Float3 direction, Float3 currentInterior) const
+{
+    if (Material_.Model != MaterialModel::Dielectric ||
+        !HasInteriorAbsorption(Material_.InteriorAbsorption))
+    {
+        return currentInterior;
+    }
+    return Dot(GeometricNormal_, direction) < 0 ? Material_.InteriorAbsorption : Float3();
 }
 float SurfaceBsdf::AdjointCorrection(Float3 light) const
 {
@@ -78,7 +91,7 @@ SurfaceEvaluation SurfaceBsdf::Evaluate(Float3 light, bool importance) const
     const bool transmission = local.Z < 0;
     if (View_.Z <= 0 || !SupportedHemisphere(light, transmission))
         return {};
-    const Float2 alpha{Material_.MicrofacetSlope, Material_.MicrofacetSlope};
+    const Float2 alpha{MicrofacetSlope_, MicrofacetSlope_};
     BsdfEvaluation red, green, blue;
     switch (Material_.Model)
     {
@@ -133,7 +146,7 @@ SurfaceSample SurfaceBsdf::Sample(Float2 variates, float lobeVariate, bool impor
                 cosine < 0 ? TransmittedIndex_ / IncidentIndex_ : 1,
                 ScatteringGlossy | (cosine < 0 ? ScatteringTransmission : ScatteringReflection)};
     }
-    const Float2 alpha{Material_.MicrofacetSlope, Material_.MicrofacetSlope};
+    const Float2 alpha{MicrofacetSlope_, MicrofacetSlope_};
     BsdfSample red, green, blue;
     switch (Material_.Model)
     {

@@ -1,5 +1,6 @@
 #pragma once
 #include "Renderer/RayTracing.h"
+#include "Renderer/EnvironmentData.h"
 
 namespace Arvo::RayTracing::Cpu
 {
@@ -28,6 +29,7 @@ struct EmissionSource
     Float3 Position, Direction, Strength;
     Float3 BackgroundTop, BackgroundBottom;
     Float2 Size;
+    const EnvironmentDistribution* Environment = nullptr;
 };
 struct EmissionSample
 {

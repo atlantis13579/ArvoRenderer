@@ -1,11 +1,21 @@
 #pragma once
 
 #include "Renderer/RayTracing.h"
+#include <optional>
 
 namespace Arvo
 {
 namespace RayTracing
 {
+    // Explicit opt-in to bounded, deterministic preview transport. Offline
+    // integrators never consume these approximations or the animation clock.
+    struct DxrPreviewOptions
+    {
+        float Seconds = 0;
+        float WaterOffsetX = 0;
+        uint32_t WaterMaterial = ~0u;
+        uint32_t IrradianceMaterials = ~0u;
+    };
     class ARVO_RENDERER_API DxrRayTracingRHI final : public IRayTracingRHI
     {
     public:
@@ -37,6 +47,9 @@ namespace RayTracing
             Camera camera,
             RenderSettings settings) const override;
         void WaitIdle() const override;
+        // Returns display RGBA; the offline linear film is not read back.
+        RenderJob RenderPreviewAsync(std::shared_ptr<const Scene> scene, Camera camera,
+            RenderSettings settings, DxrPreviewOptions options) const;
 
     private:
         struct Impl;
@@ -48,7 +61,7 @@ namespace RayTracing
 namespace Arvo::Renderer
 {
 // Shared DXR entry point for offline workers and realtime preview. Both use
-// this implementation. Preview selects native-resolution ideal reflection and
-// refraction from the same Whitted HLSL used by offline jobs.
+// this implementation. Interactive approximations require RenderPreviewAsync;
+// normal render jobs retain their selected transport estimator.
 std::shared_ptr<RayTracing::IRayTracingRHI> CreateDxrRHI();
 }

@@ -13,10 +13,14 @@ constexpr float MinimumAbsoluteScale = 1e-6f, MaximumAbsoluteScale = 10000;
 constexpr float MinimumGeometryScale = 1e-6f, MaximumNormalScale = 2, MaximumPlaneScale = 1;
 constexpr uint32_t StencilRadius = 2;
 constexpr uint32_t MaximumExtent = 16384;
+bool IsFiniteVector(Float3 value)
+{
+    return std::isfinite(value.X) && std::isfinite(value.Y) && std::isfinite(value.Z);
+}
 } // namespace
 void ReconstructionData::PackGuide(Pixel &target, const GeometryGuideImage &image, size_t index)
 {
-    const auto &source = image.Pixels[index];
+    const Arvo::RayTracing::GeometryGuide &source = image.Pixels[index];
     if (!image.DiffuseAlbedo.empty())
         target.DiffuseAlbedo = image.DiffuseAlbedo[index];
     target.GuideFlags = source.Flags;
@@ -43,7 +47,7 @@ const char* ReconstructionFilterKey(ReconstructionFilter filter)
 }
 bool ParseReconstructionFilter(std::string_view key, ReconstructionFilter& filter)
 {
-    for (auto candidate : {ReconstructionFilter::None, ReconstructionFilter::SpatialAtrous,
+    for (Arvo::RayTracing::ReconstructionFilter candidate : {ReconstructionFilter::None, ReconstructionFilter::SpatialAtrous,
                            ReconstructionFilter::Temporal, ReconstructionFilter::Ai})
         if (key == ReconstructionFilterKey(candidate))
         {
@@ -103,7 +107,7 @@ bool ValidateReconstructionInput(const LinearFilm& film, const ReconstructionOpt
         error = "Reconstruction requires a complete rectangular linear film";
         return false;
     }
-    for (const auto& pixel : film.Pixels)
+    for (const Arvo::RayTracing::FilmPixel& pixel : film.Pixels)
         if (!pixel.SampleCount || !std::isfinite(pixel.LuminanceM2) || pixel.LuminanceM2 < 0 ||
             !std::isfinite(pixel.MeanRadiance.X) || !std::isfinite(pixel.MeanRadiance.Y) ||
             !std::isfinite(pixel.MeanRadiance.Z))
@@ -146,7 +150,7 @@ bool ValidateReconstructionGuides(const LinearFilm &film, const ReconstructionOp
         error = "Spatial diffuse albedo must match the reconstruction raster";
         return false;
     }
-    for (auto a : guides->DiffuseAlbedo)
+    for (Arvo::RayTracing::Float3 a : guides->DiffuseAlbedo)
         if (!(a.X == -1 && a.Y == -1 && a.Z == -1) &&
             !(a.X >= 0 && a.X <= 1 && a.Y >= 0 && a.Y <= 1 && a.Z >= 0 && a.Z <= 1))
         {
@@ -156,17 +160,15 @@ bool ValidateReconstructionGuides(const LinearFilm &film, const ReconstructionOp
     constexpr double NormalLengthTolerance = 0.001;
     constexpr uint32_t Classification = GeometryGuide::Surface | GeometryGuide::Background;
     constexpr uint32_t KnownFlags = Classification | GeometryGuide::FrontFace;
-    const auto finite = [](Float3 v)
-    { return std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z); };
-    for (const auto &guide : guides->Pixels)
+    for (const Arvo::RayTracing::GeometryGuide &guide : guides->Pixels)
     {
-        const auto kind = guide.Flags & Classification;
-        const auto n = guide.GeometricNormal;
+        const uint32_t kind = guide.Flags & Classification;
+        const Arvo::RayTracing::Float3 n = guide.GeometricNormal;
         const double lengthSquared = double(n.X) * n.X + double(n.Y) * n.Y + double(n.Z) * n.Z;
         if ((guide.Flags & ~KnownFlags) ||
             (kind != GeometryGuide::Surface && kind != GeometryGuide::Background) ||
             (kind == GeometryGuide::Surface &&
-             (!finite(guide.Position) || !finite(n) || !std::isfinite(guide.CameraDepth) ||
+             (!IsFiniteVector(guide.Position) || !IsFiniteVector(n) || !std::isfinite(guide.CameraDepth) ||
               guide.CameraDepth <= 0 || std::abs(lengthSquared - 1) > NormalLengthTolerance)))
         {
             error = "Spatial geometry guides contain an invalid classification, depth, position or normal";
@@ -185,7 +187,7 @@ const GeometryGuideImage *SpatialGuideCache::Get(const RenderSettings &raster,
         Image.FullWidth != FullImageWidth(raster) || Image.FullHeight != FullImageHeight(raster) ||
         Image.TileX != raster.TileX || Image.TileY != raster.TileY || Image.Pixels.empty())
     {
-        auto result = capture();
+        Arvo::RayTracing::GeometryGuideResult result = capture();
         if (result.Status != RenderStatus::Completed)
         {
             error = result.Error.empty() ? "Native spatial guide capture did not complete" : result.Error;
@@ -230,7 +232,7 @@ RenderResult RenderWithReconstruction(const RenderSettings& request, const Cance
     expanded.Height = std::min(fullHeight, request.TileY + request.Height + halo) - expanded.TileY;
     // Reconstruction is scheduled exactly once outside the transport invocation.
     expanded.Reconstruction.Filter = ReconstructionFilter::None;
-    auto raw = render(expanded);
+    Arvo::RayTracing::RenderResult raw = render(expanded);
     if (raw.Status != RenderStatus::Completed)
         return raw;
     if (cancelled && cancelled())
@@ -238,7 +240,7 @@ RenderResult RenderWithReconstruction(const RenderSettings& request, const Cance
     if (raw.Film.Width != expanded.Width || raw.Film.Height != expanded.Height ||
         !ValidateReconstructionInput(raw.Film, request.Reconstruction, error))
         return MakeFailedResult(error.empty() ? "Transport returned incomplete reconstruction film" : error);
-    const auto begin = std::chrono::steady_clock::now();
+    const std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
     ReconstructedImage image;
     if (!reconstruct(expanded, raw.Film, image, error))
         return cancelled && cancelled() ? MakeCancelledResult() : MakeFailedResult(error);

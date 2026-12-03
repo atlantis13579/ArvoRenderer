@@ -20,7 +20,8 @@ Float3 SampleDiffuseDirection(const Float3& normal, float u, float v, bool impor
 
 float DiffusePdf(float cosine, bool importance)
 {
-    if (cosine <= 0.0f) return 0.0f;
+    if (cosine <= 0.0f)
+        return 0.0f;
     return importance ? cosine / Pi : 1.0f / (2.0f * Pi);
 }
 }

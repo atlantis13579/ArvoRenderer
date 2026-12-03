@@ -36,8 +36,8 @@ bool InstanceBounds(uint3 minimum, uint3 maximum, WideRay ray, uint closest)
     WideMath::Number farTime = WideMath::Minimum(ray.Maximum, WideMath::Decode(inclusiveClosest));
     for (uint axis = 0u; axis < InstanceDimensions; ++axis)
     {
-        const auto lower = WideMath::Decode(minimum[axis]);
-        const auto upper = WideMath::Decode(maximum[axis]);
+        const WideMath::Number lower = WideMath::Decode(minimum[axis]);
+        const WideMath::Number upper = WideMath::Decode(maximum[axis]);
         if (ray.Direction[axis].High == 0.0f)
         {
             if (WideMath::Compare(ray.Origin[axis], lower) < 0 ||
@@ -46,8 +46,8 @@ bool InstanceBounds(uint3 minimum, uint3 maximum, WideRay ray, uint closest)
         }
         else
         {
-            const auto a = WideMath::Divide(WideMath::Subtract(lower, ray.Origin[axis]), ray.Direction[axis]);
-            const auto b = WideMath::Divide(WideMath::Subtract(upper, ray.Origin[axis]), ray.Direction[axis]);
+            const WideMath::Number a = WideMath::Divide(WideMath::Subtract(lower, ray.Origin[axis]), ray.Direction[axis]);
+            const WideMath::Number b = WideMath::Divide(WideMath::Subtract(upper, ray.Origin[axis]), ray.Direction[axis]);
             nearTime = WideMath::Maximum(nearTime, WideMath::Minimum(a, b));
             farTime = WideMath::Minimum(farTime, WideMath::Maximum(a, b));
             if (WideMath::Compare(nearTime, farTime) > 0)
@@ -149,13 +149,13 @@ WideRay TransformInstanceRay(device const InstanceRecord &instance, WideRay ray)
     local.Maximum = ray.Maximum;
     for (uint row = 0u; row < InstanceDimensions; ++row)
     {
-        const auto translation = instance.Inverse[row * InstanceAffineStride + InstanceDimensions];
+        const WideMath::Number translation = instance.Inverse[row * InstanceAffineStride + InstanceDimensions];
         local.Origin[row] = WideMath::Normalize(translation.High, translation.Low, translation.Exponent);
         local.Direction[row] = WideMath::FromFloat(0.0f);
         for (uint column = 0u; column < InstanceDimensions; ++column)
         {
-            const auto stored = instance.Inverse[row * InstanceAffineStride + column];
-            const auto coefficient = WideMath::Normalize(stored.High, stored.Low, stored.Exponent);
+            const WideMath::Number stored = instance.Inverse[row * InstanceAffineStride + column];
+            const WideMath::Number coefficient = WideMath::Normalize(stored.High, stored.Low, stored.Exponent);
             local.Origin[row] =
                 WideMath::Add(local.Origin[row], WideMath::Multiply(coefficient, ray.Origin[column]));
             local.Direction[row] =
@@ -175,8 +175,8 @@ bool TransformInstanceNormal(device const InstanceRecord &instance, thread float
         components[row] = WideMath::FromFloat(0.0f);
         for (uint column = 0u; column < InstanceDimensions; ++column)
         {
-            const auto stored = instance.Inverse[column * InstanceAffineStride + row];
-            const auto coefficient = WideMath::Normalize(stored.High, stored.Low, stored.Exponent);
+            const WideMath::Number stored = instance.Inverse[column * InstanceAffineStride + row];
+            const WideMath::Number coefficient = WideMath::Normalize(stored.High, stored.Low, stored.Exponent);
             components[row] = WideMath::Add(
                 components[row], WideMath::Multiply(coefficient, WideMath::FromFloat(normal[column])));
         }
@@ -228,7 +228,7 @@ bool IntersectInstances(SceneGeometryBuffers scene, EncodedRay ray, bool anyHit,
                                            range.NodeCount,
                                            range.TriangleCount,
                                            scene.Object.Acceleration,
-                                           scene.Object.SceneTime};
+                                           scene.Object.SceneTime, scene.Object.Surface};
             HitData candidate{};
             uint candidateDistance = distanceBits;
             bool valid = true;

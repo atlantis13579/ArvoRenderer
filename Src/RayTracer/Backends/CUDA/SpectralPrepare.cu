@@ -28,7 +28,7 @@ extern "C" __global__ void SpectralFilterProbe(const SpectralFilterQuery* querie
     const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= count)
         return;
-    const auto query = queries[index];
+    const SpectralFilterQuery query = queries[index];
     const float wavelength = query.Coordinates.z;
     output[index] = make_float4(
         SampleSpectralTexture(query.Texture, make_float2(query.Coordinates.x, query.Coordinates.y),

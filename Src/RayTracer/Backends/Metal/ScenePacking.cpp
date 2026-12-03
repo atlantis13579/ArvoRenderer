@@ -136,6 +136,16 @@ class ScenePacker
             material.Specular = ToVec4(source.SpecularColor);
             material.Emission = ToVec4(source.Emission);
             material.DiffuseTextureIndex = source.DiffuseTextureIndex;
+            material.RoughnessTextureIndex = source.RoughnessTextureIndex;
+            material.EmissionTextureIndex = source.EmissionTextureIndex;
+            material.ExteriorAbbeNumber = source.ExteriorAbbeNumber;
+            material.InteriorAbbeNumber = source.InteriorAbbeNumber;
+            material.InteriorAbsorption = ToVec4(source.InteriorAbsorption);
+            material.NormalTextureIndex = source.NormalTextureIndex;
+            material.OpacityTextureIndex = source.OpacityTextureIndex;
+            material.Opacity = source.Opacity;
+            material.AlphaCutoff = source.AlphaCutoff;
+            material.NormalScale = source.NormalScale;
             material.SampledEmitter = source.SampledEmitter ? 1u : 0u;
             material.Model = static_cast<uint32_t>(source.Model);
             material.Optical = {source.MicrofacetSlope, source.ExteriorIndex, source.InteriorIndex, source.SubsurfaceMeanFreePath};
@@ -201,17 +211,6 @@ class ScenePacker
         std::vector<MetalInstances::GeometryRange> ranges;
         ranges.reserve(hierarchy.Objects.size());
         constexpr size_t CopyChunk = CancellationStride;
-        const auto append = [&](auto &destination, const auto &source) {
-            destination.reserve(destination.size() + source.size());
-            for (size_t begin = 0; begin < source.size(); begin += CopyChunk)
-            {
-                if (IsCancelled())
-                    return Cancel(error);
-                const size_t end = std::min(begin + CopyChunk, source.size());
-                destination.insert(destination.end(), source.begin() + begin, source.begin() + end);
-            }
-            return true;
-        };
         for (const SceneGeometry *geometry : hierarchy.Objects)
         {
             if (IsCancelled())
@@ -235,8 +234,10 @@ class ScenePacker
             range.TriangleBegin = uint32_t(output.Triangles.size());
             range.SphereBegin = uint32_t(output.Spheres.size());
             range.TriangleCount = uint32_t(object.Triangles.size());
-            if (!append(output.Nodes, object.Nodes) || !append(output.PrimitiveRefs, object.PrimitiveRefs) ||
-                !append(output.Triangles, object.Triangles) || !append(output.Spheres, object.Spheres))
+            if (!Append(output.Nodes, object.Nodes, error) ||
+                !Append(output.PrimitiveRefs, object.PrimitiveRefs, error) ||
+                !Append(output.Triangles, object.Triangles, error) ||
+                !Append(output.Spheres, object.Spheres, error))
                 return false;
             ranges.push_back(range);
         }
@@ -246,7 +247,7 @@ class ScenePacker
         {
             if (index % CopyChunk == 0 && IsCancelled())
                 return Cancel(error);
-            auto &instance = output.Instances[index];
+            Arvo::RayTracing::MetalInstances::Record &instance = output.Instances[index];
             const uint32_t first = instance.Geometry.FirstPrimitive;
             instance.Geometry = ranges[instance.ObjectIndex];
             instance.Geometry.FirstPrimitive = first;
@@ -327,7 +328,7 @@ class ScenePacker
                 if (index % CancellationStride == 0 && IsCancelled())
                     return Cancel(error);
                 const BuildPrimitive &source = Primitives_[index];
-                const auto &box = source.BoundingBox;
+                const Arvo::RayTracing::MetalScene::Bounds &box = source.BoundingBox;
                 pieces.push_back({{box.Minimum.X, box.Minimum.Y, box.Minimum.Z},
                                   {box.Maximum.X, box.Maximum.Y, box.Maximum.Z},
                                   source.Reference.TypeAndIndex});
@@ -340,8 +341,8 @@ class ScenePacker
             {
                 if (index % CancellationStride == 0 && IsCancelled())
                     return Cancel(error);
-                const auto &node = hierarchy.Nodes[index];
-                auto &packed = output.Nodes[index];
+                const Arvo::RayTracing::MetalSpatial::Node &node = hierarchy.Nodes[index];
+                Arvo::RayTracing::MetalScene::PackedAccelerationNode &packed = output.Nodes[index];
                 packed.MinX = node.Lower[0];
                 packed.MinY = node.Lower[1];
                 packed.MinZ = node.Lower[2];
@@ -413,7 +414,7 @@ class ScenePacker
                 if (index % CancellationStride == 0 && IsCancelled())
                     return Cancel(error);
                 const BuildPrimitive &primitive = Primitives_[index];
-                const auto &bounds = primitive.BoundingBox;
+                const Arvo::RayTracing::MetalScene::Bounds &bounds = primitive.BoundingBox;
                 objects.push_back({{bounds.Minimum.X, bounds.Minimum.Y, bounds.Minimum.Z},
                                    {bounds.Maximum.X, bounds.Maximum.Y, bounds.Maximum.Z},
                                    primitive.Reference.TypeAndIndex});
@@ -458,9 +459,9 @@ class ScenePacker
             {
                 if (index % CancellationStride == 0 && IsCancelled())
                     return Cancel(error);
-                const auto &primitive = Primitives_[index];
-                const auto &box = primitive.BoundingBox;
-                const auto &center = primitive.Centroid;
+                const Arvo::RayTracing::MetalScene::BuildPrimitive &primitive = Primitives_[index];
+                const Arvo::RayTracing::MetalScene::Bounds &box = primitive.BoundingBox;
+                const Arvo::RayTracing::MetalScene::Vec3 &center = primitive.Centroid;
                 input.push_back({{box.Minimum.X, box.Minimum.Y, box.Minimum.Z},
                                  {box.Maximum.X, box.Maximum.Y, box.Maximum.Z},
                                  {center.X, center.Y, center.Z},
@@ -474,8 +475,8 @@ class ScenePacker
             {
                 if (index % CancellationStride == 0 && IsCancelled())
                     return Cancel(error);
-                const auto &source = tree.Nodes[index];
-                auto &target = output.Nodes[index];
+                const Arvo::RayTracing::MetalBvh::Node &source = tree.Nodes[index];
+                Arvo::RayTracing::MetalScene::PackedAccelerationNode &target = output.Nodes[index];
                 target.MinX = source.MinX;
                 target.MinY = source.MinY;
                 target.MinZ = source.MinZ;
@@ -497,6 +498,21 @@ class ScenePacker
     }
 
   private:
+    template <typename T>
+    bool Append(std::vector<T>& destination, const std::vector<T>& source, std::string& error) const
+    {
+        constexpr size_t CopyChunk = CancellationStride;
+        destination.reserve(destination.size() + source.size());
+        for (size_t begin = 0; begin < source.size(); begin += CopyChunk)
+        {
+            if (IsCancelled())
+                return Cancel(error);
+            const size_t end = std::min(begin + CopyChunk, source.size());
+            destination.insert(destination.end(), source.begin() + begin, source.begin() + end);
+        }
+        return true;
+    }
+
     [[nodiscard]] bool IsCancelled() const { return Cancellation_ && Cancellation_(); }
 
     bool Cancel(std::string &error) const
@@ -568,7 +584,7 @@ bool Pack(const Scene &scene, AccelerationOptions acceleration, const Detail::Ca
     if (!ValidateAcceleration(acceleration, error) || !MetalInstances::Validate(scene, error) ||
         !ValidateGeometry(scene, scene.Materials.size(), error))
         return false;
-    for (const auto &geometry : scene.Geometries)
+    for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
         if (!ValidateGeometry(*geometry, scene.Materials.size(), error))
             return false;
     PackedScene pending;

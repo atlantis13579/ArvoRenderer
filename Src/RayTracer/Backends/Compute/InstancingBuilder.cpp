@@ -145,14 +145,14 @@ class Builder
         {
             Box bounds;
             size_t visited = 0;
-            for (const auto &triangle : object.Triangles)
+            for (const Arvo::RayTracing::Triangle &triangle : object.Triangles)
             {
                 if (visited++ % CancellationStride == 0 && Stop())
                     return false;
                 for (Float3 p : {triangle.Position0, triangle.Position1, triangle.Position2})
                     bounds.Add(Point{p.X, p.Y, p.Z});
             }
-            for (const auto &sphere : object.Spheres)
+            for (const Arvo::RayTracing::Sphere &sphere : object.Spheres)
             {
                 if (visited++ % CancellationStride == 0 && Stop())
                     return false;
@@ -178,7 +178,7 @@ class Builder
             Error = "Compute instance has an invalid affine inverse.";
             return false;
         }
-        const auto &rest = LocalBounds[found->second];
+        const Arvo::RayTracing::ComputeInstances::Box &rest = LocalBounds[found->second];
         Box local;
         if (!SweptBounds(transform.Motion, rest.Min, rest.Max, local.Min, local.Max))
         {
@@ -240,11 +240,18 @@ class Builder
         }
         double cost = INFINITY;
         uint32_t splitAxis = 0, splitBin = 0;
-        const auto binOf = [&](const Item &item, uint32_t axis) {
-            const double fraction =
-                (item.Center[axis] - centers.Min[axis]) / (centers.Max[axis] - centers.Min[axis]);
-            return std::min(uint32_t(fraction * BinCount), BinCount - 1);
+        struct BinOfCallable
+        {
+            Box& centers;
+
+            unsigned int operator()(const Item &item, uint32_t axis) const
+            {
+                const double fraction =
+                    (item.Center[axis] - centers.Min[axis]) / (centers.Max[axis] - centers.Min[axis]);
+                return std::min(uint32_t(fraction * BinCount), BinCount - 1);
+            }
         };
+        const BinOfCallable binOf{centers};
         for (uint32_t axis = 0; axis < Dimensions; ++axis)
         {
             if (centers.Min[axis] == centers.Max[axis])
@@ -254,7 +261,7 @@ class Builder
             {
                 if (i % CancellationStride == 0 && Stop())
                     return false;
-                auto &bin = bins[binOf(Items[i], axis)];
+                Arvo::RayTracing::ComputeInstances::Bin &bin = bins[binOf(Items[i], axis)];
                 ++bin.Count;
                 bin.Bounds.Add(Items[i].Bounds);
             }
@@ -318,9 +325,9 @@ class Builder
         if (Stop() || !Validate(scene, Error) || !Append(scene, {}, 0))
             return false;
         uint64_t first = PrimitiveCount(scene);
-        for (const auto &instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
         {
-            const auto &object = *scene.Geometries[instance.GeometryIndex];
+            const Arvo::RayTracing::SceneGeometry &object = *scene.Geometries[instance.GeometryIndex];
             if (!Append(object, instance, uint32_t(first)))
                 return false;
             first += PrimitiveCount(object);
@@ -346,14 +353,14 @@ bool Validate(const Scene &scene, std::string &error)
         error = "Compute instance counts exceed the native index layout.";
         return false;
     }
-    for (const auto &object : scene.Geometries)
+    for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& object : scene.Geometries)
         if (!object || PrimitiveCount(*object) > LocalPrimitiveLimit)
         {
             error = "Compute instance geometry is null or exceeds local indexing.";
             return false;
         }
     uint64_t count = PrimitiveCount(scene);
-    for (const auto &instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
     {
         if (!ValidateRigidMotion(instance.Motion, error))
             return false;

@@ -40,6 +40,7 @@ void IncrementCounter(thread uint2& value)
         ++value.y;
 }
 #include "TraversalTypes.metal"
+#include "SurfaceTextures.metal"
 #include "Triangle.metal"
 #include "Sphere.metal"
 #include "Bvh.metal"
@@ -176,8 +177,10 @@ float VcmAnisotropy(VcmScene scene, uint material)
 }
 uint VcmSegmentInterior(VcmScene scene, VcmWalkVertex source, VcmWalkVertex target)
 {
-    if (source.Kind == VcmVolumeVertex) return source.Material;
-    if (target.Kind == VcmVolumeVertex) return target.Material;
+    if (source.Kind == VcmVolumeVertex)
+        return source.Material;
+    if (target.Kind == VcmVolumeVertex)
+        return target.Material;
     if (source.Kind == VcmEmitterVertex && source.Reserved != VcmInvalidIndex &&
         VcmMeanFreePath(scene, source.Reserved) > 0)
         return source.Reserved;
@@ -196,25 +199,30 @@ uint VcmSegmentInterior(VcmScene scene, VcmWalkVertex source, VcmWalkVertex targ
 VcmNumber VcmSegmentTransmittance(VcmScene scene, VcmWalkVertex source, VcmWalkVertex target)
 {
     const uint material = VcmSegmentInterior(scene, source, target);
-    if (material == VcmInvalidIndex) return VcmOne();
+    if (material == VcmInvalidIndex)
+        return VcmOne();
     const float optical = CameraLength(float3(target.Position) - float3(source.Position)) /
         VcmMeanFreePath(scene, material);
-    if (!(optical >= 0) || !VcmFiniteScalar(optical)) return VcmZero();
+    if (!(optical >= 0) || !VcmFiniteScalar(optical))
+        return VcmZero();
     const float binary = -optical * 1.44269504088896340736f;
-    if (binary < -float(VcmDensityExponentLimit)) return VcmZero();
+    if (binary < -float(VcmDensityExponentLimit))
+        return VcmZero();
     const int exponent = int(floor(binary));
     return WideMath::Shift(WideMath::FromFloat(exp2(binary - float(exponent))), exponent);
 }
 VcmNumber VcmEdgeArrival(VcmScene scene, VcmNumber angular, VcmWalkVertex source, VcmWalkVertex target)
 {
-    if (!VcmUsableDensity(angular)) return VcmZero();
+    if (!VcmUsableDensity(angular))
+        return VcmZero();
     const float3 edge = float3(target.Position) - float3(source.Position);
     VcmNumber density = VcmZero();
     if (target.Kind == VcmVolumeVertex)
     {
         const VcmWideVector displacement = VcmDecodeVector(edge);
         const VcmNumber squared = VcmDot(displacement, displacement);
-        if (!VcmPositive(squared)) return VcmZero();
+        if (!VcmPositive(squared))
+            return VcmZero();
         density = WideMath::Divide(angular, squared);
     }
     else
@@ -298,10 +306,8 @@ float3 VcmTextureColor(VcmScene scene, HitData hit)
             int x = int(floor(point.x)) + int(column), y = int(floor(point.y)) + int(row);
             uint wrappedX = x < 0 ? texture.Width - 1 : uint(x) % texture.Width;
             uint wrappedY = y < 0 ? texture.Height - 1 : uint(y) % texture.Height;
-            uint encoded = scene.Texels[texture.OffsetTexels + wrappedY * texture.Width + wrappedX];
-            float3 color = float3(VcmLinearChannel(encoded & ChannelMask),
-                                  VcmLinearChannel((encoded >> ChannelBits) & ChannelMask),
-                                  VcmLinearChannel((encoded >> (ChannelBits * 2)) & ChannelMask));
+            const float3 color = TextureReadReflectance(scene.Texels, texture.OffsetTexels +
+                (wrappedY * texture.Width + wrappedX) * TextureWordStride(texture.Format), texture.Format);
             result += color * ((column ? fraction.x : 1 - fraction.x) * (row ? fraction.y : 1 - fraction.y));
         }
     return result * hit.Color;
@@ -397,10 +403,12 @@ SurfaceBsdf VcmScatteringFrame(VcmScene scene, VcmWalkVertex vertexData, float3 
     hit.Normal = dot(float3(vertexData.Normal), view) >= 0 ? float3(vertexData.Normal) : -float3(vertexData.Normal);
     hit.GeometricNormal = float3(vertexData.Geometry);
     hit.FrontFace = dot(hit.GeometricNormal, view) > 0;
+    hit.TexCoord = vertexData.TexCoord;
+    hit.HasTexCoord = vertexData.HasTexCoord;
     PackedMaterial material = scene.Materials[vertexData.Material];
     if (material.Model == MaterialLegacy)
         material.Model = MaterialDiffuse;
-    return MakeSurfaceBsdf(material, hit, view, float3(vertexData.Color), scene.Controls->TransportFlags, mode);
+    return MakeSurfaceBsdf(scene.Geometry.Object.Surface, material, hit, view, float3(vertexData.Color), scene.Controls->TransportFlags, mode);
 }
 SurfaceSample VcmScatter(VcmScene scene, VcmWalkVertex vertexData, uint mode, float2 direction, float branch)
 {
@@ -631,7 +639,7 @@ void VcmGenerateWalk(VcmScene scene, VcmWalkDispatch dispatch, uint lane, uint m
     }
     else
     {
-        EmitterEndpoint source = SampleEmitterEndpoint(
+        EmitterEndpoint source = SampleEmitterEndpoint(scene.Geometry.Object.Surface,
             scene.Sources, c.SourceCount, VcmDomain(scene), Sample2D(samples, VcmSourceDomain).x,
             Sample2D(samples, VcmPositionDomain), Sample2D(samples, VcmDirectionDomain));
         if ((source.Emission.Flags & EmissionValid) == 0)
@@ -799,18 +807,20 @@ VcmSourceMeasure VcmEvaluateSource(VcmScene scene, VcmWalkVertex vertexData, flo
         // An authored emissive proxy outside its analytic support has no light
         // sampling strategy. It can still be evaluated as a material hit.
         if (vertexData.Material < scene.Controls->MaterialCount)
-            measure.Value = VcmDecodeVector(scene.Materials[vertexData.Material].Emission.xyz);
+            measure.Value = VcmDecodeVector(SurfaceEmissionValue(scene.Geometry.Object.Surface, scene.Materials[vertexData.Material],
+                vertexData.TexCoord, vertexData.HasTexCoord));
         return measure;
     }
     PackedEmitter source = scene.Sources[vertexData.Source];
     EmitterEndpointDensity pdf =
-        EmitterEndpointPdf(scene.Sources, scene.Controls->SourceCount, VcmDomain(scene), vertexData.Source,
+        EmitterEndpointPdf(ReadEnvironmentMap(scene.Textures, scene.Texels, scene.Controls->TextureCount), scene.Sources, scene.Controls->SourceCount, VcmDomain(scene), vertexData.Source,
                            float3(vertexData.Geometry), outgoing);
     measure.Position = VcmDensityFromFloat((pdf.Flags & EmissionDeltaPosition) ? 1 : pdf.Position);
     measure.Direction = VcmDensityFromFloat((pdf.Flags & EmissionDeltaDirection) ? 1 : pdf.Direction);
     measure.Selection = VcmDensityFromFloat(pdf.SelectionProbability);
     measure.Flags = pdf.Flags;
-    measure.Value = VcmDecodeVector(float3(source.Strength));
+    measure.Value = VcmDecodeVector(IsSurfaceEmitter(source) ?
+        EmitterHitValue(scene.Geometry.Object.Surface, source, vertexData.TexCoord, vertexData.HasTexCoord) : float3(source.Strength));
     if (source.Kind == PackedEmitterRectangle)
     {
         if (dot(float3(source.Direction), outgoing) <= 0)
@@ -823,11 +833,13 @@ VcmSourceMeasure VcmEvaluateSource(VcmScene scene, VcmWalkVertex vertexData, flo
         // A visible environment has an angular measure even in an empty scene,
         // where no positive launch disk exists for light-path generation.
         measure.Flags = EmissionValid | EmissionInfinite;
-        measure.Direction = VcmDensityFromFloat(
-            EmissionGradientPdf(EmissionGradientWeights(EndpointAnalytic(source)), -outgoing.y));
-        float blend = clamp((1 - outgoing.y) / 2, 0.0f, 1.0f);
-        measure.Value = VcmDecodeVector(float3(source.BackgroundBottom) * (1 - blend) +
-                                        float3(source.BackgroundTop) * blend);
+        EnvironmentMapData environment = ReadEnvironmentMap(scene.Textures, scene.Texels, scene.Controls->TextureCount);
+        float directionPdf = HasEnvironmentMap(environment)
+            ? EnvironmentMapPdf(environment, -outgoing)
+            : EmissionGradientPdf(EmissionGradientWeights(EndpointAnalytic(source, environment)), -outgoing.y);
+        measure.Direction = VcmDensityFromFloat(directionPdf);
+        measure.Value = VcmDecodeVector(EnvironmentRadiance(environment, float3(source.BackgroundBottom),
+                                                             float3(source.BackgroundTop), -outgoing));
     }
     return measure;
 }
@@ -1083,8 +1095,10 @@ VcmContribution VcmCouple(VcmScene scene, device const VcmWalkVertex* vertices, 
                 WideMath::Multiply(source.Selection, infinite ? source.Direction : source.Position);
             if (!VcmPositive(proposal))
                 return result;
-            value =
-                VcmMultiplyColor(value, VcmScaleColor(source.Value, WideMath::Divide(VcmOne(), proposal)));
+            VcmWideVector weightedSource = IsSurfaceEmitter(scene.Sources[lightEnd.Source])
+                ? lightEnd.Throughput
+                : VcmScaleColor(source.Value, WideMath::Divide(VcmOne(), proposal));
+            value = VcmMultiplyColor(value, weightedSource);
             if (!infinite && (source.Flags & EmissionDeltaPosition) == 0)
                 geometry =
                     WideMath::Multiply(geometry, VcmAbsoluteDot(float3(lightEnd.Geometry), path.Bridge));
@@ -1133,7 +1147,8 @@ kernel void ArvoVcmCameraWalks(
     uint lane [[thread_position_in_grid]])
 {
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
-                        controls.Acceleration},
+                        controls.Acceleration, 0,
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
                        instances,
                        instanceNodes,
                        errors,
@@ -1158,7 +1173,8 @@ kernel void ArvoVcmLightWalks(
     uint lane [[thread_position_in_grid]])
 {
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
-                        controls.Acceleration},
+                        controls.Acceleration, 0,
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
                        instances,
                        instanceNodes,
                        errors,
@@ -1205,7 +1221,8 @@ kernel void ArvoVcmEvaluateCouplings(
     if (lane >= coupling.QueryCount)
         return;
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
-                        controls.Acceleration},
+                        controls.Acceleration, 0,
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
                        instances,
                        instanceNodes,
                        errors,
@@ -1747,7 +1764,8 @@ kernel void ArvoVcmCameraFrame(
         return;
     }
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
-                        controls.Acceleration},
+                        controls.Acceleration, 0,
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
                        instances,
                        instanceNodes,
                        errors,
@@ -1797,7 +1815,8 @@ kernel void ArvoVcmProjectLightPaths(
     uint identity = slot / f.SlotsPerLight, vertexData = slot % f.SlotsPerLight + 1;
     VcmWalk light = paths[f.LightBegin + identity];
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
-                        controls.Acceleration},
+                        controls.Acceleration, 0,
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
                        instances,
                        instanceNodes,
                        errors,

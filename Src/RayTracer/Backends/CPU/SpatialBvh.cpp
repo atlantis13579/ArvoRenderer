@@ -102,14 +102,15 @@ bool Overlaps(const Box &bounds, const Ray &ray, float closest)
 struct SpatialBvh::Impl
 {
     const SceneGeometry &SceneData;
+    const Scene& Appearance;
     CancellationProbe Cancellation;
     bool Cancelled = false;
     std::vector<Node> Nodes;
     std::vector<uint32_t> PrimitiveIndices;
     uint64_t ReferenceLimit = 0, ReservedReferences = 0, ReservedNodes = 1, Splits = 0;
 
-    Impl(const SceneGeometry &scene, CancellationProbe cancellation)
-        : SceneData(scene), Cancellation(std::move(cancellation))
+    Impl(const SceneGeometry &scene, const Scene& appearance, CancellationProbe cancellation)
+        : SceneData(scene), Appearance(appearance), Cancellation(std::move(cancellation))
     {
         const uint64_t count = uint64_t(scene.Triangles.size()) + scene.Spheres.size();
         if (count >= InvalidRayPrimitiveIndex)
@@ -120,7 +121,7 @@ struct SpatialBvh::Impl
         ReservedReferences = count;
         std::vector<Reference> references;
         references.reserve(static_cast<size_t>(count));
-        for (const auto &triangle : scene.Triangles)
+        for (const Arvo::RayTracing::Triangle &triangle : scene.Triangles)
         {
             if (references.size() % CancellationPeriod == 0 && Stop())
                 return;
@@ -130,7 +131,7 @@ struct SpatialBvh::Impl
             bounds.Include(triangle.Position2);
             references.push_back({bounds, static_cast<uint32_t>(references.size())});
         }
-        for (const auto &sphere : scene.Spheres)
+        for (const Arvo::RayTracing::Sphere &sphere : scene.Spheres)
         {
             if (references.size() % CancellationPeriod == 0 && Stop())
                 return;
@@ -224,7 +225,7 @@ struct SpatialBvh::Impl
                     {
                         if (i % CancellationPeriod == 0 && Stop())
                             return;
-                        const auto &box = references[i].Bounds;
+                        const Arvo::RayTracing::Cpu::Box &box = references[i].Bounds;
                         if (!spatial)
                         {
                             if (box.Center(axis) < plane)
@@ -283,7 +284,7 @@ struct SpatialBvh::Impl
         {
             if (i % CancellationPeriod == 0 && Stop())
                 return;
-            const auto &ref = references[i];
+            const Arvo::RayTracing::Cpu::Reference &ref = references[i];
             if (!best.Spatial)
             {
                 (ref.Bounds.Center(best.Axis) < best.Plane ? left : right).push_back(ref);
@@ -327,8 +328,8 @@ struct SpatialBvh::Impl
                 const uint32_t primitive = PrimitiveIndices[node.FirstOrEscape + offset];
                 const bool accepted =
                     primitive < SceneData.Triangles.size()
-                        ? IntersectTriangle(SceneData.Triangles[primitive], primitive, ray, hit)
-                        : IntersectSphere(SceneData.Spheres[primitive - SceneData.Triangles.size()],
+                        ? IntersectTriangle(Appearance, SceneData.Triangles[primitive], primitive, ray, hit)
+                        : IntersectSphere(Appearance, SceneData.Spheres[primitive - SceneData.Triangles.size()],
                                           primitive, ray, hit);
                 if (accepted)
                 {
@@ -343,8 +344,8 @@ struct SpatialBvh::Impl
     }
 };
 
-SpatialBvh::SpatialBvh(const SceneGeometry &scene, CancellationProbe cancellation)
-    : Implementation(std::make_unique<Impl>(scene, std::move(cancellation)))
+SpatialBvh::SpatialBvh(const SceneGeometry &scene, const Scene& appearance, CancellationProbe cancellation)
+    : Implementation(std::make_unique<Impl>(scene, appearance, std::move(cancellation)))
 {
 }
 SpatialBvh::~SpatialBvh() = default;

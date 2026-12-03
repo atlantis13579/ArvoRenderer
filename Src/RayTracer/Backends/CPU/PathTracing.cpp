@@ -4,6 +4,7 @@
 #include "RayTracer/Backends/CPU/VolumeLighting.h"
 #include "RayTracer/Backends/CPU/SpectralTransport.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
+#include "RayTracer/Backends/CPU/InteriorAbsorption.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,21 +46,25 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
     float etaScale = 1.0f;
     for (uint32_t bounce = 0; bounce <= settings.MaxReflectionBounces; ++bounce)
     {
-        if (cancellation && cancellation()) break;
+        if (cancellation && cancellation())
+            break;
         SurfaceHit hit;
         uint64_t primitiveTests = 0;
         const bool found = accelerator.IntersectAtTime(ray, hit, primitiveTests, samples.SceneTime);
         statistics.PrimitiveTests.fetch_add(primitiveTests, std::memory_order_relaxed);
         // A primary back face also identifies a camera starting inside a solid.
         // Scene validation guarantees closed, outward, nonoverlapping interiors.
-        if (bounce == 0 && found && !hit.FrontFace && scene.Materials[hit.MaterialIndex].SubsurfaceMeanFreePath > 0)
+        if (bounce == 0 && found && !hit.FrontFace && HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
             interiorMaterial = hit.MaterialIndex;
         Material interior;
         MediumOptions medium = exteriorMedium;
         if (interiorMaterial != InvalidRayPrimitiveIndex)
         {
             interior = spectral.EvaluateMaterial(scene.Materials[interiorMaterial], interiorMaterial);
-            medium = InteriorMedium(interior);
+            if (interior.SubsurfaceMeanFreePath > 0)
+            {
+                medium = InteriorMedium(interior);
+            }
         }
         if (medium.Enabled)
         {
@@ -68,27 +73,31 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
             Ray segment = ray;
             segment.MinDistance = 0; // Geometry self-intersection offsets do not remove medium length.
             MediumSegmentSample flight;
-            const auto flightVariates = Sample2D(samples, domain ^ FreeFlightScramble);
+            const Arvo::RayTracing::Float2 flightVariates = Sample2D(samples, domain ^ FreeFlightScramble);
             if (interior.SubsurfaceMeanFreePath > 0)
             {
-                const auto event = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
+                const Arvo::RayTracing::Cpu::SubsurfaceFlight event = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
                     interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction,
                     found ? hit.Distance : ray.MaxDistance, flightVariates.X);
                 flight = {event.Weight, event.Distance, event.Scattered};
             }
-            else flight = SampleMedium(medium, segment, found ? hit.Distance : ray.MaxDistance, flightVariates);
+            else
+                flight = SampleMedium(medium, segment, found ? hit.Distance : ray.MaxDistance, flightVariates);
             throughput = Multiply(throughput, flight.Weight);
-            if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0) break;
+            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, flight.Distance));
+            if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
+                break;
             if (flight.Scattered)
             {
                 const Float3 position = ray.Origin + ray.Direction * flight.Distance;
                 radiance = radiance + Multiply(throughput, VolumeDirectLighting(scene, accelerator, position,
                     ray.Direction, settings, statistics, cancellation, samples, bounce, &spectral, &medium));
-                if (bounce == settings.MaxReflectionBounces) break;
+                if (bounce == settings.MaxReflectionBounces)
+                    break;
                 Float3 direction;
                 if (interior.SubsurfaceMeanFreePath > 0)
                 {
-                    const auto phase = SampleSubsurfaceDirection(ray.Direction, medium.Anisotropy,
+                    const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, medium.Anisotropy,
                         Sample2D(samples, domain ^ PhaseScramble), settings.Transport.ImportanceSampling);
                     direction = phase.Direction; throughput = throughput * phase.Weight;
                 }
@@ -102,7 +111,8 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
                 if (settings.Transport.RussianRoulette && bounce + 1 >= settings.Transport.RouletteStartDepth)
                 {
                     const float survival = RouletteProbability(throughput * etaScale);
-                    if (Sample2D(samples, domain ^ RouletteScramble).X >= survival) break;
+                    if (Sample2D(samples, domain ^ RouletteScramble).X >= survival)
+                        break;
                     throughput = throughput / survival;
                 }
                 ray = {position, direction, RayEpsilon, MaximumRayDistance};
@@ -111,30 +121,42 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
                 continue;
             }
         }
+        else if (interiorMaterial != InvalidRayPrimitiveIndex)
+        {
+            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption,
+                found ? hit.Distance : ray.MaxDistance));
+        }
         if (!found)
         {
-            radiance = radiance + Multiply(throughput, spectral.Environment(scene, ray));
+            if (includeRegisteredEmission || !scene.Environment.Image.IsValid())
+            {
+                radiance = radiance + Multiply(throughput, spectral.Environment(scene, ray));
+            }
             break;
         }
 
-        const Material material = spectral.EvaluateMaterial(scene.Materials[hit.MaterialIndex], hit.MaterialIndex);
+        const Material material = spectral.EvaluateSurfaceMaterial(scene, hit);
         const Float3 surface = spectral.Surface(scene, hit, material.DiffuseTextureIndex);
         const Float3 diffuse = Multiply(surface, material.Albedo);
         const Float3 position = ray.Origin + ray.Direction * hit.Distance;
         if (material.Model != MaterialModel::Legacy)
         {
-            const SurfaceBsdf bsdf(material, hit, -ray.Direction, surface);
+            const SurfaceBsdf bsdf(scene, material, hit, -ray.Direction, surface);
             const Float3 emission = includeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
             radiance = radiance + Multiply(throughput, emission
                 + PhysicalDirectLighting(scene, accelerator, position, bsdf, settings,
-                    statistics, cancellation, samples, bounce, &spectral, interior.SubsurfaceMeanFreePath));
-            if (bounce == settings.MaxReflectionBounces) break;
+                    statistics, cancellation, samples, bounce, &spectral, interior.SubsurfaceMeanFreePath,
+                    interior.InteriorAbsorption));
+            if (bounce == settings.MaxReflectionBounces)
+                break;
             const uint32_t dimension = (bounce + 1u) * BounceSeedMultiplier;
             const SurfaceSample sample = bsdf.Sample(Sample2D(samples, dimension),
                 Sample2D(samples, dimension ^ LobeSelectionScramble).X, settings.Transport.ImportanceSampling);
-            if (sample.Event == ScatteringNone || sample.Pdf <= 0) break;
+            if (sample.Event == ScatteringNone || sample.Pdf <= 0)
+                break;
             throughput = Multiply(throughput, sample.Weight);
-            if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0) break;
+            if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
+                break;
             etaScale *= sample.RelativeIndex * sample.RelativeIndex;
             if (settings.Transport.RussianRoulette && bounce + 1u >= settings.Transport.RouletteStartDepth)
             {
@@ -142,14 +164,15 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
                 // factor only for roulette decisions.
                 // The actual throughput retains it, and opposite boundaries cancel.
                 const float survival = RouletteProbability(throughput * etaScale);
-                if (Sample2D(samples, dimension ^ RouletteScramble).X >= survival) break;
+                if (Sample2D(samples, dimension ^ RouletteScramble).X >= survival)
+                    break;
                 throughput = throughput / survival;
             }
             ray.Origin = bsdf.Offset(position, sample.Direction);
             ray.Direction = sample.Direction;
             ray.MinDistance = RayEpsilon;
             ray.MaxDistance = MaximumRayDistance;
-            if (material.SubsurfaceMeanFreePath > 0 && (sample.Event & ScatteringTransmission) != 0)
+            if (HasMaterialInterior(material) && (sample.Event & ScatteringTransmission) != 0)
                 interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex;
             // PhysicalDirectLighting includes discrete BSDF-to-emitter samples.
             includeRegisteredEmission = false;
@@ -162,7 +185,8 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
         const Float3 emission = includeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
         radiance = radiance + Multiply(throughput,
             emission + (direct - material.Emission) * (1.0f - reflectivity));
-        if (bounce == settings.MaxReflectionBounces) break;
+        if (bounce == settings.MaxReflectionBounces)
+            break;
 
         const uint32_t dimension = (bounce + 1u) * BounceSeedMultiplier;
         const bool mirrorSelected = Sample2D(samples, dimension ^ LobeSelectionScramble).X < reflectivity;
@@ -184,7 +208,8 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
         if (settings.Transport.RussianRoulette && bounce + 1u >= settings.Transport.RouletteStartDepth)
         {
             const float survival = RouletteProbability(throughput * etaScale);
-            if (Sample2D(samples, dimension ^ RouletteScramble).X >= survival) break;
+            if (Sample2D(samples, dimension ^ RouletteScramble).X >= survival)
+                break;
             throughput = throughput / survival;
         }
         ray.Origin = position + hit.Normal * RayEpsilon;

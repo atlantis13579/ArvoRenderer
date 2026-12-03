@@ -69,6 +69,8 @@ struct alignas(16) PathVertex
     float RelativeIndex;
     unsigned Reserved[2];
     Density Arrival, ReturnToPrevious;
+    float TexCoordX, TexCoordY;
+    unsigned HasTexCoord, TexturePadding;
 };
 struct alignas(16) Path
 {
@@ -134,8 +136,8 @@ struct alignas(16) PixelState
 static_assert(sizeof(Density) == 16 && sizeof(VertexPdf) == 48 && sizeof(Strategy) == 64);
 static_assert(offsetof(Strategy, LightSelection) == 32 && offsetof(Strategy, Enabled) == 48);
 static_assert(sizeof(Weights) == 592);
-static_assert(sizeof(PathVertex) == 160 && sizeof(Path) == 5712 && sizeof(WalkControls) == 48);
-static_assert(offsetof(PathVertex, Arrival) == 128 && offsetof(Path, LaunchDirection) == 5600);
+static_assert(sizeof(PathVertex) == 176 && sizeof(Path) == 6272 && sizeof(WalkControls) == 48);
+static_assert(offsetof(PathVertex, Arrival) == 128 && offsetof(Path, LaunchDirection) == 6160);
 static_assert(sizeof(CouplingControls) == 48 && sizeof(Contribution) == 32 && sizeof(CouplingQuery) == 32);
 static_assert(sizeof(FrameControls) == 48 && sizeof(IndexEntry) == 8 && sizeof(BucketRange) == 8 &&
               sizeof(PixelState) == 64);

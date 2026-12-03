@@ -1,3 +1,4 @@
+__device__ float4 SurfaceDataTexture(const FrameConstants& scene, unsigned index, float2 uv);
 // PBRT v4, "BSDF Representation": the shading frame defines f and its PDFs;
 // the geometric normal selects media and rejects inconsistent hemispheres.
 // https://pbr-book.org/4ed/Reflection_Models/BSDF_Representation
@@ -35,11 +36,18 @@ __device__ Vec3 SurfaceWorld(const PhysicalSurface& surface, float3 direction)
         Add(Add(Multiply(surface.Tangent, direction.x), Multiply(surface.Bitangent, direction.y)),
             Multiply(surface.Normal, direction.z)));
 }
-__device__ PhysicalSurface MakePhysicalSurface(const PackedMaterial& material, const Hit& hit, Vec3 view,
+__device__ PhysicalSurface MakePhysicalSurface(const FrameConstants& scene, const PackedMaterial& material, const Hit& hit, Vec3 view,
                                                Vec3 color, unsigned mode = ArvoCuda::TransportRadiance)
 {
     PhysicalSurface surface{};
     surface.Material = material;
+    if (hit.HasTexCoord && material.RoughnessTextureIndex < scene.TextureCount)
+    {
+        const float value = SurfaceDataTexture(scene, material.RoughnessTextureIndex,
+            make_float2(hit.TexCoordX, hit.TexCoordY)).x;
+        const float slope = material.Optical.X * fminf(1, fmaxf(0, value));
+        surface.Material.Optical.X = slope > 0 ? fmaxf(0.001f, slope) : 0;
+    }
     surface.Normal = hit.Normal;
     surface.Geometry = hit.GeometricNormal;
     surface.FrontFace = hit.FrontFace;
@@ -77,7 +85,8 @@ __device__ float SurfaceAdjoint(const PhysicalSurface& surface, Vec3 direction)
     // Importance transport needs Veach's shading-normal adjoint (1997, ch. 5).
     // Its cosine ratio changes energy only; forward/reverse PDFs still describe
     // the original proposal, including clipped null events and discrete masses.
-    if (surface.Mode == ArvoCuda::TransportRadiance) return 1;
+    if (surface.Mode == ArvoCuda::TransportRadiance)
+        return 1;
     const float denominator = surface.ViewGeometryCosine * fabsf(Dot(surface.Normal, direction));
     return denominator > 0 ? fabsf(surface.View.z * Dot(surface.Geometry, direction)) / denominator : 0;
 }
@@ -91,17 +100,17 @@ __device__ PhysicalEvaluation EvaluatePhysical(const PhysicalSurface& surface, V
     const float2 slope = make_float2(material.Optical.X, material.Optical.X);
     if (material.Model == DiffuseMaterial)
     {
-        const auto diffuse = ArvoCuda::EvaluateDiffuse(surface.View, local, 1, importance);
+        const ArvoCuda::BsdfEvaluation diffuse = ArvoCuda::EvaluateDiffuse(surface.View, local, 1, importance);
         return {Multiply(surface.Reflectance, diffuse.Value * SurfaceAdjoint(surface, direction)),
                 diffuse.Pdf, diffuse.ReversePdf};
     }
     if (material.Model == ConductorMaterial)
     {
-        const auto red = ArvoCuda::EvaluateConductor(surface.View, local, slope, material.ConductorIndex.X,
+        const ArvoCuda::BsdfEvaluation red = ArvoCuda::EvaluateConductor(surface.View, local, slope, material.ConductorIndex.X,
                                                      material.ConductorExtinction.X);
-        const auto green = ArvoCuda::EvaluateConductor(surface.View, local, slope, material.ConductorIndex.Y,
+        const ArvoCuda::BsdfEvaluation green = ArvoCuda::EvaluateConductor(surface.View, local, slope, material.ConductorIndex.Y,
                                                        material.ConductorExtinction.Y);
-        const auto blue = ArvoCuda::EvaluateConductor(surface.View, local, slope, material.ConductorIndex.Z,
+        const ArvoCuda::BsdfEvaluation blue = ArvoCuda::EvaluateConductor(surface.View, local, slope, material.ConductorIndex.Z,
                                                       material.ConductorExtinction.Z);
         const float pdf = !importance && !PhysicalDelta(surface) && local.z > 0 ? 1 / (2 * Pi) : red.Pdf;
         const float reversePdf = !importance && !PhysicalDelta(surface) && local.z > 0
@@ -110,7 +119,7 @@ __device__ PhysicalEvaluation EvaluatePhysical(const PhysicalSurface& surface, V
     }
     if (material.Model == DielectricMaterial)
     {
-        const auto glass =
+        const ArvoCuda::BsdfEvaluation glass =
             ArvoCuda::EvaluateDielectric(surface.View, local, slope, surface.IncidentIndex,
                                          surface.TransmittedIndex, surface.Mode);
         const float pdf = !importance && !PhysicalDelta(surface) && local.z != 0 ? 1 / (4 * Pi) : glass.Pdf;
@@ -134,7 +143,8 @@ __device__ PhysicalSample SamplePhysical(const PhysicalSurface& surface, float2 
         const float cosine = material.Model == DielectricMaterial ? 1 - 2 * variates.x : variates.x;
         // The exact proposal horizon has zero measure; do not let a world-frame
         // roundtrip turn it into a near-zero denominator in the adjoint.
-        if (cosine == 0) return {};
+        if (cosine == 0)
+            return {};
         const float sine = sqrtf(fmaxf(0, 1 - cosine * cosine));
         const float azimuth = 2 * Pi * variates.y;
         const Vec3 direction =

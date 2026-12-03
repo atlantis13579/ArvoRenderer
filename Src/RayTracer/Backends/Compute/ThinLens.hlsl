@@ -6,7 +6,8 @@
 static const uint LensSampleDimension = 0x4c454e53u; // "LENS", not a transport dimension.
 void ApplyThinLens(inout RayData ray, float2 sample)
 {
-    if (LensRadius == 0) return;
+    if (LensRadius == 0)
+        return;
     float2 square = 2 * sample - 1;
     float2 disk = float2(0, 0);
     if (any(square != 0))

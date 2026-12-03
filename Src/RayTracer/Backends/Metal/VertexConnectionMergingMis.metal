@@ -163,7 +163,8 @@ VcmNumber VcmDiskArea(VcmNumber radius)
 }
 VcmNumber VcmSphereVolume(VcmNumber radius)
 {
-    if (!VcmUsableDensity(radius)) return VcmZero();
+    if (!VcmUsableDensity(radius))
+        return VcmZero();
     const float PiHigh = 3.14159265358979323846f;
     const float PiResidual = -8.7422780003724856617e-8f;
     const VcmNumber pi = WideMath::Normalize(PiHigh, PiResidual, 0);

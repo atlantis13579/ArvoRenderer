@@ -11,6 +11,11 @@ namespace RayTracing
 {
     namespace
     {
+        bool IsFiniteVector(const Float3& value)
+        {
+            return std::isfinite(value.X) && std::isfinite(value.Y) && std::isfinite(value.Z);
+        }
+
         RenderResult FailedResult(const std::string& error)
         {
             RenderResult result;
@@ -32,13 +37,9 @@ namespace RayTracing
             error = "A native ray-query batch may contain at most 1048576 rays.";
             return false;
         }
-        const auto finite = [](const Float3& value)
-        {
-            return std::isfinite(value.X) && std::isfinite(value.Y) && std::isfinite(value.Z);
-        };
         for (const Ray& ray : rays)
         {
-            if (!finite(ray.Origin) || !finite(ray.Direction)
+            if (!IsFiniteVector(ray.Origin) || !IsFiniteVector(ray.Direction)
                 || (ray.Direction.X == 0 && ray.Direction.Y == 0 && ray.Direction.Z == 0)
                 || !std::isfinite(ray.MinDistance) || !std::isfinite(ray.MaxDistance)
                 || ray.MinDistance < 0 || ray.MaxDistance < ray.MinDistance)
@@ -61,7 +62,8 @@ namespace RayTracing
     Float3 Normalize(const Float3& value)
     {
         const float lengthSquared = Dot(value, value);
-        if (lengthSquared <= 1.0e-20f) return Float3();
+        if (lengthSquared <= 1.0e-20f)
+            return Float3();
         return value / std::sqrt(lengthSquared);
     }
 
@@ -78,7 +80,8 @@ namespace RayTracing
 
     const uint8_t* Image::GetPixel(uint32_t x, uint32_t y) const
     {
-        if (x >= m_Width || y >= m_Height) return nullptr;
+        if (x >= m_Width || y >= m_Height)
+            return nullptr;
         return &m_Pixels[(static_cast<size_t>(y) * m_Width + x) * 4];
     }
 
@@ -86,13 +89,15 @@ namespace RayTracing
     {
         if (IsEmpty())
         {
-            if (error) *error = "Cannot save an empty image.";
+            if (error)
+                *error = "Cannot save an empty image.";
             return false;
         }
         std::ofstream stream(path, std::ios::binary);
         if (!stream)
         {
-            if (error) *error = "Could not open the output path.";
+            if (error)
+                *error = "Could not open the output path.";
             return false;
         }
         stream << "P6\n" << m_Width << ' ' << m_Height << "\n255\n";
@@ -106,7 +111,8 @@ namespace RayTracing
         }
         if (!stream)
         {
-            if (error) *error = "Writing the image failed.";
+            if (error)
+                *error = "Writing the image failed.";
             return false;
         }
         return true;
@@ -129,7 +135,8 @@ namespace RayTracing
 
     void CancellationSource::Cancel() const
     {
-        if (m_State) m_State->store(true, std::memory_order_relaxed);
+        if (m_State)
+            m_State->store(true, std::memory_order_relaxed);
     }
 
     bool CancellationSource::IsCancellationRequested() const
@@ -177,7 +184,8 @@ namespace RayTracing
 
     void RenderJob::Wait() const
     {
-        if (m_Future.valid()) m_Future.wait();
+        if (m_Future.valid())
+            m_Future.wait();
     }
 
     RenderResult RenderJob::GetResult()

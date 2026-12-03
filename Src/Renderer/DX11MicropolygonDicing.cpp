@@ -34,7 +34,7 @@ struct DX11MicropolygonDicer::Impl
         if (Shader)
             return true;
         ComPtr<ID3DBlob> bytecode, diagnostics;
-        const auto status = D3DCompile(
+        const HRESULT status = D3DCompile(
             DX11MicropolygonSource, sizeof(DX11MicropolygonSource) - 1, "DX11MicropolygonDicing.hlsl",
             nullptr, nullptr, "DicePreview", "cs_5_0",
             D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
@@ -52,16 +52,16 @@ struct DX11MicropolygonDicer::Impl
     }
     bool Wait(ID3D11Query* query, const RayTracing::CancellationToken& cancellation, std::string& error)
     {
-        constexpr auto PollInterval = std::chrono::milliseconds(1),
+        constexpr std::chrono::milliseconds PollInterval = std::chrono::milliseconds(1),
                        BatchDeadline = std::chrono::milliseconds(30000);
-        const auto deadline = std::chrono::steady_clock::now() + BatchDeadline;
+        const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + BatchDeadline;
         Context->End(query);
         Context->Flush();
         for (;;)
         {
             if (cancellation.IsCancellationRequested())
                 return false;
-            const auto status = Context->GetData(query, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            const HRESULT status = Context->GetData(query, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
             if (status == S_OK)
                 return true;
             if (FAILED(status))
@@ -200,8 +200,16 @@ RayTracing::MicropolygonResult DX11MicropolygonDicer::Prepare(const RayTracing::
                                                               const RayTracing::CancellationToken& token)
 {
     return RayTracing::Detail::PrepareMicropolygons(
-        scene, camera, settings, [&] { return token.IsCancellationRequested(); },
-        [&](const auto& controls, const auto& patches, const auto& ranges, auto& words, auto& error) {
+        scene, camera, settings,
+        [&]
+        {
+            return token.IsCancellationRequested();
+        },
+        [&](const ::Arvo::RayTracing::MicropolygonData::Controls& controls,
+            const std::vector<::Arvo::RayTracing::MicropolygonData::Patch>& patches,
+            const std::vector<::Arvo::RayTracing::MicropolygonData::Range>& ranges, std::vector<uint32_t>& words,
+            std::string& error)
+        {
             return Impl_->Pass(controls, patches, ranges, words, token, error);
         });
 }

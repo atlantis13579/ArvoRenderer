@@ -100,25 +100,27 @@ bool InteriorOverlap(const Bounds& region, const Bounds& primitive)
     }
     return true;
 }
+std::pair<double, double> ProjectionInterval(const std::vector<Point>& points, const Point& axis)
+{
+    std::pair<double, double> range{INFINITY, -INFINITY};
+    for (const Point& point : points)
+    {
+        const double distance = point[0] * axis[0] + point[1] * axis[1] + point[2] * axis[2];
+        range.first = std::min(range.first, distance);
+        range.second = std::max(range.second, distance);
+    }
+    return range;
+}
 bool Separated(Point axis, const Region& region, const Primitive& primitive)
 {
     const double square = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
     if (!(square > std::numeric_limits<double>::min()))
         return false;
     const double inverseLength = 1 / std::sqrt(square);
-    for (auto& value : axis)
+    for (double& value : axis)
         value *= inverseLength;
-    const auto interval = [&](const auto& points) {
-        std::pair<double, double> range{INFINITY, -INFINITY};
-        for (const auto& point : points)
-        {
-            const double distance = point[0] * axis[0] + point[1] * axis[1] + point[2] * axis[2];
-            range.first = std::min(range.first, distance);
-            range.second = std::max(range.second, distance);
-        }
-        return range;
-    };
-    const auto a = interval(region.Vertices), b = interval(primitive.Vertices);
+    const std::pair<double, double> a = ProjectionInterval(region.Vertices, axis);
+    const std::pair<double, double> b = ProjectionInterval(primitive.Vertices, axis);
     const double scale =
         std::max({1.0, std::abs(a.first), std::abs(a.second), std::abs(b.first), std::abs(b.second)});
     const double tolerance = BoundaryClearance(scale);
@@ -131,14 +133,14 @@ bool PotentialInteriorOverlap(const Region& region, const Primitive& primitive)
     // A separating-axis certificate avoids rejecting the two rotated Cornell
     // boxes merely because their world AABBs overlap. Nonconvex shapes and
     // affine spheres retain conservative convex bounds, never false admission.
-    for (const auto& normal : region.Normals)
+    for (const Point& normal : region.Normals)
         if (Separated(normal, region, primitive))
             return false;
-    for (const auto& normal : primitive.Normals)
+    for (const Point& normal : primitive.Normals)
         if (Separated(normal, region, primitive))
             return false;
-    for (const auto& edge : region.Edges)
-        for (const auto& other : primitive.Edges)
+    for (const Point& edge : region.Edges)
+        for (const Point& other : primitive.Edges)
             if (Separated(CrossProduct(edge, other), region, primitive))
                 return false;
     return true;
@@ -147,7 +149,7 @@ void AddPrimitive(Primitive primitive, std::vector<Primitive>& primitives, std::
 {
     if (primitive.Region != NoRegion)
     {
-        auto& region = regions[primitive.Region];
+        Arvo::RayTracing::Region& region = regions[primitive.Region];
         region.Box.Add(primitive.Box.Low);
         region.Box.Add(primitive.Box.High);
         region.Vertices.insert(region.Vertices.end(), primitive.Vertices.begin(), primitive.Vertices.end());
@@ -159,25 +161,39 @@ void AddPrimitive(Primitive primitive, std::vector<Primitive>& primitives, std::
 void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Transform& transform,
                     std::vector<Primitive>& primitives, std::vector<Region>& regions)
 {
-    const auto subsurface = [&](uint32_t material) {
-        Require(material < scene.Materials.size(), "SSS validation found an invalid material index");
-        return scene.Materials[material].SubsurfaceMeanFreePath > 0;
+    struct SubsurfaceCallable
+    {
+        const Scene& scene;
+
+        bool operator()(uint32_t material) const
+        {
+            Require(material < scene.Materials.size(), "SSS validation found an invalid material index");
+            return scene.Materials[material].SubsurfaceMeanFreePath > 0;
+        }
     };
+    const SubsurfaceCallable subsurface{scene};
     std::vector<size_t> parent(geometry.Triangles.size());
     std::iota(parent.begin(), parent.end(), 0);
-    const auto root = [&](size_t triangle) {
-        while (parent[triangle] != triangle)
+    struct RootCallable
+    {
+        std::vector<size_t>& parent;
+
+        size_t operator()(size_t triangle) const
         {
-            parent[triangle] = parent[parent[triangle]];
-            triangle = parent[triangle];
+            while (parent[triangle] != triangle)
+            {
+                parent[triangle] = parent[parent[triangle]];
+                triangle = parent[triangle];
+            }
+            return triangle;
         }
-        return triangle;
     };
+    const RootCallable root{parent};
     std::map<Point, size_t> vertices;
     std::map<std::tuple<uint32_t, size_t, size_t>, Edge> edges;
     for (size_t index = 0; index < geometry.Triangles.size(); ++index)
     {
-        const auto& triangle = geometry.Triangles[index];
+        const Arvo::RayTracing::Triangle& triangle = geometry.Triangles[index];
         if (!subsurface(triangle.MaterialIndex))
             continue;
         const Point points[]{Position(triangle.Position0), Position(triangle.Position1),
@@ -187,14 +203,14 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
         for (size_t corner = 0; corner < std::size(points); ++corner)
         {
             finite.Add(points[corner]);
-            const auto inserted = vertices.emplace(points[corner], vertices.size());
+            const std::pair<std::map<Point, size_t>::iterator, bool> inserted = vertices.emplace(points[corner], vertices.size());
             ids[corner] = inserted.first->second;
         }
         for (size_t corner = 0; corner < std::size(points); ++corner)
         {
             const size_t a = ids[corner], b = ids[(corner + 1) % std::size(points)];
             Require(a != b, "SSS triangles must have distinct vertices");
-            auto& edge = edges[{triangle.MaterialIndex, std::min(a, b), std::max(a, b)}];
+            Arvo::RayTracing::Edge& edge = edges[{triangle.MaterialIndex, std::min(a, b), std::max(a, b)}];
             if (!edge.Count)
                 edge = {index, a < b, 1};
             else
@@ -206,7 +222,7 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
             }
         }
     }
-    for (const auto& edge : edges)
+    for (const std::pair<const std::tuple<uint32_t, size_t, size_t>, Edge>& edge : edges)
         Require(edge.second.Count == 2,
                 "SSS requires a closed solid with one material on every boundary face");
     struct Component
@@ -218,13 +234,13 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
     std::map<size_t, Component> components;
     for (size_t index = 0; index < geometry.Triangles.size(); ++index)
     {
-        const auto& triangle = geometry.Triangles[index];
+        const Arvo::RayTracing::Triangle& triangle = geometry.Triangles[index];
         Primitive primitive;
         const Point points[]{Position(triangle.Position0), Position(triangle.Position1),
                              Position(triangle.Position2)};
-        for (const auto& point : points)
+        for (const Arvo::RayTracing::Point& point : points)
         {
-            const auto world = World(point, transform);
+            const Arvo::RayTracing::Point world = World(point, transform);
             primitive.Box.Add(world);
             primitive.Vertices.push_back(world);
         }
@@ -234,10 +250,10 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
         primitive.Normals.push_back(CrossProduct(primitive.Edges[0], primitive.Edges[1]));
         if (subsurface(triangle.MaterialIndex))
         {
-            const auto inserted = components.emplace(root(index), Component{regions.size(), points[0], 0});
+            const std::pair<std::map<size_t, Component>::iterator, bool> inserted = components.emplace(root(index), Component{regions.size(), points[0], 0});
             if (inserted.second)
                 regions.push_back({{}, triangle.MaterialIndex});
-            auto& component = inserted.first->second;
+            Component& component = inserted.first->second;
             primitive.Region = component.Region;
             component.SignedVolume += Determinant(Difference(points[0], component.Reference),
                                                   Difference(points[1], component.Reference),
@@ -245,10 +261,10 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
         }
         AddPrimitive(std::move(primitive), primitives, regions);
     }
-    for (const auto& entry : components)
+    for (const std::pair<const size_t, Component>& entry : components)
         Require(entry.second.SignedVolume > 0 && std::isfinite(entry.second.SignedVolume),
                 "SSS requires outward-facing closed surfaces with positive volume");
-    for (const auto& sphere : geometry.Spheres)
+    for (const Arvo::RayTracing::Sphere& sphere : geometry.Spheres)
     {
         Primitive primitive;
         if (subsurface(sphere.MaterialIndex))
@@ -264,7 +280,7 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
             Point point = Position(sphere.Center);
             for (unsigned axis = 0; axis < point.size(); ++axis)
                 point[axis] += ((corner >> axis) & 1 ? 1 : -1) * double(sphere.Radius);
-            const auto world = World(point, transform);
+            const Arvo::RayTracing::Point world = World(point, transform);
             primitive.Box.Add(world);
             primitive.Vertices.push_back(world);
         }
@@ -281,7 +297,7 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
 bool HasSubsurfaceMaterials(const Scene& scene)
 {
     return std::any_of(scene.Materials.begin(), scene.Materials.end(),
-                       [](const auto& material) { return material.SubsurfaceMeanFreePath != 0; });
+                       [](const Material& material) { return material.SubsurfaceMeanFreePath != 0; });
 }
 bool ValidateSubsurfaceScene(const Scene& scene, const RenderSettings& settings, std::string& error)
 {
@@ -302,19 +318,19 @@ bool ValidateSubsurfaceScene(const Scene& scene, const RenderSettings& settings,
                 "SSS requires full geometric shadow visibility");
         Require(!HasSceneMotion(scene),
                 "SSS solid validation currently requires static geometry; camera motion is supported");
-        for (const auto& material : scene.Materials)
+        for (const Arvo::RayTracing::Material& material : scene.Materials)
             if (!ValidateMaterialScattering(material, error))
                 return false;
-        for (const auto& light : scene.PointLights)
+        for (const Arvo::RayTracing::PointLight& light : scene.PointLights)
             Require(light.CastShadows, "SSS lights must cast shadows");
-        for (const auto& light : scene.DirectionalLights)
+        for (const Arvo::RayTracing::DirectionalLight& light : scene.DirectionalLights)
             Require(light.CastShadows, "SSS lights must cast shadows");
-        for (const auto& light : scene.RectAreaLights)
+        for (const Arvo::RayTracing::RectAreaLight& light : scene.RectAreaLights)
             Require(light.CastShadows, "SSS lights must cast shadows");
         std::vector<Primitive> primitives;
         std::vector<Region> regions;
         AppendGeometry(scene, scene, Identity, primitives, regions);
-        for (const auto& instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
         {
             Require(instance.GeometryIndex < scene.Geometries.size() &&
                         scene.Geometries[instance.GeometryIndex],
@@ -323,7 +339,7 @@ bool ValidateSubsurfaceScene(const Scene& scene, const RenderSettings& settings,
                            primitives, regions);
         }
         for (size_t index = 0; index < regions.size(); ++index)
-            for (const auto& primitive : primitives)
+            for (const Arvo::RayTracing::Primitive& primitive : primitives)
                 if (primitive.Region != index && PotentialInteriorOverlap(regions[index], primitive))
                     throw std::runtime_error(
                         "SSS solid overlaps or is too close to foreign geometry (material " +

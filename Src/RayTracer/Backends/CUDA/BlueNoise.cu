@@ -21,10 +21,13 @@ __device__ unsigned int BluePermuteDigit(unsigned int digit, unsigned int rank)
     const unsigned int first = rank % 4u;
     rank /= 4u;
     unsigned int second = rank % 3u;
-    if (second >= first) ++second;
+    if (second >= first)
+        ++second;
     unsigned int third = rank / 3u;
-    if (third >= (first < second ? first : second)) ++third;
-    if (third >= (first > second ? first : second)) ++third;
+    if (third >= (first < second ? first : second))
+        ++third;
+    if (third >= (first > second ? first : second))
+        ++third;
     switch (digit)
     {
     case 0u: return first;
@@ -41,7 +44,11 @@ __device__ unsigned int BluePermuteDigit(unsigned int digit, unsigned int rank)
 __device__ float2 BlueNoiseSample(SampleContext context, unsigned int dimension)
 {
     unsigned int sampleBits = 0u, block = 1u;
-    while (block < context.SampleCount) { block <<= 1u; ++sampleBits; }
+    while (block < context.SampleCount)
+    {
+        block <<= 1u;
+        ++sampleBits;
+    }
     unsigned long long morton = 0u;
     for (unsigned int bit = 0u; bit < BlueCoordinateBits; ++bit)
     {
@@ -72,7 +79,8 @@ __device__ float2 BlueNoiseSample(SampleContext context, unsigned int dimension)
     unsigned int second = 0u, direction = BlueLeadingBit;
     for (unsigned long long bits = ordered; bits != 0u; bits >>= 1u)
     {
-        if (bits & 1u) second ^= direction;
+        if (bits & 1u)
+            second ^= direction;
         direction ^= direction >> 1u;
     }
     return make_float2(static_cast<float>(BlueScramble(__brev(static_cast<unsigned int>(ordered)), seed)

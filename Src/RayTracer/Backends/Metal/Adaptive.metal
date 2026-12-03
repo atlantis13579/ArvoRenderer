@@ -8,7 +8,8 @@ constant uint DenoisePilotAScramble = 0x68bc21ebu, DenoisePilotBScramble = 0x02e
 
 uint AdaptiveSampleBudget(float4 moments, uint pilotCount, constant FrameConstants& constants)
 {
-    if (pilotCount < 2u || !all(isfinite(moments))) return constants.TotalSamples;
+    if (pilotCount < 2u || !all(isfinite(moments)))
+        return constants.TotalSamples;
     const float3 LuminanceWeights = float3(0.2126f, 0.7152f, 0.0722f);
     const float mean = dot(moments.xyz, LuminanceWeights);
     const float threshold = constants.AdaptiveAbsoluteError + constants.AdaptiveRelativeError * abs(mean);
@@ -22,7 +23,8 @@ uint AdaptiveSampleBudget(float4 moments, uint pilotCount, constant FrameConstan
     if (constants.SamplingSequence == SobolSequence || constants.SamplingSequence == BlueNoiseSequence)
     {
         uint netSize = 1u;
-        while (netSize < target) netSize <<= 1u;
+        while (netSize < target)
+            netSize <<= 1u;
         target = min(netSize, constants.TotalSamples);
     }
     return target;
@@ -35,7 +37,8 @@ SampleContext AdaptiveSampleContext(uint x, uint y, uint sample, uint target,
     SampleContext context = MakeSampleContext(x, y, constants.FullWidth, sample,
         pilot ? constants.AdaptivePilotSamples : target,
         pilot ? IndependentSequence : constants.SamplingSequence, constants.SamplingSeed);
-    if (pilot) context.PixelSeed = Hash(context.PixelSeed ^ AdaptivePilotScramble);
+    if (pilot)
+        context.PixelSeed = Hash(context.PixelSeed ^ AdaptivePilotScramble);
     else if (constants.AdaptivePhase == DenoisePilotAPhase)
         context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotAScramble);
     else if (constants.AdaptivePhase == DenoisePilotBPhase)

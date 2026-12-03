@@ -34,6 +34,8 @@ struct alignas(16) Vertex
     Vector Beta;
     float ReversePdf;
     unsigned Event, Reserved0, Reserved1, Reserved2;
+    float TexCoordX, TexCoordY;
+    unsigned HasTexCoord, TexturePadding;
 };
 struct alignas(16) Path
 {
@@ -57,6 +59,6 @@ struct alignas(16) Controls
     float WorldRadius;
     unsigned EmitterCount, PathBegin, PathCount, Reserved;
 };
-static_assert(sizeof(Vertex) == 112 && sizeof(Path) == 4000 && sizeof(Pair) == 8000);
+static_assert(sizeof(Vertex) == 128 && sizeof(Path) == 4560 && sizeof(Pair) == 9120);
 static_assert(sizeof(Controls) == 32);
 } // namespace Arvo::RayTracing::CudaBdpt

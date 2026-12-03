@@ -170,7 +170,7 @@ __device__ RgbSpectrum FitRgbIlluminant(float3 rgb, const float4* response)
     const float scale = fmaxf(rgb.x, fmaxf(rgb.y, rgb.z));
     const float3 normalized =
         scale > 0 ? make_float3(rgb.x / scale, rgb.y / scale, rgb.z / scale) : make_float3(0, 0, 0);
-    auto fit = FitRgbReflectance(normalized, response);
+    RgbSpectrum fit = FitRgbReflectance(normalized, response);
     fit.Scale *= scale;
     fit.Constant *= scale; // Error is for normalized chromatic contrast, before floor/exposure.
     return fit;

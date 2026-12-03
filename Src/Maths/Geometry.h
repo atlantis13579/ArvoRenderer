@@ -67,7 +67,8 @@ namespace Arvo::Maths
 		Vector3 Extents() const { return IsValid() ? (Max - Min) * 0.5f : Vector3::Zero(); }
 		float SurfaceArea() const
 		{
-			if (!IsValid()) return 0.0f;
+			if (!IsValid())
+				return 0.0f;
 			const Vector3 size = Max - Min;
 			return 2.0f * (size.x * size.y + size.y * size.z + size.z * size.x);
 		}
@@ -79,7 +80,8 @@ namespace Arvo::Maths
 		}
 		void Expand(const AABB& bounds)
 		{
-			if (!bounds.IsValid()) return;
+			if (!bounds.IsValid())
+				return;
 			Expand(bounds.Min);
 			Expand(bounds.Max);
 		}

@@ -66,7 +66,8 @@ namespace Detail
             WorkCondition.notify_all();
             for (std::thread& worker : Workers)
             {
-                if (worker.joinable()) worker.join();
+                if (worker.joinable())
+                    worker.join();
             }
         }
 
@@ -81,11 +82,13 @@ namespace Detail
                     WorkCondition.wait(lock, [&]() {
                         return StopRequested || Generation != observedGeneration;
                     });
-                    if (StopRequested) return;
+                    if (StopRequested)
+                        return;
                     observedGeneration = Generation;
                     batch = CurrentBatch;
                 }
-                if (!batch || workerIndex >= batch->WorkerLimit) continue;
+                if (!batch || workerIndex >= batch->WorkerLimit)
+                    continue;
 
                 try
                 {
@@ -93,7 +96,8 @@ namespace Detail
                            !(batch->Cancellation && batch->Cancellation()))
                     {
                         const uint32_t unit = batch->NextUnit.fetch_add(1, std::memory_order_relaxed);
-                        if (unit >= batch->UnitCount) break;
+                        if (unit >= batch->UnitCount)
+                            break;
                         batch->Function(unit);
                     }
                 }
@@ -154,13 +158,16 @@ namespace Detail
             std::string& error, bool validateMotionSchedule = true)
         {
             if (!ValidateCameraLens(camera.Lens, error) ||
+                !ValidateCameraPixelAspect(camera.PixelAspectRatio, error) ||
                 (validateMotionSchedule && !ValidateSubsurfaceScene(scene, settings, error)) ||
                 !ValidateCameraMotionSupport(settings.Integrator, camera.Motion, error) ||
                 (validateMotionSchedule && !ValidateSceneMotionSupport(settings.Integrator, scene, error)) ||
                 !ValidateCameraSamplePlan(camera, settings, error))
                 return false;
-            if (!ValidateTileSettings(settings, error)) return false;
-            if (!ValidateIntegrator(BackendType::CPU, settings.Integrator, error)) return false;
+            if (!ValidateTileSettings(settings, error))
+                return false;
+            if (!ValidateIntegrator(BackendType::CPU, settings.Integrator, error))
+                return false;
             if (settings.Width == 0 || settings.Height == 0)
             {
                 error = "Image dimensions must be non-zero.";
@@ -253,9 +260,11 @@ namespace Detail
                     return false;
                 }
             }
-            if (!ValidateInstances(scene, error)) return false;
+            if (!ValidateInstances(scene, error))
+                return false;
             std::vector<const SceneGeometry*> geometryInputs{&scene};
-            for (const auto& geometry : scene.Geometries) geometryInputs.push_back(geometry.get());
+            for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
+                geometryInputs.push_back(geometry.get());
             for (const SceneGeometry* geometry : geometryInputs)
             {
                 for (const Triangle& triangle : geometry->Triangles)
@@ -379,7 +388,8 @@ namespace Detail
             frame.Up = Normalize(Cross(frame.Right, frame.Forward));
             frame.HalfHeight = std::tan(camera.VerticalFieldOfViewDegrees * Pi / 360.0f);
             frame.HalfWidth = frame.HalfHeight
-                * (static_cast<float>(FullImageWidth(settings)) / static_cast<float>(FullImageHeight(settings)));
+                * (static_cast<float>(FullImageWidth(settings)) / static_cast<float>(FullImageHeight(settings)))
+                * camera.PixelAspectRatio;
             return frame;
         }
 
@@ -393,7 +403,7 @@ namespace Detail
             color.Y = std::max(color.Y, 0.0f);
             color.Z = std::max(color.Z, 0.0f);
             color = Clamp(color * Maths::DisplayLinearScale(color.X, color.Y, color.Z), 0.0f, 1.0f);
-            auto& pixels = image.GetPixelsRGBA8();
+            std::vector<uint8_t>& pixels = image.GetPixelsRGBA8();
             const size_t offset = (size_t(y) * image.GetWidth() + x) * 4;
             pixels[offset] = EncodeChannel(color.X, gamma);
             pixels[offset + 1] = EncodeChannel(color.Y, gamma);
@@ -416,7 +426,8 @@ namespace Detail
                 result.Status = RenderStatus::Cancelled;
                 return result;
             }
-            if (!ValidateInput(scene, camera, settings, result.Error)) return result;
+            if (!ValidateInput(scene, camera, settings, result.Error))
+                return result;
             if ((settings.Radiometry == RadiometryMode::Spectral) != (spectral != nullptr))
                 return MakeFailedResult("CPU radiometry does not match the prepared frame.");
 
@@ -426,19 +437,20 @@ namespace Detail
             result.Output = Image(settings.Width, settings.Height);
             result.Film = LinearFilm(settings.Width, settings.Height);
 
-            const auto buildBegin = std::chrono::steady_clock::now();
-            const auto accelerator = BuildAccelerator(scene, {settings.Acceleration, settings.BvhPolicy}, cancellation);
+            const std::chrono::steady_clock::time_point buildBegin = std::chrono::steady_clock::now();
+            const std::unique_ptr<SceneAccelerator> accelerator = BuildAccelerator(scene, {settings.Acceleration, settings.BvhPolicy}, cancellation);
             const SceneAccelerator& traversal = *accelerator;
-            const auto buildEnd = std::chrono::steady_clock::now();
+            const std::chrono::steady_clock::time_point buildEnd = std::chrono::steady_clock::now();
             if (traversal.WasCancelled() || (cancellation && cancellation()))
             {
                 result.Status = RenderStatus::Cancelled;
                 return result;
             }
 
+            const EnvironmentDistribution environment = PrepareEnvironmentDistribution(scene.Environment);
             const CameraFrame cameraFrame = BuildCameraFrame(camera, settings);
             AtomicStatistics statistics;
-            const auto renderBegin = std::chrono::steady_clock::now();
+            const std::chrono::steady_clock::time_point renderBegin = std::chrono::steady_clock::now();
             if (settings.Integrator == Algorithm::BidirectionalPathTracing ||
                 settings.Integrator == Algorithm::MetropolisLightTransport ||
                 settings.Integrator == Algorithm::PhotonMapping ||
@@ -472,7 +484,7 @@ namespace Detail
                         StoreFilmPixel(result.Output, result.Film.Pixels[size_t(y) * settings.Width + x],
                             x, y, settings.GammaCorrection);
                     });
-                const auto renderEnd = std::chrono::steady_clock::now();
+                const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
                 result.Statistics = statistics.Resolve(
                     std::chrono::duration<double, std::milli>(buildEnd - buildBegin).count(),
                     std::chrono::duration<double, std::milli>(renderEnd - renderBegin).count());
@@ -499,9 +511,11 @@ namespace Detail
                     FilmPixel pilot;
                     for (uint32_t sample = 0; sample < settings.Adaptive.PilotSamples; ++sample)
                     {
-                        if (cancellation && cancellation()) return;
+                        if (cancellation && cancellation())
+                            return;
                         SampleContext samples = MakePilotSampleContext(settings, x, y, sample);
                         samples.SpectralFrame = spectral;
+                        samples.Environment = &environment;
                         Ray ray = MakeCameraRay(cameraFrame, settings, samples);
                         if (cameraFrame.Lens.Radius > 0)
                             ApplyThinLens(ray, cameraFrame, Sample2D(samples, LensSampleDimension));
@@ -521,9 +535,11 @@ namespace Detail
                 FilmPixel film;
                 for (uint32_t sample = 0; sample < productionSamples; ++sample)
                 {
-                    if (cancellation && cancellation()) return;
+                    if (cancellation && cancellation())
+                        return;
                     SampleContext samples = MakeSampleContext(settings, x, y, sample);
                     samples.SpectralFrame = spectral;
+                    samples.Environment = &environment;
                     samples.SampleCount = productionSamples;
                     Ray ray = MakeCameraRay(cameraFrame, settings, samples);
                     if (cameraFrame.Lens.Radius > 0)
@@ -544,7 +560,7 @@ namespace Detail
             };
 
             dispatch(renderPixel);
-            const auto renderEnd = std::chrono::steady_clock::now();
+            const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
             result.Statistics = statistics.Resolve(
                 std::chrono::duration<double, std::milli>(buildEnd - buildBegin).count(),
                 std::chrono::duration<double, std::milli>(renderEnd - renderBegin).count());
@@ -573,8 +589,9 @@ namespace Detail
         const UnitFunction& function,
         const CancellationProbe& cancellation)
     {
-        if (unitCount == 0) return;
-        auto batch = std::make_shared<Impl::Batch>();
+        if (unitCount == 0)
+            return;
+        std::shared_ptr<Impl::Batch> batch = std::make_shared<Impl::Batch>();
         batch->UnitCount = unitCount;
         batch->WorkerLimit = requestedWorkers == 0
             ? GetWorkerCount()
@@ -597,7 +614,8 @@ namespace Detail
             std::lock_guard<std::mutex> lock(m_Impl->Mutex);
             m_Impl->CurrentBatch.reset();
         }
-        if (batch->Exception) std::rethrow_exception(batch->Exception);
+        if (batch->Exception)
+            std::rethrow_exception(batch->Exception);
     }
 
     RenderResult RenderCpuTiles(

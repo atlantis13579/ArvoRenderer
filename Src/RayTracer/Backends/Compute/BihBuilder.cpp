@@ -58,7 +58,8 @@ namespace Arvo::RayTracing::ComputeAcceleration
 
             bool Run(std::string& error)
             {
-                if (IsCancelled()) return Cancel(error);
+                if (IsCancelled())
+                    return Cancel(error);
                 // A nonempty binary tree has at most 2N-1 nodes. This bound keeps
                 // all indices representable before any recursive construction.
                 if (Primitives.size() > MaximumPrimitiveCount)
@@ -66,19 +67,23 @@ namespace Arvo::RayTracing::ComputeAcceleration
                     error = "Compute BIH primitive count exceeds its 32-bit node-index limit.";
                     return false;
                 }
-                if (Primitives.empty()) return true;
+                if (Primitives.empty())
+                    return true;
                 Output.Bounds = EmptyBounds();
                 for (size_t index = 0; index < Primitives.size(); ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && IsCancelled()) return Cancel(error);
+                    if (index % CancellationCheckStride == 0 && IsCancelled())
+                        return Cancel(error);
                     Include(Output.Bounds, Primitives[index]);
                 }
                 Order.resize(Primitives.size());
                 std::iota(Order.begin(), Order.end(), 0u);
                 Output.Nodes.reserve(Primitives.size());
                 Output.References.reserve(Primitives.size());
-                if (!Subdivide(0, static_cast<uint32_t>(Order.size()), 0)) return Cancel(error);
-                if (IsCancelled()) return Cancel(error);
+                if (!Subdivide(0, static_cast<uint32_t>(Order.size()), 0))
+                    return Cancel(error);
+                if (IsCancelled())
+                    return Cancel(error);
                 return true;
             }
 
@@ -94,13 +99,14 @@ namespace Arvo::RayTracing::ComputeAcceleration
 
             bool Leaf(uint32_t nodeIndex, uint32_t begin, uint32_t end)
             {
-                auto& node = Output.Nodes[nodeIndex];
+                Arvo::RayTracing::ComputeAcceleration::BihNode& node = Output.Nodes[nodeIndex];
                 node.Axis = LeafAxis;
                 node.RightChildOrFirstReference = static_cast<uint32_t>(Output.References.size());
                 node.PrimitiveCount = end - begin;
                 for (uint32_t index = begin; index < end; ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && IsCancelled()) return false;
+                    if (index % CancellationCheckStride == 0 && IsCancelled())
+                        return false;
                     Output.References.push_back(Primitives[Order[index]].EncodedReference);
                 }
                 return true;
@@ -108,8 +114,9 @@ namespace Arvo::RayTracing::ComputeAcceleration
 
             bool Subdivide(uint32_t begin, uint32_t end, uint32_t depth)
             {
-                if (IsCancelled()) return false;
-                const auto nodeIndex = static_cast<uint32_t>(Output.Nodes.size());
+                if (IsCancelled())
+                    return false;
+                const uint32_t nodeIndex = static_cast<uint32_t>(Output.Nodes.size());
                 Output.Nodes.emplace_back();
                 if (end - begin <= PreferredLeafSize || depth == MaximumDepth)
                     return Leaf(nodeIndex, begin, end);
@@ -119,8 +126,9 @@ namespace Arvo::RayTracing::ComputeAcceleration
                 std::array<double, 3> maximum = {-largest, -largest, -largest};
                 for (uint32_t index = begin; index < end; ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && IsCancelled()) return false;
-                    const auto& primitive = Primitives[Order[index]];
+                    if (index % CancellationCheckStride == 0 && IsCancelled())
+                        return false;
+                    const Arvo::RayTracing::ComputeAcceleration::BihPrimitive& primitive = Primitives[Order[index]];
                     for (uint32_t axis = 0; axis < LeafAxis; ++axis)
                     {
                         const double center = Center(primitive, axis);
@@ -139,7 +147,8 @@ namespace Arvo::RayTracing::ComputeAcceleration
                 uint32_t middle = begin;
                 for (uint32_t index = begin; index < end; ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && IsCancelled()) return false;
+                    if (index % CancellationCheckStride == 0 && IsCancelled())
+                        return false;
                     if (Center(Primitives[Order[index]], axis) < midpoint)
                         std::swap(Order[middle++], Order[index]);
                 }
@@ -152,22 +161,27 @@ namespace Arvo::RayTracing::ComputeAcceleration
                             const double centerA = Center(Primitives[a], axis), centerB = Center(Primitives[b], axis);
                             return centerA == centerB ? a < b : centerA < centerB;
                         });
-                    if (IsCancelled()) return false;
+                    if (IsCancelled())
+                        return false;
                 }
 
                 float leftMaximum = -std::numeric_limits<float>::max();
                 float rightMinimum = std::numeric_limits<float>::max();
                 for (uint32_t index = begin; index < end; ++index)
                 {
-                    if (index % CancellationCheckStride == 0 && IsCancelled()) return false;
-                    const auto& primitive = Primitives[Order[index]];
-                    if (index < middle) leftMaximum = std::max(leftMaximum, Coordinate(primitive.Maximum, axis));
-                    else rightMinimum = std::min(rightMinimum, Coordinate(primitive.Minimum, axis));
+                    if (index % CancellationCheckStride == 0 && IsCancelled())
+                        return false;
+                    const Arvo::RayTracing::ComputeAcceleration::BihPrimitive& primitive = Primitives[Order[index]];
+                    if (index < middle)
+                        leftMaximum = std::max(leftMaximum, Coordinate(primitive.Maximum, axis));
+                    else
+                        rightMinimum = std::min(rightMinimum, Coordinate(primitive.Minimum, axis));
                 }
                 Output.Nodes[nodeIndex].Axis = axis;
                 Output.Nodes[nodeIndex].LeftMaximum = leftMaximum;
                 Output.Nodes[nodeIndex].RightMinimum = rightMinimum;
-                if (!Subdivide(begin, middle, depth + 1)) return false;
+                if (!Subdivide(begin, middle, depth + 1))
+                    return false;
                 Output.Nodes[nodeIndex].RightChildOrFirstReference = static_cast<uint32_t>(Output.Nodes.size());
                 return Subdivide(middle, end, depth + 1);
             }

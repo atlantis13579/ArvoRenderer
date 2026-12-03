@@ -14,7 +14,7 @@ struct TemporalRenderOptions
 };
 void ValidateTemporalRendering(const RenderConfig&, const TemporalRenderOptions&);
 
-// Offline PNG transaction: assemble fresh films, reconstruct on an actual native
+// Offline image transaction: assemble fresh films, reconstruct on an actual native
 // producer, then atomically save. A failed batch cannot advance accepted history.
 // This schedules native implementations; it contains no denoising arithmetic.
 class OfflineRenderClient
@@ -29,7 +29,7 @@ public:
     void Wait();
     bool IsRunning() const;
     Progress Snapshot() const;
-    // Idle only. Resetting history does not delete any published PNG.
+    // Idle only. Resetting history does not delete published images.
     void ResetHistory();
     std::shared_ptr<const RayTracing::TemporalHistory> History() const;
 

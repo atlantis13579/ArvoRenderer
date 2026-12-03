@@ -120,14 +120,14 @@ class Builder
         {
             Bounds bounds;
             size_t visited = 0;
-            for (const auto &triangle : geometry.Triangles)
+            for (const Arvo::RayTracing::Triangle &triangle : geometry.Triangles)
             {
                 if (visited++ % CancellationInterval == 0 && Stop())
                     return false;
                 for (Float3 p : {triangle.Position0, triangle.Position1, triangle.Position2})
                     bounds.Add({p.X, p.Y, p.Z});
             }
-            for (const auto &sphere : geometry.Spheres)
+            for (const Arvo::RayTracing::Sphere &sphere : geometry.Spheres)
             {
                 if (visited++ % CancellationInterval == 0 && Stop())
                     return false;
@@ -210,8 +210,8 @@ class Builder
         {
             if (offset % CancellationInterval == 0 && Stop())
                 return false;
-            const auto &item = Instances[offset];
-            const auto &box = item.WorldBounds;
+            const Arvo::RayTracing::CudaInstances::Pending &item = Instances[offset];
+            const Arvo::RayTracing::CudaInstances::Node &box = item.WorldBounds;
             nodeBounds.Add({box.Minimum[0], box.Minimum[1], box.Minimum[2]});
             nodeBounds.Add({box.Maximum[0], box.Maximum[1], box.Maximum[2]});
             centers.Add(item.Center);
@@ -254,9 +254,9 @@ class Builder
         if (!Add(scene, GeometryInstance{}, 0))
             return false;
         uint64_t first = Count(scene);
-        for (const auto &instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
         {
-            const auto &geometry = *scene.Geometries[instance.GeometryIndex];
+            const Arvo::RayTracing::SceneGeometry &geometry = *scene.Geometries[instance.GeometryIndex];
             if (!Add(geometry, instance, uint32_t(first)))
                 return false;
             first += Count(geometry);
@@ -282,14 +282,14 @@ bool Validate(const Scene &scene, std::string &error)
         error = "CUDA instance or geometry counts exceed the native layout.";
         return false;
     }
-    for (const auto &object : scene.Geometries)
+    for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& object : scene.Geometries)
         if (!object || Count(*object) > MaximumLocalPrimitives)
         {
             error = "CUDA instance geometry is null or exceeds 31-bit primitive indexing.";
             return false;
         }
     uint64_t count = Count(scene);
-    for (const auto &instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
     {
         if (!ValidateRigidMotion(instance.Motion, error))
             return false;

@@ -13,6 +13,7 @@ struct EmissionSource
     uint Kind;
     float3 Position, Direction, Strength, BackgroundTop, BackgroundBottom;
     float2 Size;
+    EnvironmentMapData Environment;
 };
 struct EmissionDomain { float3 Center; float Radius; };
 struct EmissionSample
@@ -41,7 +42,8 @@ float2 EmissionGradientWeights(EmissionSource source)
     const float3 luminance = float3(0.2126f,0.7152f,0.0722f);
     float3 peak = max(source.BackgroundTop,source.BackgroundBottom);
     float scale = max(peak.x,max(peak.y,peak.z));
-    if (!(scale > 0)) return float2(0);
+    if (!(scale > 0))
+        return float2(0);
     float bottom = dot(source.BackgroundBottom/scale,luminance), top = dot(source.BackgroundTop/scale,luminance);
     return float2(bottom/(bottom+top),top/(bottom+top));
 }
@@ -53,17 +55,21 @@ float EmissionGradientPdf(float2 weights, float outwardY)
 // direction. Delta sample masses are one, marked explicitly in sample.Flags.
 float2 LightEmissionPdf(EmissionSource source, EmissionDomain domain, float3 direction)
 {
-    if (source.Kind == EmissionPoint) return float2(0,1/(4*EmissionPi));
+    if (source.Kind == EmissionPoint)
+        return float2(0, 1 / (4 * EmissionPi));
     if (source.Kind == EmissionRectangle)
     {
-        if (!(source.Size.x > 0 && source.Size.y > 0)) return float2(0);
+        if (!(source.Size.x > 0 && source.Size.y > 0))
+            return float2(0);
         return float2(1/(source.Size.x*source.Size.y),max(0.0f,dot(normalize(source.Direction),direction))/EmissionPi);
     }
-    if (!(domain.Radius > 0)) return float2(0);
+    if (!(domain.Radius > 0))
+        return float2(0);
     float diskPdf = 1/(EmissionPi*domain.Radius*domain.Radius);
-    if (source.Kind == EmissionDirectional) return float2(diskPdf,0);
+    if (source.Kind == EmissionDirectional)
+        return float2(diskPdf, 0);
     if (source.Kind == EmissionEnvironment)
-        return float2(diskPdf,EmissionGradientPdf(EmissionGradientWeights(source),-direction.y));
+        return float2(diskPdf,HasEnvironmentMap(source.Environment) ? EnvironmentMapPdf(source.Environment, -direction) : EmissionGradientPdf(EmissionGradientWeights(source),-direction.y));
     return float2(0);
 }
 // Validated scene inputs: finite/nonnegative colors, nonzero axes, u in [0,1).
@@ -83,7 +89,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
     }
     if (source.Kind == EmissionRectangle)
     {
-        if (!(source.Size.x > 0 && source.Size.y > 0)) return result;
+        if (!(source.Size.x > 0 && source.Size.y > 0))
+            return result;
         float3 tangent,bitangent;
         result.Normal = normalize(source.Direction);
         EmissionFrame(result.Normal,tangent,bitangent);
@@ -91,7 +98,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
                        +bitangent*((positionU.y-0.5f)*source.Size.y);
         float2 disk = EmissionDisk(directionU);
         float cosine = sqrt(max(0.0f,1-directionU.x));
-        if (!(cosine > 0)) return EmissionSample{};
+        if (!(cosine > 0))
+            return EmissionSample{};
         result.Direction = tangent*disk.x+bitangent*disk.y+result.Normal*cosine;
         result.PositionPdf = 1/(source.Size.x*source.Size.y); result.DirectionPdf = cosine/EmissionPi;
         result.Value = source.Strength*result.PositionPdf;
@@ -99,7 +107,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
         result.Flags = EmissionValid;
         return result;
     }
-    if (!(domain.Radius > 0)) return result;
+    if (!(domain.Radius > 0))
+        return result;
     float3 outward;
     if (source.Kind == EmissionDirectional)
     {
@@ -109,19 +118,30 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
     }
     else if (source.Kind == EmissionEnvironment)
     {
-        float2 weights = EmissionGradientWeights(source);
-        if (!(weights.x+weights.y > 0)) return result;
-        float u = directionU.x;
-        // Rationalize the quadratic root; equal endpoint luminance needs no branch.
-        float denominator = weights.x+sqrt((1-u)*weights.x*weights.x+u*weights.y*weights.y);
-        float q = denominator > 0 ? clamp(u/denominator,0.0f,1.0f) : 0;
-        outward = EmissionLatitude(2*q-1,directionU.y);
-        result.DirectionPdf = EmissionGradientPdf(weights,outward.y);
-        if (!(result.DirectionPdf > 0)) return EmissionSample{};
-        result.Value = source.BackgroundBottom*(1-q)+source.BackgroundTop*q;
+        if (HasEnvironmentMap(source.Environment))
+        {
+            outward = SampleEnvironmentMap(source.Environment, directionU, result.DirectionPdf);
+            result.Value = EnvironmentMapRadiance(source.Environment, outward);
+        }
+        else
+        {
+            float2 weights = EmissionGradientWeights(source);
+            if (!(weights.x + weights.y > 0))
+                return result;
+            float u = directionU.x;
+            // Rationalize the quadratic root; equal endpoint luminance needs no branch.
+            float denominator = weights.x+sqrt((1-u)*weights.x*weights.x+u*weights.y*weights.y);
+            float q = denominator > 0 ? clamp(u/denominator,0.0f,1.0f) : 0;
+            outward = EmissionLatitude(2*q-1,directionU.y);
+            result.DirectionPdf = EmissionGradientPdf(weights,outward.y);
+            if (!(result.DirectionPdf > 0))
+                return EmissionSample{};
+            result.Value = source.BackgroundBottom*(1-q)+source.BackgroundTop*q;
+        }
         result.Flags = EmissionValid|EmissionInfinite;
     }
-    else return result;
+    else
+        return result;
     float3 tangent,bitangent; EmissionFrame(outward,tangent,bitangent);
     float2 disk = EmissionDisk(positionU);
     result.Origin = domain.Center+(outward+tangent*disk.x+bitangent*disk.y)*domain.Radius;

@@ -32,7 +32,8 @@ float SurfaceMagnitude(float3 value) { return max(abs(value.x),max(abs(value.y),
 float SurfaceVectorLength(float3 v)
 {
     float peak=SurfaceMagnitude(v);
-    if (!(peak > 0)) return 0;
+    if (!(peak > 0))
+        return 0;
     float3 relative=v/peak;
     return peak*sqrt(dot(relative,relative));
 }
@@ -42,8 +43,13 @@ SurfaceMetricData BuildSurfaceMetric(SurfaceEmissionSource source)
     data.ColumnX=data.ColumnY=data.ColumnZ=data.AreaX=data.AreaY=data.AreaZ=float3(0,0,0);
     data.Orientation=0;
     data.Scale=max(SurfaceMagnitude(source.AxisX),SurfaceMagnitude(source.AxisY));
-    if (source.Kind==SurfaceEmitterEllipsoid) data.Scale=max(data.Scale,SurfaceMagnitude(source.AxisZ));
-    if (!(data.Scale > 0) || !isfinite(data.Scale)) { data.Scale=0; return data; }
+    if (source.Kind == SurfaceEmitterEllipsoid)
+        data.Scale = max(data.Scale, SurfaceMagnitude(source.AxisZ));
+    if (!(data.Scale > 0) || !isfinite(data.Scale))
+    {
+        data.Scale = 0;
+        return data;
+    }
     data.ColumnX=source.AxisX; data.ColumnY=source.AxisY; data.ColumnZ=source.AxisZ;
     data.AreaZ=cross(data.ColumnX,data.ColumnY);
     if (source.Kind==SurfaceEmitterEllipsoid)
@@ -61,7 +67,8 @@ float3 ApplySurfaceCofactor(SurfaceMetricData data,float3 n)
 }
 float SurfacePositionDensity(SurfaceMetricData data,float worldArea,float density)
 {
-    if (!(data.Scale > 0 && worldArea > 0)) return 0;
+    if (!(data.Scale > 0 && worldArea > 0))
+        return 0;
     // Cofactors retain world units; normalize only vectors used for sign/length.
     float result=density/worldArea;
     return result > 0 && isfinite(result) ? result : 0;
@@ -71,7 +78,8 @@ float SurfacePositionDensity(SurfaceMetricData data,float worldArea,float densit
 float2 SurfaceEmissionPdf(SurfaceEmissionSource source,float3 geometricNormal,float3 direction)
 {
     SurfaceMetricData data=BuildSurfaceMetric(source);
-    if (!(data.Scale > 0)) return float2(0,0);
+    if (!(data.Scale > 0))
+        return float2(0, 0);
     float areaPdf=0;
     switch (source.Kind)
     {
@@ -79,34 +87,40 @@ float2 SurfaceEmissionPdf(SurfaceEmissionSource source,float3 geometricNormal,fl
     {
         float crossLength=SurfaceVectorLength(data.AreaZ);
         areaPdf=SurfacePositionDensity(data,crossLength,2);
-        if (!(areaPdf > 0)) return float2(0,0);
+        if (!(areaPdf > 0))
+            return float2(0, 0);
         geometricNormal=data.AreaZ/crossLength;
         break;
     }
     case SurfaceEmitterEllipsoid:
     {
-        if (data.Orientation==0) return float2(0,0);
+        if (data.Orientation == 0)
+            return float2(0, 0);
         float3 unitParameter=float3(dot(data.ColumnX,geometricNormal),dot(data.ColumnY,geometricNormal),dot(data.ColumnZ,geometricNormal));
         float length=SurfaceVectorLength(unitParameter);
-        if (!(length > 0)) return float2(0,0);
+        if (!(length > 0))
+            return float2(0, 0);
         float jacobian=SurfaceVectorLength(ApplySurfaceCofactor(data,unitParameter/length));
         areaPdf=SurfacePositionDensity(data,jacobian,1/(4*SurfaceEmissionPi));
         break;
     }
     }
-    if (!(areaPdf > 0)) return float2(0,0);
+    if (!(areaPdf > 0))
+        return float2(0, 0);
     return float2(areaPdf,SurfaceSideMass*abs(dot(geometricNormal,direction))/SurfaceEmissionPi);
 }
 SurfaceEmissionSample SampleSurfaceEmission(SurfaceEmissionSource source,float2 positionU,float2 directionU)
 {
     SurfaceEmissionSample emitted=NullSurfaceEmission();
     SurfaceMetricData data=BuildSurfaceMetric(source);
-    if (!(data.Scale > 0)) return emitted;
+    if (!(data.Scale > 0))
+        return emitted;
     if (source.Kind==SurfaceEmitterTriangle)
     {
         float crossLength=SurfaceVectorLength(data.AreaZ);
         emitted.PositionPdf=SurfacePositionDensity(data,crossLength,2);
-        if (!(emitted.PositionPdf > 0)) return NullSurfaceEmission();
+        if (!(emitted.PositionPdf > 0))
+            return NullSurfaceEmission();
         emitted.Normal=data.AreaZ/crossLength;
         float root=sqrt(positionU.x),alongY=root*positionU.y,alongX=root*(1-positionU.y);
         emitted.Origin=source.Origin+source.AxisX*alongX+source.AxisY*alongY;
@@ -118,15 +132,18 @@ SurfaceEmissionSample SampleSurfaceEmission(SurfaceEmissionSource source,float2 
         float3 transformed=ApplySurfaceCofactor(data,n);
         float jacobian=SurfaceVectorLength(transformed);
         emitted.PositionPdf=SurfacePositionDensity(data,jacobian,1/(4*SurfaceEmissionPi));
-        if (!(emitted.PositionPdf > 0)) return NullSurfaceEmission();
+        if (!(emitted.PositionPdf > 0))
+            return NullSurfaceEmission();
         emitted.Normal=(transformed/jacobian)*(data.Orientation < 0 ? -1.0f : 1.0f);
         emitted.Origin=source.Origin+source.AxisX*n.x+source.AxisY*n.y+source.AxisZ*n.z;
     }
-    else return emitted;
+    else
+        return emitted;
     bool positive=directionU.x < SurfaceSideMass;
     float diskRadiusSquared=positive ? directionU.x/SurfaceSideMass : (directionU.x-SurfaceSideMass)/SurfaceSideMass;
     float cosTheta=sqrt(max(0.0f,1-diskRadiusSquared));
-    if (!(cosTheta > 0)) return NullSurfaceEmission();
+    if (!(cosTheta > 0))
+        return NullSurfaceEmission();
     float ring=sqrt(diskRadiusSquared),angle=2*SurfaceEmissionPi*directionU.y;
     float3 axis=abs(emitted.Normal.y) < SurfaceFrameThreshold ? float3(0,1,0) : float3(1,0,0);
     float3 right=normalize(cross(axis,emitted.Normal)),up=cross(emitted.Normal,right);

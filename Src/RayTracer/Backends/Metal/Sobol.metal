@@ -29,7 +29,8 @@ uint SobolScramble(uint value, uint seed)
 uint SobolPermute(uint index, uint count, uint seed)
 {
     uint mask = 1u;
-    while (mask < count) mask <<= 1u;
+    while (mask < count)
+        mask <<= 1u;
     --mask;
     do
     {
@@ -53,7 +54,8 @@ float2 SobolSample(SampleContext context, uint dimension)
     uint second = 0u, direction = SobolLeadingBit;
     for (uint bits = index; bits != 0u; bits >>= 1u)
     {
-        if ((bits & 1u) != 0u) second ^= direction;
+        if ((bits & 1u) != 0u)
+            second ^= direction;
         direction ^= direction >> 1u;
     }
     return float2(float(SobolScramble(SobolReverseBits(index), seed) >> SobolDiscardedBits),

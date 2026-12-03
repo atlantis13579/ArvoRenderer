@@ -1,5 +1,6 @@
 #include "Renderer/SubsurfaceValidation.h"
 #include "DxrRayTracingRHI.h"
+#include "Maths/ColorSpace.h"
 
 #include "Renderer/RayTracingBackendCommon.h"
 #include "RayTracer/Backends/DXR/KdTreeBuilder.h"
@@ -29,11 +30,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
 #include <cstring>
 #include <functional>
-#include <filesystem>
-#include <fstream>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -47,7 +45,6 @@
 #  endif
 #  include <Windows.h>
 #  include <d3d12.h>
-#  include <d3d12sdklayers.h>
 #  include "DxrShaderBytecode.h"
 #  include <dxgi1_6.h>
 #  include <wrl/client.h>
@@ -61,6 +58,20 @@ namespace RayTracing
     {
 #if defined(_WIN32)
         using Microsoft::WRL::ComPtr;
+
+        float OutwardSphereBound(float center, bool upper, float expandedRadius, float finiteLimit)
+        {
+            const double exact = static_cast<double>(center)
+                + (upper ? static_cast<double>(expandedRadius) : -static_cast<double>(expandedRadius));
+            const float rounded = static_cast<float>(std::clamp(
+                exact, -static_cast<double>(finiteLimit), static_cast<double>(finiteLimit)));
+            return std::nextafter(rounded, upper ? finiteLimit : -finiteLimit);
+        }
+
+        uint64_t CounterValue(const uint32_t* words)
+        {
+            return uint64_t(words[0]) | (uint64_t(words[1]) << 32);
+        }
 
         constexpr std::uint32_t DirectionalLightType = 0;
         constexpr std::uint32_t PointLightType = 1;
@@ -87,7 +98,8 @@ namespace RayTracing
             DynamicModule() = default;
             ~DynamicModule()
             {
-                if (Handle) FreeLibrary(Handle);
+                if (Handle)
+                    FreeLibrary(Handle);
             }
 
             DynamicModule(const DynamicModule&) = delete;
@@ -112,7 +124,8 @@ namespace RayTracing
         {
             ~EventHandle()
             {
-                if (Handle) CloseHandle(Handle);
+                if (Handle)
+                    CloseHandle(Handle);
             }
 
             EventHandle(const EventHandle&) = delete;
@@ -175,10 +188,16 @@ namespace RayTracing
             uint32_t DiffuseTextureIndex;
             uint32_t SampledEmitter;
             uint32_t Model;
-            uint32_t Padding;
+            float ExteriorAbbeNumber;
             float Optical[4];
             float ConductorIndex[4];
             float ConductorExtinction[4];
+            uint32_t NormalTextureIndex, OpacityTextureIndex;
+            float Opacity, AlphaCutoff, NormalScale;
+            uint32_t RoughnessTextureIndex = InvalidRayTextureIndex;
+            uint32_t EmissionTextureIndex = InvalidRayTextureIndex;
+            float InteriorAbbeNumber{};
+            float InteriorAbsorption[4];
         };
 
         struct GpuLight
@@ -271,7 +290,7 @@ namespace RayTracing
         static_assert(sizeof(GpuTriangle) == 144, "DXR triangle layout must match HLSL.");
         static_assert(offsetof(GpuTriangle, TexCoord01) == 96, "DXR triangle field layout must match HLSL.");
         static_assert(offsetof(GpuTriangle, MaterialIndex) == 128, "DXR triangle field layout must match HLSL.");
-        static_assert(sizeof(GpuMaterial) == 128, "DXR material layout must match HLSL.");
+        static_assert(sizeof(GpuMaterial) == 176, "DXR material layout must match HLSL.");
         static_assert(
             offsetof(GpuMaterial, AmbientShininess) == 16
                 && offsetof(GpuMaterial, Specular) == 32
@@ -339,7 +358,8 @@ namespace RayTracing
 
         bool ValidateDxrScene(const Scene& scene, std::string& error)
         {
-            if (!DxrInstances::Validate(scene, error)) return false;
+            if (!DxrInstances::Validate(scene, error))
+                return false;
             if (scene.Materials.empty() && (!scene.Triangles.empty() || !scene.Spheres.empty()))
             {
                 error = "Scene geometry requires at least one material.";
@@ -416,8 +436,9 @@ namespace RayTracing
             }
 
             std::vector<const SceneGeometry*> geometries{&scene};
-            for (const auto& geometry : scene.Geometries) geometries.push_back(geometry.get());
-            for (const auto* geometry : geometries)
+            for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry> &geometry : scene.Geometries)
+                geometries.push_back(geometry.get());
+            for (const Arvo::RayTracing::SceneGeometry* geometry : geometries)
             {
                 for (const Triangle& triangle : geometry->Triangles)
                 {
@@ -582,17 +603,21 @@ namespace RayTracing
             const Scene& scene,
             const Camera& camera,
             const RenderSettings& settings,
-            std::string& error, bool immutableSceneValidated = false)
+            std::string& error, bool immutableSceneValidated = false, bool preview = false)
         {
             if (!ValidateCameraLens(camera.Lens, error) ||
-                !ValidateSubsurfaceScene(scene, settings, error) ||
+                !ValidateCameraPixelAspect(camera.PixelAspectRatio, error) ||
+                (!preview && !ValidateSubsurfaceScene(scene, settings, error)) ||
                 !ValidateCameraMotionSupport(settings.Integrator, camera.Motion, error) ||
                 !ValidateSceneMotionSupport(settings.Integrator, scene, error) ||
                 !ValidateCameraSamplePlan(camera, settings, error))
                 return false;
-            if (!ValidateTileSettings(settings, error)) return false;
-            if (!ValidateAcceleration({settings.Acceleration, settings.BvhPolicy}, error)) return false;
-            if (!ValidateIntegrator(BackendType::DXR, settings.Integrator, error)) return false;
+            if (!ValidateTileSettings(settings, error))
+                return false;
+            if (!ValidateAcceleration({settings.Acceleration, settings.BvhPolicy}, error))
+                return false;
+            if (!ValidateIntegrator(BackendType::DXR, settings.Integrator, error))
+                return false;
             if (settings.Width == 0u || settings.Height == 0u)
             {
                 error = "Render dimensions must be non-zero.";
@@ -716,10 +741,12 @@ namespace RayTracing
 
         std::string Narrow(const wchar_t* value)
         {
-            if (!value || !*value) return {};
+            if (!value || !*value)
+                return {};
             const int required = WideCharToMultiByte(
                 CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
-            if (required <= 1) return {};
+            if (required <= 1)
+                return {};
             std::string result(static_cast<size_t>(required), '\0');
             WideCharToMultiByte(
                 CP_UTF8, 0, value, -1, result.data(), required, nullptr, nullptr);
@@ -823,7 +850,6 @@ namespace RayTracing
         {
             RHIQueue.WaitIdle();
 #if defined(_WIN32)
-            if (DiagnosticInfo) DiagnosticInfo->UnregisterMessageCallback(DiagnosticCookie);
 #endif
         }
 
@@ -832,10 +858,11 @@ namespace RayTracing
             std::shared_ptr<const Scene> owner,
             Camera camera,
             RenderSettings settings,
-            CancellationToken external = CancellationToken()) const
+            CancellationToken external = CancellationToken(),
+            std::optional<DxrPreviewOptions> preview = std::nullopt) const
         {
             return RHIQueue.Submit(
-                [this, scene, owner = std::move(owner), camera, settings, external]
+                [this, scene, owner = std::move(owner), camera, settings, external, preview]
                 (const CancellationToken& queued) mutable
                 {
                     if (!scene)
@@ -844,7 +871,8 @@ namespace RayTracing
                     }
                     const Detail::CancellationProbe cancellation =
                         Detail::CombineCancellation(queued, external);
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     if (!Available)
                     {
                         return Detail::MakeFailedResult(
@@ -854,10 +882,13 @@ namespace RayTracing
 #if defined(_WIN32)
                     if (settings.Micropolygons.Enabled)
                     {
-                        auto diced = Detail::PrepareMicropolygons(
+                        Arvo::RayTracing::MicropolygonResult diced = Detail::PrepareMicropolygons(
                             *scene, camera, settings, cancellation,
-                            [&](const auto& controls, const auto& patches, const auto& ranges, auto& words,
-                                auto& error) {
+                            [&](const ::Arvo::RayTracing::MicropolygonData::Controls& controls,
+                                const std::vector<::Arvo::RayTracing::MicropolygonData::Patch>& patches,
+                                const std::vector<::Arvo::RayTracing::MicropolygonData::Range>& ranges,
+                                std::vector<uint32_t>& words, std::string& error)
+                            {
                                 return MicropolygonPassNative(controls, patches, ranges, words, cancellation,
                                                               error);
                             });
@@ -870,16 +901,27 @@ namespace RayTracing
                         settings.Micropolygons.Enabled = false;
                         settings.DicingPlan.reset();
                     }
+                    if (preview)
+                    {
+                        return RenderNative(*scene, owner, camera, settings, cancellation, preview);
+                    }
                     Detail::SpatialGuideCache spatialGuides;
                     return Detail::RenderWithDenoisedSampling(
-                        *scene, camera, settings, cancellation, [&](const RenderSettings &expanded)
-                        { return RenderNative(*scene, owner, camera, expanded, cancellation); },
-                        [&](const RenderSettings &raster, const LinearFilm &film, ReconstructedImage &image,
-                            std::string &error)
+                        *scene, camera, settings, cancellation,
+                        [&](const RenderSettings& expanded)
+                        {
+                            return RenderNative(*scene, owner, camera, expanded, cancellation, preview);
+                        },
+                        [&](const RenderSettings& raster, const LinearFilm& film, ReconstructedImage& image,
+                            std::string& error)
                         {
                             const GeometryGuideImage *guides = nullptr;
                             if (settings.Reconstruction.GeometryGuidance)
                             {
+                                if (settings.Progress)
+                                {
+                                    settings.Progress->Set(RenderProgressStage::PreparingGuides);
+                                }
                                 guides = spatialGuides.Get(
                                     raster,
                                     [&] { return CaptureGuidesNative(*scene, camera, raster, cancellation, true); },
@@ -887,10 +929,18 @@ namespace RayTracing
                                 if (!guides)
                                     return false;
                             }
+                            if (settings.Progress)
+                            {
+                                settings.Progress->Set(RenderProgressStage::Denoising);
+                            }
                             return ReconstructNative(film, settings, guides, cancellation, image, error);
                         },
-                        [&](const auto &input, auto controls, auto &counts, auto &error)
-                        { return AllocateDenoisedNative(input, controls, cancellation, counts, error); });
+                        [&](const std::vector<::Arvo::RayTracing::AdaptiveReconstructionData::Pixel>& input,
+                            ::Arvo::RayTracing::AdaptiveReconstructionData::Controls controls,
+                            std::vector<uint32_t>& counts, std::string& error)
+                        {
+                            return AllocateDenoisedNative(input, controls, cancellation, counts, error);
+                        });
 #else
                     return Detail::MakeFailedResult("DXR is available only on Windows.");
 #endif
@@ -903,29 +953,6 @@ namespace RayTracing
 
         bool Initialize()
         {
-            const bool gpuValidation = GetEnvironmentVariableW(L"ARVO_D3D12_GPU_VALIDATION", nullptr, 0) != 0;
-            const bool diagnostics = gpuValidation ||
-                GetEnvironmentVariableW(L"ARVO_D3D12_DEBUG", nullptr, 0) != 0;
-            if (diagnostics)
-            {
-                const DWORD pathLength = GetEnvironmentVariableW(L"ARVO_DXR_PATH_LIBRARY", nullptr, 0);
-                if (pathLength != 0)
-                {
-                    std::vector<wchar_t> path(pathLength);
-                    if (GetEnvironmentVariableW(L"ARVO_DXR_PATH_LIBRARY", path.data(), pathLength) >= pathLength)
-                    {
-                        AvailabilityError = "The diagnostic DXR path library name changed while reading it.";
-                        return false;
-                    }
-                    std::ifstream library(std::filesystem::path(path.data()), std::ios::binary);
-                    DiagnosticPathBytecode.assign(std::istreambuf_iterator<char>(library), {});
-                    if (library.bad() || DiagnosticPathBytecode.empty())
-                    {
-                        AvailabilityError = "The diagnostic DXR path library could not be read.";
-                        return false;
-                    }
-                }
-            }
             if (!DxgiModule.Load(L"dxgi.dll"))
             {
                 AvailabilityError = "dxgi.dll could not be loaded.";
@@ -937,27 +964,8 @@ namespace RayTracing
                 return false;
             }
 
-            const auto createFactory = DxgiModule.Get<CreateFactoryFunction>("CreateDXGIFactory2");
+            const CreateFactoryFunction createFactory = DxgiModule.Get<CreateFactoryFunction>("CreateDXGIFactory2");
             CreateDevice = D3D12Module.Get<CreateDeviceFunction>("D3D12CreateDevice");
-            if (diagnostics)
-            {
-                using DebugInterface = HRESULT(WINAPI*)(REFIID, void**);
-                const auto getDebug = D3D12Module.Get<DebugInterface>("D3D12GetDebugInterface");
-                ComPtr<ID3D12Debug> debug;
-                if (getDebug && SUCCEEDED(getDebug(IID_PPV_ARGS(&debug))))
-                {
-                    debug->EnableDebugLayer();
-                    ComPtr<ID3D12Debug1> validation;
-                    if (gpuValidation && SUCCEEDED(debug.As(&validation)))
-                        validation->SetEnableGPUBasedValidation(TRUE);
-                }
-                ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
-                if (getDebug && SUCCEEDED(getDebug(IID_PPV_ARGS(&dred))))
-                {
-                    dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                    dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                }
-            }
             if (!createFactory || !CreateDevice)
             {
                 AvailabilityError = "Required DXGI or D3D12 entry points are missing.";
@@ -974,17 +982,21 @@ namespace RayTracing
             for (UINT adapterIndex = 0; ; ++adapterIndex)
             {
                 ComPtr<IDXGIAdapter1> candidate;
-                if (Factory->EnumAdapters1(adapterIndex, &candidate) == DXGI_ERROR_NOT_FOUND) break;
+                if (Factory->EnumAdapters1(adapterIndex, &candidate) == DXGI_ERROR_NOT_FOUND)
+                    break;
                 DXGI_ADAPTER_DESC1 description{};
                 candidate->GetDesc1(&description);
-                if ((description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+                if ((description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+                    continue;
 
                 ComPtr<ID3D12Device> baseDevice;
                 result = CreateDevice(
                     candidate.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&baseDevice));
-                if (FAILED(result)) continue;
+                if (FAILED(result))
+                    continue;
                 ComPtr<ID3D12Device5> rayTracingDevice;
-                if (FAILED(baseDevice.As(&rayTracingDevice))) continue;
+                if (FAILED(baseDevice.As(&rayTracingDevice)))
+                    continue;
 
                 D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
                 if (FAILED(rayTracingDevice->CheckFeatureSupport(
@@ -992,10 +1004,12 @@ namespace RayTracing
                 {
                     continue;
                 }
-                if (options.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED) continue;
+                if (options.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED)
+                    continue;
                 D3D12_FEATURE_DATA_D3D12_OPTIONS arithmetic{};
                 if (FAILED(rayTracingDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS,
-                    &arithmetic,sizeof(arithmetic))) || !arithmetic.DoublePrecisionFloatShaderOps) continue;
+                    &arithmetic,sizeof(arithmetic))) || !arithmetic.DoublePrecisionFloatShaderOps)
+                    continue;
 
                 Adapter = std::move(candidate);
                 Device = std::move(rayTracingDevice);
@@ -1009,14 +1023,6 @@ namespace RayTracing
                 AvailabilityError = "No hardware adapter exposes DirectX Raytracing with double shader operations.";
                 return false;
             }
-
-            if (diagnostics && SUCCEEDED(Device.As(&DiagnosticInfo)))
-                DiagnosticInfo->RegisterMessageCallback(
-                    [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id,
-                       LPCSTR message, void*) {
-                        if (severity <= D3D12_MESSAGE_SEVERITY_WARNING)
-                            std::fprintf(stderr, "DXR diagnostic %u: %s\n", static_cast<unsigned>(id), message);
-                    }, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &DiagnosticCookie);
 
             D3D12_COMMAND_QUEUE_DESC queueDescription{};
             queueDescription.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1039,7 +1045,8 @@ namespace RayTracing
                 return false;
             }
 
-            if (!CreateGlobalRootSignature()) return false;
+            if (!CreateGlobalRootSignature())
+                return false;
             Available = true;
             return true;
         }
@@ -1074,7 +1081,7 @@ namespace RayTracing
                 {L"SphereTieHit", nullptr, D3D12_EXPORT_FLAG_NONE},
                 {L"SoftwareTraversal", nullptr, D3D12_EXPORT_FLAG_NONE}};
             if (pathTransport)
-                for (const auto* name : PathCallableNames)
+                for (const wchar_t* name : PathCallableNames)
                     libraryExports.push_back({name, nullptr, D3D12_EXPORT_FLAG_NONE});
             if (vcm)
                 for (UINT stage = DxrVcm::LightStage; stage <= DxrVcm::CommitStage; ++stage)
@@ -1123,7 +1130,7 @@ namespace RayTracing
             std::vector<const wchar_t*> associatedExports = {
                 L"RayGen", L"Miss", L"HitGroup", L"SphereHitGroup", L"MotionTriangleHitGroup", L"SoftwareTraversal"};
             if (pathTransport)
-                for (const auto* name : PathCallableNames)
+                for (const wchar_t* name : PathCallableNames)
                     associatedExports.push_back(name);
             if (vcm)
                 for (UINT stage = DxrVcm::LightStage; stage <= DxrVcm::CommitStage; ++stage)
@@ -1142,9 +1149,7 @@ namespace RayTracing
             description.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
             description.NumSubobjects = static_cast<UINT>(subobjects.size());
             description.pSubobjects = subobjects.data();
-            if (DiagnosticInfo) std::fprintf(stderr, "DXR pipeline begin: %zu bytes\n", shaderBytecodeSize);
             HRESULT result = Device->CreateStateObject(&description, IID_PPV_ARGS(&pipeline.StateObject));
-            if (DiagnosticInfo) std::fprintf(stderr, "DXR pipeline end: 0x%08lx\n", static_cast<unsigned long>(result));
             if (FAILED(result))
             {
                 error = HResultMessage("ID3D12Device5::CreateStateObject", result);
@@ -1157,11 +1162,6 @@ namespace RayTracing
                 return false;
             }
 
-            if (DiagnosticInfo)
-                std::fprintf(stderr, "DXR stack bytes: raygen=%llu callable=%llu pipeline=%llu\n",
-                    static_cast<unsigned long long>(pipeline.Properties->GetShaderStackSize(L"RayGen")),
-                    static_cast<unsigned long long>(pipeline.Properties->GetShaderStackSize(L"SoftwareTraversal")),
-                    static_cast<unsigned long long>(pipeline.Properties->GetPipelineStackSize()));
 
             const void* rayGeneration = pipeline.Properties->GetShaderIdentifier(L"RayGen");
             const void* miss = pipeline.Properties->GetShaderIdentifier(L"Miss");
@@ -1232,15 +1232,23 @@ namespace RayTracing
             // Calls run on the serialized RHI queue. Compile each native pipeline
             // on first use, keeping device discovery and the editor thread free
             // of compilation for unused integrators. Publish only a complete PSO.
-            if (pipeline.StateObject) return true;
+            if (pipeline.StateObject)
+                return true;
             Pipeline compiled;
-            if (!CreateRayTracingStateObject(bytecode, size, compiled, error, integratorRoot, kind)) return false;
+            if (!CreateRayTracingStateObject(bytecode, size, compiled, error, integratorRoot, kind))
+                return false;
             pipeline = std::move(compiled);
             return true;
         }
 
-        bool EnsureIntegratorPipeline(Algorithm integrator, const Pipeline*& pipeline, std::string& error) const
+        bool EnsureIntegratorPipeline(Algorithm integrator, const Pipeline*& pipeline, std::string& error,
+                                      bool preview = false) const
         {
+            if (preview)
+            {
+                pipeline = &PreviewPipeline;
+                return EnsurePipeline(Detail::DxrPreviewDxil, sizeof(Detail::DxrPreviewDxil), PreviewPipeline, error);
+            }
             switch (integrator)
             {
             case Algorithm::PointBasedGlobalIllumination:
@@ -1249,7 +1257,10 @@ namespace RayTracing
                     const HRESULT status = Device->CreateRootSignature(0, Detail::DxrPointGiRootSignature,
                         sizeof(Detail::DxrPointGiRootSignature), IID_PPV_ARGS(&PointGiRoot));
                     if (FAILED(status))
-                    { error = HResultMessage("Creating the DXR Point GI root signature", status); return false; }
+                    {
+                        error = HResultMessage("Creating the DXR Point GI root signature", status);
+                        return false;
+                    }
                 }
                 pipeline = &PointGiPipeline;
                 return EnsurePipeline(Detail::DxrPointGiDxil, sizeof(Detail::DxrPointGiDxil), PointGiPipeline,
@@ -1259,12 +1270,6 @@ namespace RayTracing
                 return EnsurePipeline(Detail::DxrWhittedDxil, sizeof(Detail::DxrWhittedDxil), WhittedPipeline, error);
             case Algorithm::PathTracing:
                 pipeline = &PathTracingPipeline;
-                // Explicit diagnostic bytecode keeps compiler experiments on the
-                // same native RHI, callable exports and payload ABI. Normal jobs
-                // use the embedded HLSL shared by offline rendering and preview.
-                if (!DiagnosticPathBytecode.empty())
-                    return EnsurePipeline(DiagnosticPathBytecode.data(), DiagnosticPathBytecode.size(),
-                                          PathTracingPipeline, error, nullptr, IntegratorLibrary::PathTracing);
                 return EnsurePipeline(Detail::DxrPathTracingDxil, sizeof(Detail::DxrPathTracingDxil),
                                       PathTracingPipeline, error, nullptr, IntegratorLibrary::PathTracing);
             case Algorithm::DistributedRayTracing:
@@ -1421,7 +1426,6 @@ namespace RayTracing
                 if (waitResult != WAIT_OBJECT_0)
                 {
                     const HRESULT removedReason = Device->GetDeviceRemovedReason();
-                    ReportDeviceRemoval();
                     error = FAILED(removedReason)
                         ? HResultMessage("DXR device removal", removedReason)
                         : waitResult == WAIT_TIMEOUT
@@ -1438,20 +1442,9 @@ namespace RayTracing
             if (FAILED(result))
             {
                 error = HResultMessage("DXR device removal", result);
-                ReportDeviceRemoval();
                 return false;
             }
             return true;
-        }
-
-        void ReportDeviceRemoval() const
-        {
-            if (!DiagnosticInfo) return;
-            ComPtr<ID3D12DeviceRemovedExtendedData> dred;
-            D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
-            if (SUCCEEDED(Device.As(&dred)) && SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)))
-                std::fprintf(stderr, "DXR page fault VA: 0x%llx\n",
-                    static_cast<unsigned long long>(fault.PageFaultVA));
         }
 
         void AppendTriangle(
@@ -1549,18 +1542,10 @@ namespace RayTracing
                 // merely nextafter(0) could be flushed to zero by the GPU.
                 const float finiteLimit = std::numeric_limits<float>::max();
                 const float expandedRadius = std::nextafter(source.Radius, finiteLimit);
-                const auto outwardBound = [expandedRadius, finiteLimit](float center, bool upper)
-                {
-                    const double exact = static_cast<double>(center)
-                        + (upper ? static_cast<double>(expandedRadius) : -static_cast<double>(expandedRadius));
-                    const float rounded = static_cast<float>(std::clamp(
-                        exact, -static_cast<double>(finiteLimit), static_cast<double>(finiteLimit)));
-                    return std::nextafter(rounded, upper ? finiteLimit : -finiteLimit);
-                };
                 sphereBounds.push_back({
-                    outwardBound(source.Center.X, false), outwardBound(source.Center.Y, false),
-                    outwardBound(source.Center.Z, false), outwardBound(source.Center.X, true),
-                    outwardBound(source.Center.Y, true), outwardBound(source.Center.Z, true)});
+                    OutwardSphereBound(source.Center.X, false, expandedRadius, finiteLimit), OutwardSphereBound(source.Center.Y, false, expandedRadius, finiteLimit),
+                    OutwardSphereBound(source.Center.Z, false, expandedRadius, finiteLimit), OutwardSphereBound(source.Center.X, true, expandedRadius, finiteLimit),
+                    OutwardSphereBound(source.Center.Y, true, expandedRadius, finiteLimit), OutwardSphereBound(source.Center.Z, true, expandedRadius, finiteLimit)});
             }
             return true;
         }
@@ -1581,7 +1566,7 @@ namespace RayTracing
                     error = "DXR instance packing was cancelled.";
                     return false;
                 }
-                const auto& source = *plan.Objects[object];
+                const Arvo::RayTracing::SceneGeometry& source = *plan.Objects[object];
                 if (uint64_t(triangles.size()) + source.Triangles.size() >
                         std::numeric_limits<uint32_t>::max() / 3 ||
                     uint64_t(triangles.size()) + source.Triangles.size() + spheres.size() +
@@ -1611,6 +1596,16 @@ namespace RayTracing
                 StoreFloat4(material.Specular, source.SpecularColor, 0.0f);
                 StoreFloat4(material.Emission, source.Emission, 0.0f);
                 material.DiffuseTextureIndex = source.DiffuseTextureIndex;
+                material.RoughnessTextureIndex = source.RoughnessTextureIndex;
+                material.EmissionTextureIndex = source.EmissionTextureIndex;
+                material.ExteriorAbbeNumber = source.ExteriorAbbeNumber;
+                material.InteriorAbbeNumber = source.InteriorAbbeNumber;
+                StoreFloat4(material.InteriorAbsorption, source.InteriorAbsorption, 0.0f);
+                material.NormalTextureIndex = source.NormalTextureIndex;
+                material.OpacityTextureIndex = source.OpacityTextureIndex;
+                material.Opacity = source.Opacity;
+                material.AlphaCutoff = source.AlphaCutoff;
+                material.NormalScale = source.NormalScale;
                 material.SampledEmitter = source.SampledEmitter ? 1u : 0u;
                 material.Model = static_cast<uint32_t>(source.Model);
                 material.Optical[0] = source.MicrofacetSlope;
@@ -1809,7 +1804,7 @@ namespace RayTracing
                         error = "DXR instance acceleration exceeds raw buffer addressing.";
                         return false;
                     }
-                    auto& range = plan.Ranges[object];
+                    Arvo::RayTracing::DxrInstances::GeometryRange& range = plan.Ranges[object];
                     range.NodeBytes = uint32_t(packed.Nodes.size());
                     range.NodeCount = local.NodeCount;
                     range.ReferenceOffset = uint32_t(packed.References.size());
@@ -1822,7 +1817,7 @@ namespace RayTracing
                     packed.References.insert(packed.References.end(), local.References.begin(),
                                              local.References.end());
                 }
-                for (auto& record : plan.Records)
+                for (Arvo::RayTracing::DxrInstances::Record& record : plan.Records)
                 {
                     const uint32_t first = record.Geometry.FirstPrimitive;
                     record.Geometry = plan.Ranges[record.Geometry.ObjectIndex];
@@ -1871,7 +1866,7 @@ namespace RayTracing
                               D3D12_RESOURCE_FLAG_NONE, buffers.Readback, error))
                 return false;
             commands->CopyBufferRegion(buffers.Error.Get(), 0, buffers.Zero.Get(), 0, sizeof(uint32_t));
-            auto transition = TransitionBarrier(buffers.Error.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_BARRIER transition = TransitionBarrier(buffers.Error.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->ResourceBarrier(1, &transition);
             return true;
@@ -1928,24 +1923,59 @@ namespace RayTracing
             AccelerationOptions accelerationType, const Detail::CancellationProbe& cancellation) const
         {
             RayQueryResult query;
+            const std::shared_ptr<const Scene> cachedOwner = ResidentOwner.lock();
+            const bool reuseResident = cachedOwner.get() == &scene && Resident &&
+                accelerationType.Type == AccelerationType::Bvh &&
+                accelerationType.BvhPolicy == BvhBuildPolicy::Default;
             if (!ValidateAcceleration(accelerationType, query.Error)
-                || !ValidateRayQueries(rays, query.Error) || !ValidateDxrScene(scene, query.Error))
+                || !ValidateRayQueries(rays, query.Error) ||
+                (!reuseResident && !ValidateDxrScene(scene, query.Error)))
                 return query;
-            if (cancellation()) { query.Status = RenderStatus::Cancelled; return query; }
-            if (rays.empty()) { query.Status = RenderStatus::Completed; return query; }
+            if (cancellation())
+            {
+                query.Status = RenderStatus::Cancelled;
+                return query;
+            }
+            if (rays.empty())
+            {
+                query.Status = RenderStatus::Completed;
+                return query;
+            }
             if (!EnsurePipeline(Detail::DxrRayQueriesDxil, sizeof(Detail::DxrRayQueriesDxil), RayQueryPipeline, query.Error))
                 return query;
-            if (cancellation()) { query.Status = RenderStatus::Cancelled; return query; }
-
-            std::vector<GpuVertex> vertices;
-            std::vector<GpuTriangle> triangles;
-            std::vector<GpuSphere> spheres;
-            std::vector<D3D12_RAYTRACING_AABB> sphereBounds;
-            DxrInstances::Hierarchy instancePlan;
-            if (!BuildSceneGeometry(scene,cancellation,instancePlan,vertices,triangles,spheres,sphereBounds,query.Error))
+            if (cancellation())
             {
-                if (cancellation()) { query.Status = RenderStatus::Cancelled; query.Error.clear(); }
+                query.Status = RenderStatus::Cancelled;
                 return query;
+            }
+
+            // Denoising queries observe the same immutable scene as transport.
+            // Reuse its uploads and BVH instead of rebuilding them per image band.
+            const std::shared_ptr<ResidentScene> resident = reuseResident ? Resident : std::make_shared<ResidentScene>();
+            std::vector<GpuVertex>& vertices = resident->Vertices;
+            std::vector<GpuTriangle>& triangles = resident->Triangles;
+            std::vector<GpuSphere>& spheres = resident->Spheres;
+            std::vector<D3D12_RAYTRACING_AABB>& sphereBounds = resident->SphereBounds;
+            DxrInstances::Hierarchy& instancePlan = resident->Instances;
+            if (!reuseResident && !BuildSceneGeometry(scene,cancellation,instancePlan,vertices,triangles,spheres,sphereBounds,query.Error))
+            {
+                if (cancellation())
+                {
+                    query.Status = RenderStatus::Cancelled;
+                    query.Error.clear();
+                }
+                return query;
+            }
+            std::vector<GpuMaterial>& materials = resident->Materials;
+            std::vector<GpuLight>& lights = resident->Lights;
+            Detail::PackedRayTextureAtlas& textureAtlas = resident->Textures;
+            if (!reuseResident)
+            {
+                BuildShadingData(scene, materials, lights);
+                if (!Detail::BuildRayTextureAtlas(scene, textureAtlas, query.Error))
+                {
+                    return query;
+                }
             }
             std::vector<GpuQueryRay> packedRays(rays.size());
             for (size_t index = 0; index < rays.size(); ++index)
@@ -1955,54 +1985,76 @@ namespace RayTracing
                 packedRays[index].MinimumDistance = rays[index].MinDistance;
                 packedRays[index].MaximumDistance = rays[index].MaxDistance;
             }
-            ComPtr<ID3D12Resource> vertexBuffer;
-            ComPtr<ID3D12Resource> triangleBuffer;
-            ComPtr<ID3D12Resource> sphereBuffer;
-            ComPtr<ID3D12Resource> sphereBoundsBuffer;
+            ComPtr<ID3D12Resource>& vertexBuffer = resident->VertexBuffer;
+            ComPtr<ID3D12Resource>& triangleBuffer = resident->TriangleBuffer;
+            ComPtr<ID3D12Resource>& sphereBuffer = resident->SphereBuffer;
+            ComPtr<ID3D12Resource>& sphereBoundsBuffer = resident->SphereBoundsBuffer;
+            ComPtr<ID3D12Resource>& materialBuffer = resident->MaterialBuffer;
+            ComPtr<ID3D12Resource>& textureDescriptorBuffer = resident->TextureDescriptors;
+            ComPtr<ID3D12Resource>& textureTexelBuffer = resident->TextureTexels;
             ComPtr<ID3D12Resource> rayBuffer;
             ComPtr<ID3D12Resource> hitBuffer;
             ComPtr<ID3D12Resource> readback;
             const uint64_t outputBytes = rays.size() * sizeof(RayQueryHit);
-            if (!CreateUploadBuffer(vertices.data(), vertices.size() * sizeof(GpuVertex), vertexBuffer, query.Error)
+            if (!reuseResident && (!CreateUploadBuffer(vertices.data(), vertices.size() * sizeof(GpuVertex), vertexBuffer, query.Error)
                 || !CreateUploadBuffer(triangles.data(), triangles.size() * sizeof(GpuTriangle), triangleBuffer, query.Error)
                 || !CreateUploadBuffer(spheres.data(), spheres.size() * sizeof(GpuSphere), sphereBuffer, query.Error)
                 || !CreateUploadBuffer(sphereBounds.data(), sphereBounds.size() * sizeof(D3D12_RAYTRACING_AABB),
                     sphereBoundsBuffer, query.Error)
-                || !CreateUploadBuffer(packedRays.data(), packedRays.size() * sizeof(GpuQueryRay), rayBuffer, query.Error)
+                || !CreateUploadBuffer(materials.data(), materials.size() * sizeof(GpuMaterial), materialBuffer, query.Error)
+                || !CreateUploadBuffer(textureAtlas.Descriptors.data(),
+                    textureAtlas.Descriptors.size() * sizeof(Detail::PackedRayTextureDescriptor),
+                    textureDescriptorBuffer, query.Error)
+                || !CreateUploadBuffer(textureAtlas.Texels.data(), textureAtlas.Texels.size() * sizeof(uint32_t),
+                    textureTexelBuffer, query.Error)))
+            {
+                return query;
+            }
+            if (!CreateUploadBuffer(packedRays.data(), packedRays.size() * sizeof(GpuQueryRay), rayBuffer, query.Error)
                 || !CreateBuffer(outputBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, hitBuffer, query.Error)
                 || !CreateBuffer(outputBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_FLAG_NONE, readback, query.Error)) return query;
+                    D3D12_RESOURCE_FLAG_NONE, readback, query.Error))
+                return query;
 
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12GraphicsCommandList> baseCommandList;
             ComPtr<ID3D12GraphicsCommandList4> commandList;
             HRESULT result = Device->CreateCommandAllocator(
                 D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
-            if (SUCCEEDED(result)) result = Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                allocator.Get(), nullptr, IID_PPV_ARGS(&baseCommandList));
-            if (SUCCEEDED(result)) result = baseCommandList.As(&commandList);
+            if (SUCCEEDED(result))
+                result = Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                   allocator.Get(), nullptr, IID_PPV_ARGS(&baseCommandList));
+            if (SUCCEEDED(result))
+                result = baseCommandList.As(&commandList);
             if (FAILED(result))
             {
                 query.Error = HResultMessage("Creating the DXR query command list", result);
                 return query;
             }
-            AccelerationResources acceleration;
+            AccelerationResources& acceleration = resident->Acceleration;
             SoftwareAccelerationResources software;
             if (!PrepareSoftwareAcceleration(scene, accelerationType, cancellation, software, query.Error, instancePlan))
             {
-                if (cancellation()) query.Status = RenderStatus::Cancelled;
+                if (cancellation())
+                    query.Status = RenderStatus::Cancelled;
                 return query;
             }
             InstanceResources instanceBuffers;
-            if (!PrepareInstances(instancePlan,instanceBuffers,commandList.Get(),query.Error)) return query;
+            if (!PrepareInstances(instancePlan, instanceBuffers, commandList.Get(), query.Error))
+                return query;
             if (accelerationType.Type == AccelerationType::Bvh
                 && accelerationType.BvhPolicy == BvhBuildPolicy::Default
+                && !reuseResident
                 && !BuildAcceleration(commandList.Get(), static_cast<uint32_t>(vertices.size()),
                 static_cast<uint32_t>(spheres.size()), vertexBuffer.Get(), sphereBoundsBuffer.Get(),
                 acceleration, query.Error, instancePlan, cancellation))
             {
-                if (cancellation()) { query.Status = RenderStatus::Cancelled; query.Error.clear(); }
+                if (cancellation())
+                {
+                    query.Status = RenderStatus::Cancelled;
+                    query.Error.clear();
+                }
                 return query;
             }
             result = commandList->Close();
@@ -2011,10 +2063,18 @@ namespace RayTracing
                 query.Error = HResultMessage("Closing the DXR query build command list", result);
                 return query;
             }
-            if (!ExecuteAndWait(commandList.Get(), query.Error)) return query;
-            if (cancellation()) { query.Status = RenderStatus::Cancelled; return query; }
+            if (!ExecuteAndWait(commandList.Get(), query.Error))
+                return query;
+            if (cancellation())
+            {
+                query.Status = RenderStatus::Cancelled;
+                return query;
+            }
 
             GpuConstants constants{};
+            constants.MaterialCount = uint32_t(materials.size());
+            constants.TextureCount = uint32_t(textureAtlas.MaterialTextureCount);
+            constants.TextureTexelCount = uint32_t(textureAtlas.Texels.size());
             constants.InstanceCount = uint32_t(instancePlan.Records.size());
             constants.InstanceNodeCount = uint32_t(instancePlan.Nodes.size());
             StoreAccelerationConstants(constants, accelerationType, software);
@@ -2026,9 +2086,11 @@ namespace RayTracing
             ComPtr<ID3D12Resource> constantBuffer;
             ComPtr<ID3D12Resource> shaderTable;
             if (!CreateUploadBuffer(constantData.data(), constantData.size(), constantBuffer, query.Error)
-                || !CreateShaderTable(RayQueryPipeline, shaderTable, query.Error)) return query;
+                || !CreateShaderTable(RayQueryPipeline, shaderTable, query.Error))
+                return query;
             result = allocator->Reset();
-            if (SUCCEEDED(result)) result = commandList->Reset(allocator.Get(), nullptr);
+            if (SUCCEEDED(result))
+                result = commandList->Reset(allocator.Get(), nullptr);
             if (FAILED(result))
             {
                 query.Error = HResultMessage("Resetting the DXR query command list", result);
@@ -2041,6 +2103,9 @@ namespace RayTracing
                 acceleration.TopLevel ? acceleration.TopLevel->GetGPUVirtualAddress() : 0);
             commandList->SetComputeRootShaderResourceView(3, vertexBuffer->GetGPUVirtualAddress());
             commandList->SetComputeRootShaderResourceView(4, triangleBuffer->GetGPUVirtualAddress());
+            commandList->SetComputeRootShaderResourceView(5, materialBuffer->GetGPUVirtualAddress());
+            commandList->SetComputeRootShaderResourceView(7, textureDescriptorBuffer->GetGPUVirtualAddress());
+            commandList->SetComputeRootShaderResourceView(8, textureTexelBuffer->GetGPUVirtualAddress());
             commandList->SetComputeRootConstantBufferView(9, constantBuffer->GetGPUVirtualAddress());
             commandList->SetComputeRootShaderResourceView(11, sphereBuffer->GetGPUVirtualAddress());
             commandList->SetComputeRootShaderResourceView(12, rayBuffer->GetGPUVirtualAddress());
@@ -2062,9 +2127,15 @@ namespace RayTracing
                 query.Error = HResultMessage("Closing the DXR query dispatch command list", result);
                 return query;
             }
-            if (!ExecuteAndWait(commandList.Get(), query.Error)) return query;
-            if (cancellation()) { query.Status = RenderStatus::Cancelled; return query; }
-            if (!CheckInstanceError(instanceBuffers,query.Error)) return query;
+            if (!ExecuteAndWait(commandList.Get(), query.Error))
+                return query;
+            if (cancellation())
+            {
+                query.Status = RenderStatus::Cancelled;
+                return query;
+            }
+            if (!CheckInstanceError(instanceBuffers, query.Error))
+                return query;
             void* data = nullptr;
             const D3D12_RANGE range{0, static_cast<SIZE_T>(outputBytes)};
             result = readback->Map(0, &range, &data);
@@ -2112,73 +2183,101 @@ namespace RayTracing
                                        0,
                                        0,
                                        DxrBdpt::ClearPass};
-            auto reset = [&] {
-                HRESULT result = allocator->Reset();
-                if (SUCCEEDED(result))
-                    result = commands->Reset(allocator, nullptr);
-                if (FAILED(result))
+            struct ResetCallable
+            {
+                ID3D12CommandAllocator *& allocator;
+                ID3D12GraphicsCommandList4 *& commands;
+                std::string& error;
+                const std::function<void ()>& bindScene;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Resetting DXR BDPT commands", result);
-                    return false;
+                    HRESULT result = allocator->Reset();
+                    if (SUCCEEDED(result))
+                        result = commands->Reset(allocator, nullptr);
+                    if (FAILED(result))
+                    {
+                        error = HResultMessage("Resetting DXR BDPT commands", result);
+                        return false;
+                    }
+                    bindScene();
+                    return true;
                 }
-                bindScene();
-                return true;
             };
-            auto dispatch = [&](uint32_t stage, uint32_t width, uint32_t height) {
-                controls.Stage = stage;
-                commands->SetComputeRootShaderResourceView(DxrBdpt::EmitterRoot,
-                                                           sources->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrBdpt::VerticesRoot,
-                                                            vertices->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrBdpt::PassRoot, pass->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrBdpt::ErrorRoot,
-                                                            failures->GetGPUVirtualAddress());
-                commands->SetComputeRoot32BitConstants(DxrBdpt::ControlsRoot,
-                                                       sizeof(controls) / sizeof(uint32_t), &controls, 0);
-                auto description = MakeDispatch(shaderTable, width, height);
-                commands->DispatchRays(&description);
-                // Publish splats, path scratch, film and counters before the next
-                // stage. Each trace dispatch owns disjoint path scratch records.
-                const D3D12_RESOURCE_BARRIER barriers[] = {
-                    UavBarrier(nullptr),
-                    TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_COPY_SOURCE)};
-                commands->ResourceBarrier(UINT(std::size(barriers)), barriers);
-                commands->CopyResource(readback.Get(), failures.Get());
-                const auto restoreError = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restoreError);
-                CopyInstanceError(commands, instances);
-                const auto restoreInstances =
-                    TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restoreInstances);
-                HRESULT result = commands->Close();
-                if (FAILED(result))
+            ResetCallable reset{allocator, commands, error, bindScene};
+            struct DispatchCallable5
+            {
+                const Impl* capturedOwner;
+                DxrBdpt::Controls& controls;
+                ID3D12GraphicsCommandList4 *& commands;
+                ComPtr<ID3D12Resource>& sources;
+                ComPtr<ID3D12Resource>& vertices;
+                ComPtr<ID3D12Resource>& pass;
+                ComPtr<ID3D12Resource>& failures;
+                ID3D12Resource *& shaderTable;
+                ComPtr<ID3D12Resource>& readback;
+                const InstanceResources& instances;
+                std::string& error;
+                ResetCallable& reset;
+
+                bool operator()(uint32_t stage, uint32_t width, uint32_t height) const
                 {
-                    error = HResultMessage("Closing DXR BDPT commands", result);
-                    return false;
+                    controls.Stage = stage;
+                    commands->SetComputeRootShaderResourceView(DxrBdpt::EmitterRoot,
+                                                               sources->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrBdpt::VerticesRoot,
+                                                                vertices->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrBdpt::PassRoot, pass->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrBdpt::ErrorRoot,
+                                                                failures->GetGPUVirtualAddress());
+                    commands->SetComputeRoot32BitConstants(DxrBdpt::ControlsRoot,
+                                                           sizeof(controls) / sizeof(uint32_t), &controls, 0);
+                    D3D12_DISPATCH_RAYS_DESC description = capturedOwner->MakeDispatch(shaderTable, width, height);
+                    commands->DispatchRays(&description);
+                    // Publish splats, path scratch, film and counters before the next
+                    // stage. Each trace dispatch owns disjoint path scratch records.
+                    const D3D12_RESOURCE_BARRIER barriers[] = {
+                        UavBarrier(nullptr),
+                        TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                    commands->ResourceBarrier(UINT(std::size(barriers)), barriers);
+                    commands->CopyResource(readback.Get(), failures.Get());
+                    const D3D12_RESOURCE_BARRIER restoreError = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restoreError);
+                    capturedOwner->CopyInstanceError(commands, instances);
+                    const D3D12_RESOURCE_BARRIER restoreInstances =
+                        TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restoreInstances);
+                    HRESULT result = commands->Close();
+                    if (FAILED(result))
+                    {
+                        error = HResultMessage("Closing DXR BDPT commands", result);
+                        return false;
+                    }
+                    if (!capturedOwner->ExecuteAndWait(commands, error) || !capturedOwner->CheckInstanceError(instances, error))
+                        return false;
+                    void* mapped = nullptr;
+                    const D3D12_RANGE read{0, sizeof(uint32_t)}, noWrite{0, 0};
+                    result = readback->Map(0, &read, &mapped);
+                    if (FAILED(result))
+                    {
+                        error = HResultMessage("Mapping DXR BDPT numerical status", result);
+                        return false;
+                    }
+                    uint32_t status;
+                    std::memcpy(&status, mapped, sizeof(status));
+                    readback->Unmap(0, &noWrite);
+                    if (status)
+                    {
+                        error = "DXR BDPT encountered nonfinite path or film arithmetic.";
+                        return false;
+                    }
+                    return reset();
                 }
-                if (!ExecuteAndWait(commands, error) || !CheckInstanceError(instances, error))
-                    return false;
-                void* mapped = nullptr;
-                const D3D12_RANGE read{0, sizeof(uint32_t)}, noWrite{0, 0};
-                result = readback->Map(0, &read, &mapped);
-                if (FAILED(result))
-                {
-                    error = HResultMessage("Mapping DXR BDPT numerical status", result);
-                    return false;
-                }
-                uint32_t status;
-                std::memcpy(&status, mapped, sizeof(status));
-                readback->Unmap(0, &noWrite);
-                if (status)
-                {
-                    error = "DXR BDPT encountered nonfinite path or film arithmetic.";
-                    return false;
-                }
-                return reset();
             };
+            DispatchCallable5 dispatch{this, controls, commands, sources, vertices, pass, failures, shaderTable, readback, instances, error, reset};
             // Cropped jobs still launch every global light path. The sensor walk
             // is omitted outside the tile, but incoming lens splats are retained.
             // No partly accumulated pass is exposed when cancellation interrupts.
@@ -2240,74 +2339,103 @@ namespace RayTracing
             controls.Seed = options.Seed ^ constants.SamplingSeed;
             controls.LargeStepProbability = options.LargeStepProbability;
             controls.MutationScale = options.MutationScale;
-            auto reset = [&] {
-                HRESULT result = allocator->Reset();
-                if (SUCCEEDED(result))
-                    result = commands->Reset(allocator, nullptr);
-                if (FAILED(result))
+            struct ResetCallable2
+            {
+                ID3D12CommandAllocator *& allocator;
+                ID3D12GraphicsCommandList4 *& commands;
+                std::string& error;
+                const std::function<void ()>& bindScene;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Resetting DXR MLT commands", result);
-                    return false;
+                    HRESULT result = allocator->Reset();
+                    if (SUCCEEDED(result))
+                        result = commands->Reset(allocator, nullptr);
+                    if (FAILED(result))
+                    {
+                        error = HResultMessage("Resetting DXR MLT commands", result);
+                        return false;
+                    }
+                    bindScene();
+                    return true;
                 }
-                bindScene();
-                return true;
             };
-            auto dispatch = [&](uint32_t stage, uint32_t width, uint32_t height) {
-                if (cancellation())
-                    return false;
-                controls.Stage = stage;
-                commands->SetComputeRootShaderResourceView(DxrMlt::EmitterRoot,
-                                                           emitters->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrMlt::ArenaRoot, arena->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrMlt::PassRoot, pass->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrMlt::ErrorRoot,
-                                                            failures->GetGPUVirtualAddress());
-                commands->SetComputeRoot32BitConstants(DxrMlt::ControlsRoot,
-                                                       sizeof(controls) / sizeof(uint32_t), &controls, 0);
-                auto description = MakeDispatch(shaderTable, width, height);
-                commands->DispatchRays(&description);
-                // The arena contains disjoint chain records. A global UAV barrier
-                // publishes both chain state and colliding film splats between stages.
-                const D3D12_RESOURCE_BARRIER barriers[] = {
-                    UavBarrier(nullptr),
-                    TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_COPY_SOURCE)};
-                commands->ResourceBarrier(UINT(std::size(barriers)), barriers);
-                commands->CopyResource(readback.Get(), failures.Get());
-                const auto restoreError = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restoreError);
-                CopyInstanceError(commands, instances);
-                const auto restoreInstances =
-                    TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restoreInstances);
-                HRESULT result = commands->Close();
-                if (FAILED(result))
+            ResetCallable2 reset{allocator, commands, error, bindScene};
+            struct DispatchCallable6
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                DxrMlt::Controls& controls;
+                ID3D12GraphicsCommandList4 *& commands;
+                ComPtr<ID3D12Resource>& emitters;
+                ComPtr<ID3D12Resource>& arena;
+                ComPtr<ID3D12Resource>& pass;
+                ComPtr<ID3D12Resource>& failures;
+                ID3D12Resource *& shaderTable;
+                ComPtr<ID3D12Resource>& readback;
+                const InstanceResources& instances;
+                std::string& error;
+                ResetCallable2& reset;
+
+                bool operator()(uint32_t stage, uint32_t width, uint32_t height) const
                 {
-                    error = HResultMessage("Closing DXR MLT commands", result);
-                    return false;
+                    if (cancellation())
+                        return false;
+                    controls.Stage = stage;
+                    commands->SetComputeRootShaderResourceView(DxrMlt::EmitterRoot,
+                                                               emitters->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrMlt::ArenaRoot, arena->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrMlt::PassRoot, pass->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrMlt::ErrorRoot,
+                                                                failures->GetGPUVirtualAddress());
+                    commands->SetComputeRoot32BitConstants(DxrMlt::ControlsRoot,
+                                                           sizeof(controls) / sizeof(uint32_t), &controls, 0);
+                    D3D12_DISPATCH_RAYS_DESC description = capturedOwner->MakeDispatch(shaderTable, width, height);
+                    commands->DispatchRays(&description);
+                    // The arena contains disjoint chain records. A global UAV barrier
+                    // publishes both chain state and colliding film splats between stages.
+                    const D3D12_RESOURCE_BARRIER barriers[] = {
+                        UavBarrier(nullptr),
+                        TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                    commands->ResourceBarrier(UINT(std::size(barriers)), barriers);
+                    commands->CopyResource(readback.Get(), failures.Get());
+                    const D3D12_RESOURCE_BARRIER restoreError = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restoreError);
+                    capturedOwner->CopyInstanceError(commands, instances);
+                    const D3D12_RESOURCE_BARRIER restoreInstances =
+                        TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restoreInstances);
+                    HRESULT result = commands->Close();
+                    if (FAILED(result))
+                    {
+                        error = HResultMessage("Closing DXR MLT commands", result);
+                        return false;
+                    }
+                    if (!capturedOwner->ExecuteAndWait(commands, error) || !capturedOwner->CheckInstanceError(instances, error))
+                        return false;
+                    void* mapped = nullptr;
+                    const D3D12_RANGE read{0, sizeof(uint32_t)}, noWrite{0, 0};
+                    result = readback->Map(0, &read, &mapped);
+                    if (FAILED(result))
+                    {
+                        error = HResultMessage("Mapping DXR MLT numerical status", result);
+                        return false;
+                    }
+                    uint32_t status;
+                    std::memcpy(&status, mapped, sizeof(status));
+                    readback->Unmap(0, &noWrite);
+                    if (status)
+                    {
+                        error = "DXR MLT encountered invalid path, state or film arithmetic.";
+                        return false;
+                    }
+                    return reset();
                 }
-                if (!ExecuteAndWait(commands, error) || !CheckInstanceError(instances, error))
-                    return false;
-                void* mapped = nullptr;
-                const D3D12_RANGE read{0, sizeof(uint32_t)}, noWrite{0, 0};
-                result = readback->Map(0, &read, &mapped);
-                if (FAILED(result))
-                {
-                    error = HResultMessage("Mapping DXR MLT numerical status", result);
-                    return false;
-                }
-                uint32_t status;
-                std::memcpy(&status, mapped, sizeof(status));
-                readback->Unmap(0, &noWrite);
-                if (status)
-                {
-                    error = "DXR MLT encountered invalid path, state or film arithmetic.";
-                    return false;
-                }
-                return reset();
             };
+            DispatchCallable6 dispatch{this, cancellation, controls, commands, emitters, arena, pass, failures, shaderTable, readback, instances, error, reset};
             if (!dispatch(DxrMlt::Clear, constants.Width, constants.Height))
                 return false;
             for (uint32_t first = 0; first < options.BootstrapSamples; first += DxrMlt::BootstrapBatch)
@@ -2431,28 +2559,46 @@ namespace RayTracing
                 error = HResultMessage("Creating DXR dicing commands", status);
                 return false;
             }
-            const auto finish = [&] {
-                const HRESULT hr = commands->Close();
-                if (FAILED(hr))
+            struct FinishCallable
+            {
+                const Impl* capturedOwner;
+                ComPtr<ID3D12GraphicsCommandList4>& commands;
+                std::string& error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Closing DXR dicing commands", hr);
-                    return false;
+                    const HRESULT hr = commands->Close();
+                    if (FAILED(hr))
+                    {
+                        error = HResultMessage("Closing DXR dicing commands", hr);
+                        return false;
+                    }
+                    return capturedOwner->ExecuteAndWait(commands.Get(), error);
                 }
-                return ExecuteAndWait(commands.Get(), error);
             };
-            const auto begin = [&] {
-                HRESULT hr = allocator->Reset();
-                if (SUCCEEDED(hr))
-                    hr = commands->Reset(allocator.Get(), nullptr);
-                if (FAILED(hr))
+            const FinishCallable finish{this, commands, error};
+            struct BeginCallable
+            {
+                ComPtr<ID3D12CommandAllocator>& allocator;
+                ComPtr<ID3D12GraphicsCommandList4>& commands;
+                std::string& error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Resetting DXR dicing commands", hr);
-                    return false;
+                    HRESULT hr = allocator->Reset();
+                    if (SUCCEEDED(hr))
+                        hr = commands->Reset(allocator.Get(), nullptr);
+                    if (FAILED(hr))
+                    {
+                        error = HResultMessage("Resetting DXR dicing commands", hr);
+                        return false;
+                    }
+                    return true;
                 }
-                return true;
             };
+            const BeginCallable begin{allocator, commands, error};
             commands->CopyBufferRegion(output.Get(), 0, clear.Get(), 0, bytes);
-            const auto initial = TransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            const D3D12_RESOURCE_BARRIER initial = TransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->ResourceBarrier(1, &initial);
             if (cancelled() || !finish())
@@ -2475,14 +2621,14 @@ namespace RayTracing
                 dispatch.Width = controls.Dispatch.Y;
                 dispatch.Height = dispatch.Depth = 1;
                 commands->DispatchRays(&dispatch);
-                const auto barrier = UavBarrier(output.Get());
+                const D3D12_RESOURCE_BARRIER barrier = UavBarrier(output.Get());
                 commands->ResourceBarrier(1, &barrier);
                 if (!finish())
                     return false;
             }
             if (cancelled() || !begin())
                 return false;
-            const auto ready = TransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            const D3D12_RESOURCE_BARRIER ready = TransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
             commands->ResourceBarrier(1, &ready);
             commands->CopyBufferRegion(readback.Get(), 0, output.Get(), 0, bytes);
@@ -2625,28 +2771,46 @@ namespace RayTracing
                 error = HResultMessage("Creating DXR temporal commands", status);
                 return false;
             }
-            const auto finish = [&] {
-                const HRESULT closed = commands->Close();
-                if (FAILED(closed))
+            struct FinishCallable2
+            {
+                const Impl* capturedOwner;
+                ComPtr<ID3D12GraphicsCommandList4>& commands;
+                std::string& error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Closing DXR temporal commands", closed);
-                    return false;
+                    const HRESULT closed = commands->Close();
+                    if (FAILED(closed))
+                    {
+                        error = HResultMessage("Closing DXR temporal commands", closed);
+                        return false;
+                    }
+                    return capturedOwner->ExecuteAndWait(commands.Get(), error);
                 }
-                return ExecuteAndWait(commands.Get(), error);
             };
-            const auto begin = [&] {
-                HRESULT reset = allocator->Reset();
-                if (SUCCEEDED(reset))
-                    reset = commands->Reset(allocator.Get(), nullptr);
-                if (FAILED(reset))
+            const FinishCallable2 finish{this, commands, error};
+            struct BeginCallable2
+            {
+                ComPtr<ID3D12CommandAllocator>& allocator;
+                ComPtr<ID3D12GraphicsCommandList4>& commands;
+                std::string& error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Resetting DXR temporal commands", reset);
-                    return false;
+                    HRESULT reset = allocator->Reset();
+                    if (SUCCEEDED(reset))
+                        reset = commands->Reset(allocator.Get(), nullptr);
+                    if (FAILED(reset))
+                    {
+                        error = HResultMessage("Resetting DXR temporal commands", reset);
+                        return false;
+                    }
+                    return true;
                 }
-                return true;
             };
+            const BeginCallable2 begin{allocator, commands, error};
             commands->CopyBufferRegion(outputs[ErrorOutput].Get(), 0, clear.Get(), 0, sizeof(zero));
-            const auto initialized =
+            const D3D12_RESOURCE_BARRIER initialized =
                 TransitionBarrier(outputs[ErrorOutput].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->ResourceBarrier(1, &initialized);
@@ -2682,7 +2846,7 @@ namespace RayTracing
                 commands->ResourceBarrier(UINT(std::size(complete)), complete);
                 commands->CopyBufferRegion(readback.Get(), statusOffset, outputs[ErrorOutput].Get(), 0,
                                            sizeof(zero));
-                const auto restore =
+                const D3D12_RESOURCE_BARRIER restore =
                     TransitionBarrier(outputs[ErrorOutput].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 commands->ResourceBarrier(1, &restore);
@@ -2866,34 +3030,54 @@ namespace RayTracing
                 error = HResultMessage("Creating DXR geometry guide commands", status);
                 return false;
             }
-            const auto finish = [&] {
-                const HRESULT closed = commands->Close();
-                if (FAILED(closed))
+            struct FinishGuideCommands
+            {
+                const Impl& Owner;
+                ComPtr<ID3D12GraphicsCommandList4>& Commands;
+                std::string& Error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Closing DXR geometry guide commands", closed);
-                    return false;
+                    const HRESULT closed = Commands->Close();
+                    if (FAILED(closed))
+                    {
+                        Error = HResultMessage("Closing DXR geometry guide commands", closed);
+                        return false;
+                    }
+                    return Owner.ExecuteAndWait(Commands.Get(), Error);
                 }
-                return ExecuteAndWait(commands.Get(), error);
             };
-            const auto begin = [&] {
-                HRESULT reset = allocator->Reset();
-                if (SUCCEEDED(reset))
-                    reset = commands->Reset(allocator.Get(), nullptr);
-                if (FAILED(reset))
+            const FinishGuideCommands finish{*this, commands, error};
+            struct BeginGuideCommands
+            {
+                ComPtr<ID3D12CommandAllocator>& Allocator;
+                ComPtr<ID3D12GraphicsCommandList4>& Commands;
+                std::string& Error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Resetting DXR geometry guide commands", reset);
-                    return false;
+                    HRESULT reset = Allocator->Reset();
+                    if (SUCCEEDED(reset))
+                        reset = Commands->Reset(Allocator.Get(), nullptr);
+                    if (FAILED(reset))
+                    {
+                        Error = HResultMessage("Resetting DXR geometry guide commands", reset);
+                        return false;
+                    }
+                    return true;
                 }
-                return true;
             };
+            const BeginGuideCommands begin{allocator, commands, error};
             commands->CopyBufferRegion(failures.Get(), 0, clear.Get(), 0, sizeof(zero));
-            const auto initialized = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            const D3D12_RESOURCE_BARRIER initialized = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->ResourceBarrier(1, &initialized);
             if (!finish())
                 return false;
             clear.Reset();
-            constexpr uint32_t Batch = 16384;
+            // These kernels only generate/resolve guide records; they do not
+            // traverse the scene. Avoid a host fence for every 16K records.
+            constexpr uint32_t Batch = 262144;
             constexpr UINT ControlsRoot = 0, RayRoot = 1, HitRoot = 2, GeneratedRayRoot = 3, GuideRoot = 4,
                            ErrorRoot = 5;
             for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
@@ -2928,7 +3112,7 @@ namespace RayTracing
                                       D3D12_RESOURCE_STATE_COPY_SOURCE)};
                 commands->ResourceBarrier(UINT(std::size(completed)), completed);
                 commands->CopyBufferRegion(readback.Get(), bytes, failures.Get(), 0, sizeof(zero));
-                const auto restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                const D3D12_RESOURCE_BARRIER restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 commands->ResourceBarrier(1, &restore);
                 if (!finish())
@@ -2952,7 +3136,7 @@ namespace RayTracing
             }
             if (cancelled() || !begin())
                 return false;
-            const auto readable = TransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            const D3D12_RESOURCE_BARRIER readable = TransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                     D3D12_RESOURCE_STATE_COPY_SOURCE);
             commands->ResourceBarrier(1, &readable);
             commands->CopyBufferRegion(readback.Get(), 0, output.Get(), 0, bytes);
@@ -2977,11 +3161,16 @@ namespace RayTracing
 
         bool EnsureAdaptiveDenoise(std::string& error) const
         {
-            if (AdaptiveDenoiseState) return true;
+            if (AdaptiveDenoiseState)
+                return true;
             ComPtr<ID3D12RootSignature> root;
             HRESULT status = Device->CreateRootSignature(0, Detail::DxrAdaptiveDenoiseRootSignature,
                 sizeof(Detail::DxrAdaptiveDenoiseRootSignature), IID_PPV_ARGS(&root));
-            if (FAILED(status)) { error = HResultMessage("Creating DXR allocation root", status); return false; }
+            if (FAILED(status))
+            {
+                error = HResultMessage("Creating DXR allocation root", status);
+                return false;
+            }
             const D3D12_EXPORT_DESC entry{L"AdaptiveDenoiseRayGen", nullptr, D3D12_EXPORT_FLAG_NONE};
             const D3D12_DXIL_LIBRARY_DESC library{{Detail::DxrAdaptiveDenoiseDxil,
                 sizeof(Detail::DxrAdaptiveDenoiseDxil)}, 1, &entry};
@@ -2996,16 +3185,29 @@ namespace RayTracing
             const D3D12_STATE_OBJECT_DESC description{D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, UINT(std::size(parts)), parts};
             ComPtr<ID3D12StateObject> state;
             status = Device->CreateStateObject(&description, IID_PPV_ARGS(&state));
-            if (FAILED(status)) { error = HResultMessage("Creating DXR allocation pipeline", status); return false; }
+            if (FAILED(status))
+            {
+                error = HResultMessage("Creating DXR allocation pipeline", status);
+                return false;
+            }
             ComPtr<ID3D12StateObjectProperties> properties;
             status = state.As(&properties);
-            if (FAILED(status)) { error = HResultMessage("Reading DXR allocation properties", status); return false; }
+            if (FAILED(status))
+            {
+                error = HResultMessage("Reading DXR allocation properties", status);
+                return false;
+            }
             const void* identifier = properties->GetShaderIdentifier(entry.Name);
-            if (!identifier) { error = "DXR allocation ray-generation identifier is missing."; return false; }
+            if (!identifier)
+            {
+                error = "DXR allocation ray-generation identifier is missing.";
+                return false;
+            }
             std::array<uint8_t, ShaderRecordSize> record{};
             std::memcpy(record.data(), identifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
             ComPtr<ID3D12Resource> table;
-            if (!CreateUploadBuffer(record.data(), record.size(), table, error)) return false;
+            if (!CreateUploadBuffer(record.data(), record.size(), table, error))
+                return false;
             AdaptiveDenoiseRoot = std::move(root);
             AdaptiveDenoiseTable = std::move(table);
             AdaptiveDenoiseState = std::move(state);
@@ -3016,30 +3218,43 @@ namespace RayTracing
             AdaptiveReconstructionData::Controls controls, const Detail::CancellationProbe& cancellation,
             std::vector<uint32_t>& result, std::string& error) const
         {
-            if (!EnsureAdaptiveDenoise(error)) return false;
+            if (!EnsureAdaptiveDenoise(error))
+                return false;
             const size_t bytes = input.size() * sizeof(uint32_t);
             ComPtr<ID3D12Resource> raw, counts, readback;
             if (!CreateUploadBuffer(input.data(), input.size() * sizeof(input.front()), raw, error) ||
                 !CreateBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, counts, error) ||
                 !CreateBuffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_FLAG_NONE, readback, error)) return false;
+                    D3D12_RESOURCE_FLAG_NONE, readback, error))
+                return false;
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12GraphicsCommandList4> commands;
             HRESULT status = Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
-            if (SUCCEEDED(status)) status = Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                allocator.Get(), nullptr, IID_PPV_ARGS(&commands));
-            if (FAILED(status)) { error = HResultMessage("Creating DXR allocation commands", status); return false; }
+            if (SUCCEEDED(status))
+                status = Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                   allocator.Get(), nullptr, IID_PPV_ARGS(&commands));
+            if (FAILED(status))
+            {
+                error = HResultMessage("Creating DXR allocation commands", status);
+                return false;
+            }
             constexpr uint32_t Batch = 16384;
-            const auto pixels = uint32_t(input.size());
+            const uint32_t pixels = uint32_t(input.size());
             for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
             {
-                if (cancellation()) return false;
+                if (cancellation())
+                    return false;
                 if (controls.Begin)
                 {
                     status = allocator->Reset();
-                    if (SUCCEEDED(status)) status = commands->Reset(allocator.Get(), nullptr);
-                    if (FAILED(status)) { error = HResultMessage("Resetting DXR allocation commands", status); return false; }
+                    if (SUCCEEDED(status))
+                        status = commands->Reset(allocator.Get(), nullptr);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Resetting DXR allocation commands", status);
+                        return false;
+                    }
                 }
                 controls.Count = std::min(Batch, pixels - controls.Begin);
                 commands->SetComputeRootSignature(AdaptiveDenoiseRoot.Get());
@@ -3051,29 +3266,40 @@ namespace RayTracing
                 dispatch.RayGenerationShaderRecord = {AdaptiveDenoiseTable->GetGPUVirtualAddress(), ShaderRecordSize};
                 dispatch.Width = controls.Count; dispatch.Height = dispatch.Depth = 1;
                 commands->DispatchRays(&dispatch);
-                auto barrier = UavBarrier(counts.Get());
+                D3D12_RESOURCE_BARRIER barrier = UavBarrier(counts.Get());
                 commands->ResourceBarrier(1, &barrier);
                 const bool last = controls.Begin + controls.Count == pixels;
                 if (last)
                 {
-                    auto toCopy = TransitionBarrier(counts.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_BARRIER toCopy = TransitionBarrier(counts.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
                     commands->ResourceBarrier(1, &toCopy);
                     commands->CopyResource(readback.Get(), counts.Get());
                 }
                 status = commands->Close();
-                if (FAILED(status)) { error = HResultMessage("Closing DXR allocation commands", status); return false; }
-                if (!ExecuteAndWait(commands.Get(), error)) return false;
+                if (FAILED(status))
+                {
+                    error = HResultMessage("Closing DXR allocation commands", status);
+                    return false;
+                }
+                if (!ExecuteAndWait(commands.Get(), error))
+                    return false;
             }
-            if (cancellation()) return false;
+            if (cancellation())
+                return false;
             std::vector<uint32_t> candidate(input.size());
             const D3D12_RANGE range{0, bytes}, noWrite{0, 0};
             void* mapped = nullptr;
             status = readback->Map(0, &range, &mapped);
-            if (FAILED(status)) { error = HResultMessage("Reading DXR production budgets", status); return false; }
+            if (FAILED(status))
+            {
+                error = HResultMessage("Reading DXR production budgets", status);
+                return false;
+            }
             std::memcpy(candidate.data(), mapped, bytes);
             readback->Unmap(0, &noWrite);
-            if (cancellation()) return false;
+            if (cancellation())
+                return false;
             result = std::move(candidate);
             return true;
         }
@@ -3136,16 +3362,59 @@ namespace RayTracing
             return true;
         }
 
+        static bool HasVertexTint(const SceneGeometry& geometry)
+        {
+            for (const Triangle& triangle : geometry.Triangles)
+            {
+                for (const Float3 color : {triangle.Color0, triangle.Color1, triangle.Color2})
+                {
+                    if (color.X != 1 || color.Y != 1 || color.Z != 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         GeometryGuideResult CaptureGuidesNative(const Scene &scene, const Camera &camera,
                                                 const RenderSettings &settings,
                                                 const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const
         {
+            if (spatialAlbedo)
+            {
+                // Material IDs already stop the geometry filter at boundaries.
+                // Four extra albedo rays only carry information when color varies
+                // within a material; constant, untextured tints need no remodulation.
+                bool varying = HasVertexTint(scene) || std::any_of(scene.Materials.begin(), scene.Materials.end(),
+                    [](const Material& material) { return material.DiffuseTextureIndex != InvalidRayTextureIndex; });
+                for (const std::shared_ptr<const SceneGeometry>& geometry : scene.Geometries)
+                {
+                    if (geometry && HasVertexTint(*geometry))
+                    {
+                        varying = true;
+                    }
+                }
+                spatialAlbedo = varying;
+            }
             return Detail::CaptureGeometryGuides(
-                scene, camera, settings, spatialAlbedo, stopped, [&](const auto &controls, auto &rays, auto &error)
-                { return GeometryGuideStage(controls, {}, {}, stopped, rays, error); }, [&](const auto &rays)
-                { return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped); },
-                [&](const auto &controls, const auto &rays, const auto &hits, auto &guides, auto &error)
-                { return GeometryGuideStage(controls, rays, hits, stopped, guides, error); });
+                scene, camera, settings, spatialAlbedo, stopped,
+                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
+                    std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays, std::string& error)
+                {
+                    return GeometryGuideStage(controls, {}, {}, stopped, rays, error);
+                },
+                [&](const std::vector<::Arvo::RayTracing::Ray>& rays)
+                {
+                    return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped);
+                },
+                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
+                    const std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays,
+                    const std::vector<::Arvo::RayTracing::RayQueryHit>& hits,
+                    std::vector<::Arvo::RayTracing::GeometryGuide>& guides, std::string& error)
+                {
+                    return GeometryGuideStage(controls, rays, hits, stopped, guides, error);
+                });
         }
 
         bool ReconstructNative(const LinearFilm &film, const RenderSettings &settings,
@@ -3168,7 +3437,7 @@ namespace RayTracing
             {
                 if (cancellation())
                     return false;
-                const auto& p = film.Pixels[i];
+                const Arvo::RayTracing::FilmPixel& p = film.Pixels[i];
                 input[i] = {p.MeanRadiance.X, p.MeanRadiance.Y, p.MeanRadiance.Z,
                             p.LuminanceM2,    p.SampleCount,    {}};
                 if (guides)
@@ -3183,19 +3452,22 @@ namespace RayTracing
                 {
                     const uint64_t available =
                         budget.Budget > budget.CurrentUsage ? budget.Budget - budget.CurrentUsage : 0;
-                    if (2 * colorBytes + displayBytes + sizeof(uint32_t) > available)
+                    if (2 * colorBytes + displayBytes + uint64_t(pixels) * sizeof(R::Pixel) + sizeof(uint32_t) > available)
                     {
                         error = "DXR reconstruction exceeds the video-memory budget.";
                         return false;
                     }
                 }
             }
-            ComPtr<ID3D12Resource> raw, previous, next, display, failures, clear, readback;
+            ComPtr<ID3D12Resource> raw, rawUpload, previous, next, display, failures, clear, readback;
             const uint32_t zero = 0;
-            if (!CreateUploadBuffer(input.data(), input.size() * sizeof(R::Pixel), raw, error) ||
+            const uint64_t rawBytes = uint64_t(input.size()) * sizeof(R::Pixel);
+            if (!CreateUploadBuffer(input.data(), rawBytes, rawUpload, error) ||
+                !CreateBuffer(rawBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                              D3D12_RESOURCE_FLAG_NONE, raw, error) ||
                 !CreateUploadBuffer(&zero, sizeof(zero), clear, error))
                 return false;
-            for (auto* buffer : {std::addressof(previous), std::addressof(next)})
+            for (Microsoft::WRL::ComPtr<ID3D12Resource>* buffer : {std::addressof(previous), std::addressof(next)})
                 if (!CreateBuffer(colorBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, *buffer, error))
                     return false;
@@ -3218,33 +3490,58 @@ namespace RayTracing
                 error = HResultMessage("Creating DXR reconstruction commands", status);
                 return false;
             }
-            const auto finish = [&] {
-                const HRESULT closed = commands->Close();
-                if (FAILED(closed))
+            struct FinishCallable3
+            {
+                const Impl* capturedOwner;
+                ComPtr<ID3D12GraphicsCommandList4>& commands;
+                std::string& error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Closing DXR reconstruction commands", closed);
-                    return false;
+                    const HRESULT closed = commands->Close();
+                    if (FAILED(closed))
+                    {
+                        error = HResultMessage("Closing DXR reconstruction commands", closed);
+                        return false;
+                    }
+                    return capturedOwner->ExecuteAndWait(commands.Get(), error);
                 }
-                return ExecuteAndWait(commands.Get(), error);
             };
-            const auto begin = [&] {
-                HRESULT reset = allocator->Reset();
-                if (SUCCEEDED(reset))
-                    reset = commands->Reset(allocator.Get(), nullptr);
-                if (FAILED(reset))
+            const FinishCallable3 finish{this, commands, error};
+            struct BeginCallable3
+            {
+                ComPtr<ID3D12CommandAllocator>& allocator;
+                ComPtr<ID3D12GraphicsCommandList4>& commands;
+                std::string& error;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Resetting DXR reconstruction commands", reset);
-                    return false;
+                    HRESULT reset = allocator->Reset();
+                    if (SUCCEEDED(reset))
+                        reset = commands->Reset(allocator.Get(), nullptr);
+                    if (FAILED(reset))
+                    {
+                        error = HResultMessage("Resetting DXR reconstruction commands", reset);
+                        return false;
+                    }
+                    return true;
                 }
-                return true;
             };
+            const BeginCallable3 begin{allocator, commands, error};
+            // Every atrous pass revisits the guide film at 25 offsets. Stage it
+            // in device memory once instead of gathering across PCIe each tap.
+            commands->CopyResource(raw.Get(), rawUpload.Get());
+            const D3D12_RESOURCE_BARRIER rawReady = TransitionBarrier(raw.Get(),
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commands->ResourceBarrier(1, &rawReady);
             commands->CopyBufferRegion(failures.Get(), 0, clear.Get(), 0, sizeof(zero));
-            auto initialized = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_BARRIER initialized = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->ResourceBarrier(1, &initialized);
             if (!finish())
                 return false;
             clear.Reset();
+            rawUpload.Reset();
             R::Controls controls{};
             controls.Width = film.Width;
             controls.Height = film.Height;
@@ -3257,7 +3554,7 @@ namespace RayTracing
             controls.RelativePlaneScale = settings.Reconstruction.RelativePlaneScale;
             if (guides)
                 controls.Flags |= R::GeometryGuidance;
-            constexpr uint32_t BatchPixels = 16384;
+            constexpr uint32_t BatchPixels = 65536;
             constexpr UINT ControlsRoot = 0, RawRoot = 1, PreviousRoot = 2, NextRoot = 3, ErrorRoot = 4,
                            DisplayRoot = 5;
             for (uint32_t pass = 0; pass < settings.Reconstruction.Passes; ++pass)
@@ -3268,7 +3565,7 @@ namespace RayTracing
                     if (cancellation() || !begin())
                         return false;
                     // Restore both scratch buffers to UAV after each level, so their roles can swap.
-                    const auto readable =
+                    const D3D12_RESOURCE_BARRIER readable =
                         TransitionBarrier(previous.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     commands->ResourceBarrier(1, &readable);
@@ -3299,7 +3596,7 @@ namespace RayTracing
                                           D3D12_RESOURCE_STATE_COPY_SOURCE)};
                     commands->ResourceBarrier(UINT(std::size(completed)), completed);
                     commands->CopyBufferRegion(readback.Get(), statusOffset, failures.Get(), 0, sizeof(zero));
-                    const auto restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    const D3D12_RESOURCE_BARRIER restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     commands->ResourceBarrier(1, &restore);
                     if (!finish())
@@ -3349,7 +3646,7 @@ namespace RayTracing
                 error = HResultMessage("Reading DXR reconstructed film", status);
                 return false;
             }
-            const auto* colors = static_cast<const ColorRecord*>(data);
+            const std::array<float, 4>* colors = static_cast<const ColorRecord*>(data);
             for (uint32_t row = 0; row < film.Height; ++row)
             {
                 if (cancellation())
@@ -3402,7 +3699,7 @@ namespace RayTracing
                 {&sources, emission.Sources.data(),
                  uint64_t(emission.Sources.size()) * sizeof(PackedEmitter)}};
             uint64_t memory = 3 * radianceBytes;
-            for (const auto& upload : uploads)
+            for (const Upload& upload : uploads)
                 memory += upload.Bytes;
             ComPtr<IDXGIAdapter3> memoryAdapter;
             if (SUCCEEDED(Adapter.As(&memoryAdapter)))
@@ -3420,13 +3717,13 @@ namespace RayTracing
                     }
                 }
             }
-            for (const auto& upload : uploads)
+            for (const Upload& upload : uploads)
                 if (!CreateUploadBuffer(upload.Data, upload.Bytes, *upload.Buffer, error))
                     return false;
             const std::array<uint8_t, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT> initialControls{};
             if (!CreateUploadBuffer(initialControls.data(), initialControls.size(), batch, error))
                 return false;
-            for (auto* buffer : {std::addressof(previous), std::addressof(next), std::addressof(total)})
+            for (Microsoft::WRL::ComPtr<ID3D12Resource>* buffer : {std::addressof(previous), std::addressof(next), std::addressof(total)})
                 if (!CreateBuffer(std::max<uint64_t>(radianceBytes, sizeof(G::Radiance)),
                                   D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, *buffer, error))
@@ -3437,100 +3734,141 @@ namespace RayTracing
                 !CreateBuffer(sizeof(uint32_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
                               D3D12_RESOURCE_FLAG_NONE, readback, error))
                 return false;
-            const auto dispatch = [&] {
-                if (cancellation())
-                    return false;
-                void* data = nullptr;
-                const D3D12_RANGE noRead{0, 0}, written{0, sizeof(controls)};
-                HRESULT status = batch->Map(0, &noRead, &data);
-                if (FAILED(status))
+            struct DispatchCallable2
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                G::Controls& controls;
+                ComPtr<ID3D12Resource>& batch;
+                std::string& error;
+                ID3D12GraphicsCommandList4 *& commands;
+                ComPtr<ID3D12Resource>& sources;
+                ComPtr<ID3D12Resource>& surfaces;
+                ComPtr<ID3D12Resource>& nodes;
+                ComPtr<ID3D12Resource>& indices;
+                ComPtr<ID3D12Resource>& previous;
+                ComPtr<ID3D12Resource>& next;
+                ComPtr<ID3D12Resource>& total;
+                ComPtr<ID3D12Resource>& failures;
+                ID3D12Resource *& shaderTable;
+                ComPtr<ID3D12Resource>& readback;
+                const InstanceResources& instances;
+                ID3D12CommandAllocator *& allocator;
+                const std::function<void ()>& bindScene;
+
+                bool operator()() const
                 {
-                    error = HResultMessage("Mapping DXR Point GI controls", status);
-                    return false;
-                }
-                std::memcpy(data, &controls, sizeof(controls));
-                batch->Unmap(0, &written);
-                commands->SetComputeRootShaderResourceView(G::SourceRoot, sources->GetGPUVirtualAddress());
-                commands->SetComputeRootShaderResourceView(G::SurfaceRoot, surfaces->GetGPUVirtualAddress());
-                commands->SetComputeRootShaderResourceView(G::BoundsRoot, nodes->GetGPUVirtualAddress());
-                commands->SetComputeRootShaderResourceView(G::IndexRoot, indices->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(G::PreviousRoot,
-                                                            previous->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(G::NextRoot, next->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(G::TotalRoot, total->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(G::ErrorRoot, failures->GetGPUVirtualAddress());
-                commands->SetComputeRootConstantBufferView(G::ControlsRoot, batch->GetGPUVirtualAddress());
-                const auto rays = MakeDispatch(shaderTable, controls.Count, 1);
-                commands->DispatchRays(&rays);
-                const D3D12_RESOURCE_BARRIER completed[] = {
-                    UavBarrier(nullptr),
-                    TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_COPY_SOURCE)};
-                commands->ResourceBarrier(UINT(std::size(completed)), completed);
-                commands->CopyResource(readback.Get(), failures.Get());
-                const auto restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restore);
-                CopyInstanceError(commands, instances);
-                const auto restoreInstances =
-                    TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restoreInstances);
-                status = commands->Close();
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Closing DXR Point GI batch", status);
-                    return false;
-                }
-                // Every submitted batch retires before cancellation can release its storage.
-                if (!ExecuteAndWait(commands, error) || !CheckInstanceError(instances, error))
-                    return false;
-                const D3D12_RANGE read{0, sizeof(uint32_t)}, noWrite{0, 0};
-                status = readback->Map(0, &read, &data);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Mapping DXR Point GI diagnostics", status);
-                    return false;
-                }
-                uint32_t flags;
-                std::memcpy(&flags, data, sizeof(flags));
-                readback->Unmap(0, &noWrite);
-                if (flags)
-                {
-                    error = "DXR Point GI encountered invalid controls, disk indices or nonfinite transport.";
-                    return false;
-                }
-                status = allocator->Reset();
-                if (SUCCEEDED(status))
-                    status = commands->Reset(allocator, nullptr);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Resetting DXR Point GI batch", status);
-                    return false;
-                }
-                bindScene();
-                return true;
-            };
-            const auto population = [&](uint32_t count) {
-                for (uint32_t begin = 0; begin < count; begin += G::PopulationBatch)
-                {
-                    controls.Begin = begin;
-                    controls.Count = std::min(G::PopulationBatch, count - begin);
-                    if (!dispatch())
+                    if (cancellation())
                         return false;
-                }
-                return true;
-            };
-            const auto sampledPopulation = [&](uint32_t count, uint32_t samples) {
-                for (uint32_t begin = 0; begin < samples; begin += G::SampleBatch)
-                {
-                    controls.SampleBegin = begin;
-                    controls.SampleCount = std::min(G::SampleBatch, samples - begin);
-                    if (!population(count))
+                    void* data = nullptr;
+                    const D3D12_RANGE noRead{0, 0}, written{0, sizeof(controls)};
+                    HRESULT status = batch->Map(0, &noRead, &data);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Mapping DXR Point GI controls", status);
                         return false;
+                    }
+                    std::memcpy(data, &controls, sizeof(controls));
+                    batch->Unmap(0, &written);
+                    commands->SetComputeRootShaderResourceView(G::SourceRoot, sources->GetGPUVirtualAddress());
+                    commands->SetComputeRootShaderResourceView(G::SurfaceRoot, surfaces->GetGPUVirtualAddress());
+                    commands->SetComputeRootShaderResourceView(G::BoundsRoot, nodes->GetGPUVirtualAddress());
+                    commands->SetComputeRootShaderResourceView(G::IndexRoot, indices->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(G::PreviousRoot,
+                                                                previous->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(G::NextRoot, next->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(G::TotalRoot, total->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(G::ErrorRoot, failures->GetGPUVirtualAddress());
+                    commands->SetComputeRootConstantBufferView(G::ControlsRoot, batch->GetGPUVirtualAddress());
+                    const D3D12_DISPATCH_RAYS_DESC rays = capturedOwner->MakeDispatch(shaderTable, controls.Count, 1);
+                    commands->DispatchRays(&rays);
+                    const D3D12_RESOURCE_BARRIER completed[] = {
+                        UavBarrier(nullptr),
+                        TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                    commands->ResourceBarrier(UINT(std::size(completed)), completed);
+                    commands->CopyResource(readback.Get(), failures.Get());
+                    const D3D12_RESOURCE_BARRIER restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restore);
+                    capturedOwner->CopyInstanceError(commands, instances);
+                    const D3D12_RESOURCE_BARRIER restoreInstances =
+                        TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restoreInstances);
+                    status = commands->Close();
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Closing DXR Point GI batch", status);
+                        return false;
+                    }
+                    // Every submitted batch retires before cancellation can release its storage.
+                    if (!capturedOwner->ExecuteAndWait(commands, error) || !capturedOwner->CheckInstanceError(instances, error))
+                        return false;
+                    const D3D12_RANGE read{0, sizeof(uint32_t)}, noWrite{0, 0};
+                    status = readback->Map(0, &read, &data);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Mapping DXR Point GI diagnostics", status);
+                        return false;
+                    }
+                    uint32_t flags;
+                    std::memcpy(&flags, data, sizeof(flags));
+                    readback->Unmap(0, &noWrite);
+                    if (flags)
+                    {
+                        error = "DXR Point GI encountered invalid controls, disk indices or nonfinite transport.";
+                        return false;
+                    }
+                    status = allocator->Reset();
+                    if (SUCCEEDED(status))
+                        status = commands->Reset(allocator, nullptr);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Resetting DXR Point GI batch", status);
+                        return false;
+                    }
+                    bindScene();
+                    return true;
                 }
-                return true;
             };
+            const DispatchCallable2 dispatch{this, cancellation, controls, batch, error, commands, sources, surfaces, nodes, indices, previous, next, total, failures, shaderTable, readback, instances, allocator, bindScene};
+            struct PopulationCallable
+            {
+                G::Controls& controls;
+                const DispatchCallable2& dispatch;
+
+                bool operator()(uint32_t count) const
+                {
+                    for (uint32_t begin = 0; begin < count; begin += G::PopulationBatch)
+                    {
+                        controls.Begin = begin;
+                        controls.Count = std::min(G::PopulationBatch, count - begin);
+                        if (!dispatch())
+                            return false;
+                    }
+                    return true;
+                }
+            };
+            const PopulationCallable population{controls, dispatch};
+            struct SampledPopulationCallable
+            {
+                G::Controls& controls;
+                const PopulationCallable& population;
+
+                bool operator()(uint32_t count, uint32_t samples) const
+                {
+                    for (uint32_t begin = 0; begin < samples; begin += G::SampleBatch)
+                    {
+                        controls.SampleBegin = begin;
+                        controls.SampleCount = std::min(G::SampleBatch, samples - begin);
+                        if (!population(count))
+                            return false;
+                    }
+                    return true;
+                }
+            };
+            const SampledPopulationCallable sampledPopulation{controls, population};
             controls.Stage = G::InitializeStage;
             if (!population(pixelCount))
                 return false;
@@ -3583,10 +3921,18 @@ namespace RayTracing
                 }
             }
             ComPtr<ID3D12Resource> sources, photons, heads, visible, pixels, failures, readback, batchBuffer;
-            const auto createUav = [&](uint64_t bytes, ComPtr<ID3D12Resource>& resource) {
-                return CreateBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, resource, error);
+            struct CreateUavCallable
+            {
+                const Impl* capturedOwner;
+                std::string& error;
+
+                bool operator()(uint64_t bytes, ComPtr<ID3D12Resource>& resource) const
+                {
+                    return capturedOwner->CreateBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, resource, error);
+                }
             };
+            const CreateUavCallable createUav{this, error};
             // A root CBV is two DWORDs regardless of the control block's size.
             // Reuse its upload allocation only after the preceding batch fence.
             const std::array<uint8_t, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT> initialControls{};
@@ -3614,91 +3960,121 @@ namespace RayTracing
                 (options.Caustics ? CausticsEnabled : 0u) | (options.Indirect ? IndirectEnabled : 0u);
             controls.SlotsPerPath = slots;
             controls.BucketCount = bucketCount;
-            const auto dispatch = [&](uint32_t stage, uint32_t first, uint32_t count) {
-                if (cancellation())
-                    return false;
-                controls.Stage = stage;
-                controls.Begin = first;
-                controls.Count = count;
-                void* mapping = nullptr;
-                const D3D12_RANGE noRead{0, 0}, written{0, sizeof(controls)};
-                HRESULT status = batchBuffer->Map(0, &noRead, &mapping);
-                if (FAILED(status))
+            struct DispatchCallable3
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                DxrPpm::Controls& controls;
+                ComPtr<ID3D12Resource>& batchBuffer;
+                std::string& error;
+                ID3D12GraphicsCommandList4 *& commands;
+                ComPtr<ID3D12Resource>& sources;
+                ComPtr<ID3D12Resource>& photons;
+                ComPtr<ID3D12Resource>& heads;
+                ComPtr<ID3D12Resource>& failures;
+                ComPtr<ID3D12Resource>& visible;
+                ComPtr<ID3D12Resource>& pixels;
+                ID3D12Resource *& shaderTable;
+                ComPtr<ID3D12Resource>& readback;
+                const InstanceResources& instances;
+                ID3D12CommandAllocator *& allocator;
+                const std::function<void ()>& bindScene;
+
+                bool operator()(uint32_t stage, uint32_t first, uint32_t count) const
                 {
-                    error = HResultMessage("Mapping DXR PPM controls", status);
-                    return false;
-                }
-                std::memcpy(mapping, &controls, sizeof(controls));
-                batchBuffer->Unmap(0, &written);
-                commands->SetComputeRootShaderResourceView(DxrPpm::EmitterRoot,
-                                                           sources->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPpm::PhotonsRoot,
-                                                            photons->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPpm::HeadsRoot, heads->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPpm::ErrorsRoot,
-                                                            failures->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPpm::VisibleRoot,
-                                                            visible->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPpm::PixelsRoot,
-                                                            pixels->GetGPUVirtualAddress());
-                commands->SetComputeRootConstantBufferView(DxrPpm::ControlsRoot,
-                                                           batchBuffer->GetGPUVirtualAddress());
-                const auto rays = MakeDispatch(shaderTable, count, 1);
-                commands->DispatchRays(&rays);
-                const D3D12_RESOURCE_BARRIER barriers[] = {
-                    UavBarrier(nullptr),
-                    TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_COPY_SOURCE)};
-                commands->ResourceBarrier(UINT(std::size(barriers)), barriers);
-                commands->CopyResource(readback.Get(), failures.Get());
-                const auto restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restore);
-                CopyInstanceError(commands, instances);
-                const auto restoreInstances =
-                    TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restoreInstances);
-                status = commands->Close();
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Closing DXR PPM batch", status);
-                    return false;
-                }
-                if (!ExecuteAndWait(commands, error) || !CheckInstanceError(instances, error))
-                    return false;
-                const D3D12_RANGE readRange{0, sizeof(uint32_t)}, noWrite{0, 0};
-                status = readback->Map(0, &readRange, &mapping);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Mapping DXR PPM status", status);
-                    return false;
-                }
-                uint32_t flags;
-                std::memcpy(&flags, mapping, sizeof(flags));
-                readback->Unmap(0, &noWrite);
-                if (flags)
-                {
-                    error = "DXR PPM encountered invalid controls or nonfinite transport arithmetic.";
-                    return false;
-                }
-                status = allocator->Reset();
-                if (SUCCEEDED(status))
-                    status = commands->Reset(allocator, nullptr);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Resetting DXR PPM batch", status);
-                    return false;
-                }
-                bindScene();
-                return true;
-            };
-            const auto linear = [&](uint32_t stage, uint32_t total, uint32_t batch) {
-                for (uint32_t first = 0; first < total; first += batch)
-                    if (!dispatch(stage, first, std::min(batch, total - first)))
+                    if (cancellation())
                         return false;
-                return true;
+                    controls.Stage = stage;
+                    controls.Begin = first;
+                    controls.Count = count;
+                    void* mapping = nullptr;
+                    const D3D12_RANGE noRead{0, 0}, written{0, sizeof(controls)};
+                    HRESULT status = batchBuffer->Map(0, &noRead, &mapping);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Mapping DXR PPM controls", status);
+                        return false;
+                    }
+                    std::memcpy(mapping, &controls, sizeof(controls));
+                    batchBuffer->Unmap(0, &written);
+                    commands->SetComputeRootShaderResourceView(DxrPpm::EmitterRoot,
+                                                               sources->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPpm::PhotonsRoot,
+                                                                photons->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPpm::HeadsRoot, heads->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPpm::ErrorsRoot,
+                                                                failures->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPpm::VisibleRoot,
+                                                                visible->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPpm::PixelsRoot,
+                                                                pixels->GetGPUVirtualAddress());
+                    commands->SetComputeRootConstantBufferView(DxrPpm::ControlsRoot,
+                                                               batchBuffer->GetGPUVirtualAddress());
+                    const D3D12_DISPATCH_RAYS_DESC rays = capturedOwner->MakeDispatch(shaderTable, count, 1);
+                    commands->DispatchRays(&rays);
+                    const D3D12_RESOURCE_BARRIER barriers[] = {
+                        UavBarrier(nullptr),
+                        TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                    commands->ResourceBarrier(UINT(std::size(barriers)), barriers);
+                    commands->CopyResource(readback.Get(), failures.Get());
+                    const D3D12_RESOURCE_BARRIER restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restore);
+                    capturedOwner->CopyInstanceError(commands, instances);
+                    const D3D12_RESOURCE_BARRIER restoreInstances =
+                        TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restoreInstances);
+                    status = commands->Close();
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Closing DXR PPM batch", status);
+                        return false;
+                    }
+                    if (!capturedOwner->ExecuteAndWait(commands, error) || !capturedOwner->CheckInstanceError(instances, error))
+                        return false;
+                    const D3D12_RANGE readRange{0, sizeof(uint32_t)}, noWrite{0, 0};
+                    status = readback->Map(0, &readRange, &mapping);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Mapping DXR PPM status", status);
+                        return false;
+                    }
+                    uint32_t flags;
+                    std::memcpy(&flags, mapping, sizeof(flags));
+                    readback->Unmap(0, &noWrite);
+                    if (flags)
+                    {
+                        error = "DXR PPM encountered invalid controls or nonfinite transport arithmetic.";
+                        return false;
+                    }
+                    status = allocator->Reset();
+                    if (SUCCEEDED(status))
+                        status = commands->Reset(allocator, nullptr);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Resetting DXR PPM batch", status);
+                        return false;
+                    }
+                    bindScene();
+                    return true;
+                }
             };
+            const DispatchCallable3 dispatch{this, cancellation, controls, batchBuffer, error, commands, sources, photons, heads, failures, visible, pixels, shaderTable, readback, instances, allocator, bindScene};
+            struct LinearCallable
+            {
+                const DispatchCallable3& dispatch;
+
+                bool operator()(uint32_t stage, uint32_t total, uint32_t batch) const
+                {
+                    for (uint32_t first = 0; first < total; first += batch)
+                        if (!dispatch(stage, first, std::min(batch, total - first)))
+                            return false;
+                    return true;
+                }
+            };
+            const LinearCallable linear{dispatch};
             if (!linear(DxrPpm::Clear, bucketCount, DxrPpm::LinearBatch) ||
                 !linear(DxrPpm::Initialize, pixelCount, DxrPpm::LinearBatch))
                 return false;
@@ -3782,76 +4158,96 @@ namespace RayTracing
                                          0,
                                          0,
                                          0};
-            const auto dispatch = [&](uint32_t stage, uint32_t begin, uint32_t count) {
-                if (cancellation())
-                    return false;
-                controls.Stage = stage;
-                controls.Begin = begin;
-                controls.Count = count;
-                commands->SetComputeRootShaderResourceView(DxrPhoton::EmitterRoot,
-                                                           sources->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPhoton::RecordsRoot,
-                                                            records->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPhoton::HeadsRoot,
-                                                            heads->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(DxrPhoton::ErrorRoot,
-                                                            failures->GetGPUVirtualAddress());
-                commands->SetComputeRoot32BitConstants(DxrPhoton::ControlsRoot,
-                                                       sizeof(controls) / sizeof(uint32_t), &controls, 0);
-                const auto rays = MakeDispatch(shaderTable, count, 1);
-                commands->DispatchRays(&rays);
-                // Global UAV publication for this offline photon stage includes
-                // photon links, film and statistics.
-                const D3D12_RESOURCE_BARRIER publish[] = {
-                    UavBarrier(nullptr),
-                    TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_COPY_SOURCE)};
-                commands->ResourceBarrier(UINT(std::size(publish)), publish);
-                commands->CopyResource(readback.Get(), failures.Get());
-                const auto restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restore);
-                CopyInstanceError(commands, instances);
-                const auto restoreInstances =
-                    TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restoreInstances);
-                HRESULT status = commands->Close();
-                if (FAILED(status))
+            struct DispatchCallable4
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                DxrPhoton::Controls& controls;
+                ID3D12GraphicsCommandList4 *& commands;
+                ComPtr<ID3D12Resource>& sources;
+                ComPtr<ID3D12Resource>& records;
+                ComPtr<ID3D12Resource>& heads;
+                ComPtr<ID3D12Resource>& failures;
+                ID3D12Resource *& shaderTable;
+                ComPtr<ID3D12Resource>& readback;
+                const InstanceResources& instances;
+                std::string& error;
+                ID3D12CommandAllocator *& allocator;
+                const std::function<void ()>& bindScene;
+
+                bool operator()(uint32_t stage, uint32_t begin, uint32_t count) const
                 {
-                    error = HResultMessage("Closing DXR photon batch", status);
-                    return false;
+                    if (cancellation())
+                        return false;
+                    controls.Stage = stage;
+                    controls.Begin = begin;
+                    controls.Count = count;
+                    commands->SetComputeRootShaderResourceView(DxrPhoton::EmitterRoot,
+                                                               sources->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPhoton::RecordsRoot,
+                                                                records->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPhoton::HeadsRoot,
+                                                                heads->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(DxrPhoton::ErrorRoot,
+                                                                failures->GetGPUVirtualAddress());
+                    commands->SetComputeRoot32BitConstants(DxrPhoton::ControlsRoot,
+                                                           sizeof(controls) / sizeof(uint32_t), &controls, 0);
+                    const D3D12_DISPATCH_RAYS_DESC rays = capturedOwner->MakeDispatch(shaderTable, count, 1);
+                    commands->DispatchRays(&rays);
+                    // Global UAV publication for this offline photon stage includes
+                    // photon links, film and statistics.
+                    const D3D12_RESOURCE_BARRIER publish[] = {
+                        UavBarrier(nullptr),
+                        TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                    commands->ResourceBarrier(UINT(std::size(publish)), publish);
+                    commands->CopyResource(readback.Get(), failures.Get());
+                    const D3D12_RESOURCE_BARRIER restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restore);
+                    capturedOwner->CopyInstanceError(commands, instances);
+                    const D3D12_RESOURCE_BARRIER restoreInstances =
+                        TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restoreInstances);
+                    HRESULT status = commands->Close();
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Closing DXR photon batch", status);
+                        return false;
+                    }
+                    if (!capturedOwner->ExecuteAndWait(commands, error) || !capturedOwner->CheckInstanceError(instances, error))
+                        return false;
+                    void* data = nullptr;
+                    const D3D12_RANGE range{0, sizeof(uint32_t)}, noWrite{0, 0};
+                    status = readback->Map(0, &range, &data);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Mapping DXR photon status", status);
+                        return false;
+                    }
+                    uint32_t flags;
+                    std::memcpy(&flags, data, sizeof(flags));
+                    readback->Unmap(0, &noWrite);
+                    if (flags)
+                    {
+                        error =
+                            "DXR photon mapping encountered invalid controls or nonfinite transport arithmetic.";
+                        return false;
+                    }
+                    status = allocator->Reset();
+                    if (SUCCEEDED(status))
+                        status = commands->Reset(allocator, nullptr);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Resetting DXR photon batch", status);
+                        return false;
+                    }
+                    bindScene();
+                    return true;
                 }
-                if (!ExecuteAndWait(commands, error) || !CheckInstanceError(instances, error))
-                    return false;
-                void* data = nullptr;
-                const D3D12_RANGE range{0, sizeof(uint32_t)}, noWrite{0, 0};
-                status = readback->Map(0, &range, &data);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Mapping DXR photon status", status);
-                    return false;
-                }
-                uint32_t flags;
-                std::memcpy(&flags, data, sizeof(flags));
-                readback->Unmap(0, &noWrite);
-                if (flags)
-                {
-                    error =
-                        "DXR photon mapping encountered invalid controls or nonfinite transport arithmetic.";
-                    return false;
-                }
-                status = allocator->Reset();
-                if (SUCCEEDED(status))
-                    status = commands->Reset(allocator, nullptr);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Resetting DXR photon batch", status);
-                    return false;
-                }
-                bindScene();
-                return true;
             };
+            const DispatchCallable4 dispatch{this, cancellation, controls, commands, sources, records, heads, failures, shaderTable, readback, instances, error, allocator, bindScene};
             const uint32_t clearCount = std::max(pixels, buckets);
             for (uint32_t begin = 0; begin < clearCount; begin += DxrPhoton::IndexBatch)
                 if (!dispatch(DxrPhoton::Clear, begin, std::min(DxrPhoton::IndexBatch, clearCount - begin)))
@@ -3866,9 +4262,9 @@ namespace RayTracing
             for (uint32_t sample = 0; sample < constants.SamplesPerPixel; ++sample)
             {
                 controls.Sample = sample;
-                for (uint32_t begin = 0; begin < pixels; begin += DxrPhoton::TransportBatch)
+                for (uint32_t begin = 0; begin < pixels; begin += DxrPhoton::CameraBatch)
                     if (!dispatch(DxrPhoton::Camera, begin,
-                                  std::min(DxrPhoton::TransportBatch, pixels - begin)))
+                                  std::min(DxrPhoton::CameraBatch, pixels - begin)))
                         return false;
             }
             return true;
@@ -3897,10 +4293,18 @@ namespace RayTracing
             const V::CouplingQuery unusedQuery{};
             ComPtr<ID3D12Resource> sources, controls, queries, contributions, vertices, paths, failures;
             ComPtr<ID3D12Resource> statistics, index, pixels, splats, readback;
-            auto uav = [&](uint64_t bytes, ComPtr<ID3D12Resource>& buffer) {
-                return CreateBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, buffer, error);
+            struct UavCallable
+            {
+                const Impl* capturedOwner;
+                std::string& error;
+
+                bool operator()(uint64_t bytes, ComPtr<ID3D12Resource>& buffer) const
+                {
+                    return capturedOwner->CreateBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, buffer, error);
+                }
             };
+            UavCallable uav{this, error};
             if (!CreateUploadBuffer(emission.Sources.data(), emission.Sources.size() * sizeof(PackedEmitter), sources, error) ||
                 !CreateUploadBuffer(initialControls.data(), initialControls.size(), controls, error) ||
                 !CreateUploadBuffer(&unusedQuery, sizeof(unusedQuery), queries, error) ||
@@ -3919,7 +4323,7 @@ namespace RayTracing
             // This upload remains immutable until its copy completes. Controls
             // are rewritten per batch, so they cannot double as the zero source.
             commands->CopyBufferRegion(failures.Get(), 0, queries.Get(), 0, sizeof(uint32_t));
-            auto initialized = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_BARRIER initialized = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->ResourceBarrier(1, &initialized);
             V::WalkControls walk{};
@@ -3935,128 +4339,161 @@ namespace RayTracing
             V::FrameControls frame{};
             frame.InitialRadius = double(emission.Radius) * double(settings.Vcm.InitialRadiusScale);
             frame.Alpha = settings.Vcm.Alpha;
-            const auto submit = [&](const V::DispatchStep& step, uint32_t& unfinished) {
-                if (cancellation()) return false;
-                void* mapped = nullptr;
-                const D3D12_RANGE noRead{0, 0}, noWrite{0, 0};
-                HRESULT status = controls->Map(0, &noRead, &mapped);
-                if (FAILED(status))
+            struct SubmitCallable
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                ComPtr<ID3D12Resource>& controls;
+                std::string& error;
+                const uint64_t& WalkOffset;
+                const uint64_t& CouplingOffset;
+                V::CouplingControls& coupling;
+                const uint64_t& FrameOffset;
+                V::FrameControls& frame;
+                ID3D12GraphicsCommandList4 *& commands;
+                ComPtr<ID3D12Resource>& sources;
+                ComPtr<ID3D12Resource>& vertices;
+                ComPtr<ID3D12Resource>& paths;
+                ComPtr<ID3D12Resource>& failures;
+                ComPtr<ID3D12Resource>& statistics;
+                ComPtr<ID3D12Resource>& queries;
+                ComPtr<ID3D12Resource>& contributions;
+                ComPtr<ID3D12Resource>& index;
+                ComPtr<ID3D12Resource>& pixels;
+                ComPtr<ID3D12Resource>& splats;
+                ID3D12Resource *& shaderTable;
+                ComPtr<ID3D12Resource>& readback;
+                const uint64_t& ReadbackStatisticsOffset;
+                const InstanceResources& instances;
+                RenderStatistics& totals;
+                ID3D12CommandAllocator *& allocator;
+                const std::function<void ()>& bindScene;
+
+                bool operator()(const V::DispatchStep &step, uint32_t &unfinished) const
                 {
-                    error = HResultMessage("Mapping DXR VCM controls", status);
-                    return false;
-                }
-                auto* bytes = static_cast<uint8_t*>(mapped);
-                std::memcpy(bytes + WalkOffset, &step.Walk, sizeof(step.Walk));
-                std::memcpy(bytes + CouplingOffset, &coupling, sizeof(coupling));
-                std::memcpy(bytes + FrameOffset, &step.Frame, sizeof(step.Frame));
-                const D3D12_RANGE written{0, FrameOffset + sizeof(frame)};
-                controls->Unmap(0, &written);
-                commands->SetComputeRootShaderResourceView(V::SourceRoot, sources->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(V::VerticesRoot, vertices->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(V::PathsRoot, paths->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(V::ErrorsRoot, failures->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(V::StatisticsRoot, statistics->GetGPUVirtualAddress());
-                commands->SetComputeRootConstantBufferView(V::ControlsRoot, controls->GetGPUVirtualAddress() + WalkOffset);
-                commands->SetComputeRootShaderResourceView(V::QueriesRoot, queries->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(V::ContributionsRoot, contributions->GetGPUVirtualAddress());
-                commands->SetComputeRootConstantBufferView(V::CouplingControlsRoot, controls->GetGPUVirtualAddress() + CouplingOffset);
-                commands->SetComputeRootUnorderedAccessView(V::IndexRoot, index->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(V::FramePixelsRoot, pixels->GetGPUVirtualAddress());
-                commands->SetComputeRootUnorderedAccessView(V::SplatsRoot, splats->GetGPUVirtualAddress());
-                commands->SetComputeRootConstantBufferView(V::FrameControlsRoot, controls->GetGPUVirtualAddress() + FrameOffset);
-                auto dispatch = MakeDispatch(shaderTable, step.Count, 1);
-                const UINT record = step.Walk.Stage == V::CameraStage ? 0 :
-                    VcmRayGenerationRecord + step.Walk.Stage - V::LightStage;
-                dispatch.RayGenerationShaderRecord.StartAddress += uint64_t(record) * ShaderRecordSize;
-                commands->DispatchRays(&dispatch);
-                const D3D12_RESOURCE_BARRIER publish[] = {UavBarrier(nullptr),
-                    TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
-                commands->ResourceBarrier(UINT(std::size(publish)), publish);
-                commands->CopyBufferRegion(readback.Get(), 0, failures.Get(), 0, sizeof(uint32_t));
-                auto restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restore);
-                if (step.ReadsStatistics)
-                {
-                    auto copy = TransitionBarrier(statistics.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    commands->ResourceBarrier(1, &copy);
-                    commands->CopyBufferRegion(readback.Get(), ReadbackStatisticsOffset, statistics.Get(), 0,
-                                              uint64_t(step.Count) * sizeof(V::WalkStatistics));
-                    restore = TransitionBarrier(statistics.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    if (cancellation())
+                        return false;
+                    void* mapped = nullptr;
+                    const D3D12_RANGE noRead{0, 0}, noWrite{0, 0};
+                    HRESULT status = controls->Map(0, &noRead, &mapped);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Mapping DXR VCM controls", status);
+                        return false;
+                    }
+                    uint8_t* bytes = static_cast<uint8_t*>(mapped);
+                    std::memcpy(bytes + WalkOffset, &step.Walk, sizeof(step.Walk));
+                    std::memcpy(bytes + CouplingOffset, &coupling, sizeof(coupling));
+                    std::memcpy(bytes + FrameOffset, &step.Frame, sizeof(step.Frame));
+                    const D3D12_RANGE written{0, FrameOffset + sizeof(frame)};
+                    controls->Unmap(0, &written);
+                    commands->SetComputeRootShaderResourceView(V::SourceRoot, sources->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(V::VerticesRoot, vertices->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(V::PathsRoot, paths->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(V::ErrorsRoot, failures->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(V::StatisticsRoot, statistics->GetGPUVirtualAddress());
+                    commands->SetComputeRootConstantBufferView(V::ControlsRoot, controls->GetGPUVirtualAddress() + WalkOffset);
+                    commands->SetComputeRootShaderResourceView(V::QueriesRoot, queries->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(V::ContributionsRoot, contributions->GetGPUVirtualAddress());
+                    commands->SetComputeRootConstantBufferView(V::CouplingControlsRoot, controls->GetGPUVirtualAddress() + CouplingOffset);
+                    commands->SetComputeRootUnorderedAccessView(V::IndexRoot, index->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(V::FramePixelsRoot, pixels->GetGPUVirtualAddress());
+                    commands->SetComputeRootUnorderedAccessView(V::SplatsRoot, splats->GetGPUVirtualAddress());
+                    commands->SetComputeRootConstantBufferView(V::FrameControlsRoot, controls->GetGPUVirtualAddress() + FrameOffset);
+                    D3D12_DISPATCH_RAYS_DESC dispatch = capturedOwner->MakeDispatch(shaderTable, step.Count, 1);
+                    const UINT record = step.Walk.Stage == V::CameraStage ? 0 :
+                        VcmRayGenerationRecord + step.Walk.Stage - V::LightStage;
+                    dispatch.RayGenerationShaderRecord.StartAddress += uint64_t(record) * ShaderRecordSize;
+                    commands->DispatchRays(&dispatch);
+                    const D3D12_RESOURCE_BARRIER publish[] = {UavBarrier(nullptr),
+                        TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                    commands->ResourceBarrier(UINT(std::size(publish)), publish);
+                    commands->CopyBufferRegion(readback.Get(), 0, failures.Get(), 0, sizeof(uint32_t));
+                    D3D12_RESOURCE_BARRIER restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    commands->ResourceBarrier(1, &restore);
+                    if (step.ReadsStatistics)
+                    {
+                        D3D12_RESOURCE_BARRIER copy = TransitionBarrier(statistics.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                      D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        commands->ResourceBarrier(1, &copy);
+                        commands->CopyBufferRegion(readback.Get(), ReadbackStatisticsOffset, statistics.Get(), 0,
+                                                  uint64_t(step.Count) * sizeof(V::WalkStatistics));
+                        restore = TransitionBarrier(statistics.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        commands->ResourceBarrier(1, &restore);
+                    }
+                    capturedOwner->CopyInstanceError(commands, instances);
+                    restore = TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     commands->ResourceBarrier(1, &restore);
-                }
-                CopyInstanceError(commands, instances);
-                restore = TransitionBarrier(instances.Error.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &restore);
-                status = commands->Close();
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Closing DXR VCM batch", status);
-                    return false;
-                }
-                if (!ExecuteAndWait(commands, error) || !CheckInstanceError(instances, error))
-                {
-                    error = "DXR VCM stage " + std::to_string(step.Walk.Stage) + " pass " +
-                            std::to_string(step.Walk.PassIndex) + " batch " +
-                            std::to_string(step.Frame.WorkBegin) + " count " + std::to_string(step.Count) +
-                            ": " + error;
-                    return false;
-                }
-                const SIZE_T readBytes = step.ReadsStatistics
-                    ? ReadbackStatisticsOffset + SIZE_T(step.Count) * sizeof(V::WalkStatistics) : sizeof(uint32_t);
-                const D3D12_RANGE range{0, readBytes};
-                status = readback->Map(0, &range, &mapped);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Mapping DXR VCM status", status);
-                    return false;
-                }
-                uint32_t flags;
-                std::memcpy(&flags, mapped, sizeof(flags));
-                bool valid = flags == 0;
-                if (step.ReadsStatistics && valid)
-                {
-                    for (uint32_t lane = 0; lane < step.Count; ++lane)
+                    status = commands->Close();
+                    if (FAILED(status))
                     {
-                        V::WalkStatistics sample;
-                        std::memcpy(&sample, static_cast<uint8_t*>(mapped) + ReadbackStatisticsOffset +
-                                               lane * sizeof(sample), sizeof(sample));
-                        const auto count = [](const uint32_t* words) {
-                            return uint64_t(words[0]) | (uint64_t(words[1]) << 32);
-                        };
-                        totals.PrimaryRays += count(sample.Primary);
-                        totals.ShadowRays += count(sample.Shadow);
-                        totals.ReflectionRays += count(sample.Reflection);
-                        valid &= sample.Completed[1] == 0 && sample.Completed[0] <= 1;
-                        if (step.Walk.Stage == V::MergeStage || step.Walk.Stage == V::CommitStage)
-                            unfinished += sample.Completed[0] == 0 ? 1u : 0u;
-                        else if (step.Walk.Stage != V::EstimateStage)
-                            valid &= sample.Completed[0] == 1;
+                        error = HResultMessage("Closing DXR VCM batch", status);
+                        return false;
                     }
+                    if (!capturedOwner->ExecuteAndWait(commands, error) || !capturedOwner->CheckInstanceError(instances, error))
+                    {
+                        error = "DXR VCM stage " + std::to_string(step.Walk.Stage) + " pass " +
+                                std::to_string(step.Walk.PassIndex) + " batch " +
+                                std::to_string(step.Frame.WorkBegin) + " count " + std::to_string(step.Count) +
+                                ": " + error;
+                        return false;
+                    }
+                    const SIZE_T readBytes = step.ReadsStatistics
+                        ? ReadbackStatisticsOffset + SIZE_T(step.Count) * sizeof(V::WalkStatistics) : sizeof(uint32_t);
+                    const D3D12_RANGE range{0, readBytes};
+                    status = readback->Map(0, &range, &mapped);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Mapping DXR VCM status", status);
+                        return false;
+                    }
+                    uint32_t flags;
+                    std::memcpy(&flags, mapped, sizeof(flags));
+                    bool valid = flags == 0;
+                    if (step.ReadsStatistics && valid)
+                    {
+                        for (uint32_t lane = 0; lane < step.Count; ++lane)
+                        {
+                            V::WalkStatistics sample;
+                            std::memcpy(&sample, static_cast<uint8_t*>(mapped) + ReadbackStatisticsOffset +
+                                                   lane * sizeof(sample), sizeof(sample));
+                            totals.PrimaryRays += CounterValue(sample.Primary);
+                            totals.ShadowRays += CounterValue(sample.Shadow);
+                            totals.ReflectionRays += CounterValue(sample.Reflection);
+                            valid &= sample.Completed[1] == 0 && sample.Completed[0] <= 1;
+                            if (step.Walk.Stage == V::MergeStage || step.Walk.Stage == V::CommitStage)
+                                unfinished += sample.Completed[0] == 0 ? 1u : 0u;
+                            else if (step.Walk.Stage != V::EstimateStage)
+                                valid &= sample.Completed[0] == 1;
+                        }
+                    }
+                    readback->Unmap(0, &noWrite);
+                    if (!valid)
+                    {
+                        error = "DXR VCM stage " + std::to_string(step.Walk.Stage) +
+                                " reported invalid bounds, progress or nonfinite transport (flags " + std::to_string(flags) + ").";
+                        return false;
+                    }
+                    // Fence completion precedes every upload overwrite, allocator
+                    // reset and cancellation exit, preserving native buffer lifetimes.
+                    status = allocator->Reset();
+                    if (SUCCEEDED(status))
+                        status = commands->Reset(allocator, nullptr);
+                    if (FAILED(status))
+                    {
+                        error = HResultMessage("Resetting DXR VCM commands", status);
+                        return false;
+                    }
+                    bindScene();
+                    return true;
                 }
-                readback->Unmap(0, &noWrite);
-                if (!valid)
-                {
-                    error = "DXR VCM stage " + std::to_string(step.Walk.Stage) +
-                            " reported invalid bounds, progress or nonfinite transport (flags " + std::to_string(flags) + ").";
-                    return false;
-                }
-                // Fence completion precedes every upload overwrite, allocator
-                // reset and cancellation exit, preserving native buffer lifetimes.
-                status = allocator->Reset();
-                if (SUCCEEDED(status)) status = commands->Reset(allocator, nullptr);
-                if (FAILED(status))
-                {
-                    error = HResultMessage("Resetting DXR VCM commands", status);
-                    return false;
-                }
-                bindScene();
-                return true;
             };
-            if (!V::RunDispatches(plan, constants.SamplesPerPixel, walk, frame, submit, error)) return false;
+            const SubmitCallable submit{this, cancellation, controls, error, WalkOffset, CouplingOffset, coupling, FrameOffset, frame, commands, sources, vertices, paths, failures, statistics, queries, contributions, index, pixels, splats, shaderTable, readback, ReadbackStatisticsOffset, instances, totals, allocator, bindScene};
+            if (!V::RunDispatches(plan, constants.SamplesPerPixel, walk, frame, submit, error))
+                return false;
             totals.CompletedPixels = plan.Pixels;
             return true;
         }
@@ -4169,19 +4606,27 @@ namespace RayTracing
                 error = "DXR spectral preparation cancelled.";
                 return false;
             }
-            const auto dispatch = [&](uint64_t record, uint32_t width) {
-                commands->SetPipelineState1(SpectralState.Get());
-                D3D12_DISPATCH_RAYS_DESC rays{};
-                rays.RayGenerationShaderRecord = {
-                    SpectralTable->GetGPUVirtualAddress() + record * ShaderRecordSize, ShaderRecordSize};
-                rays.Width = width;
-                rays.Height = rays.Depth = 1;
-                commands->DispatchRays(&rays);
+            struct DispatchCallable
+            {
+                const Impl* capturedOwner;
+                ComPtr<ID3D12GraphicsCommandList4>& commands;
+
+                void operator()(uint64_t record, uint32_t width) const
+                {
+                    commands->SetPipelineState1(capturedOwner->SpectralState.Get());
+                    D3D12_DISPATCH_RAYS_DESC rays{};
+                    rays.RayGenerationShaderRecord = {
+                        capturedOwner->SpectralTable->GetGPUVirtualAddress() + record * ShaderRecordSize, ShaderRecordSize};
+                    rays.Width = width;
+                    rays.Height = rays.Depth = 1;
+                    commands->DispatchRays(&rays);
+                }
             };
+            const DispatchCallable dispatch{this, commands};
             commands->SetComputeRootSignature(SpectralRoot.Get());
             commands->SetComputeRootUnorderedAccessView(ResponseUavRoot, response->GetGPUVirtualAddress());
             dispatch(ResponseRecord, QuadratureEntries);
-            auto responseReady = TransitionBarrier(response.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_BARRIER responseReady = TransitionBarrier(response.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             commands->ResourceBarrier(1, &responseReady);
             status = commands->Close();
@@ -4217,15 +4662,15 @@ namespace RayTracing
                                                             coefficients->GetGPUVirtualAddress() +
                                                                 uint64_t(begin) * sizeof(S::GpuSpectrum));
                 dispatch(PaletteRecord, batch);
-                auto copy = TransitionBarrier(coefficients.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_BARRIER copy = TransitionBarrier(coefficients.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                               D3D12_RESOURCE_STATE_COPY_SOURCE);
                 commands->ResourceBarrier(1, &copy);
                 const size_t bytes = size_t(batch) * sizeof(S::GpuSpectrum);
                 commands->CopyBufferRegion(readback.Get(), 0, coefficients.Get(),
                                            uint64_t(begin) * sizeof(S::GpuSpectrum), bytes);
-                const auto next = begin + batch == count ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                const D3D12_RESOURCE_STATES next = begin + batch == count ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                                          : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                auto restore = TransitionBarrier(coefficients.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, next);
+                D3D12_RESOURCE_BARRIER restore = TransitionBarrier(coefficients.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, next);
                 commands->ResourceBarrier(1, &restore);
                 status = commands->Close();
                 if (FAILED(status))
@@ -4243,11 +4688,11 @@ namespace RayTracing
                     error = HResultMessage("Reading DXR spectral coefficient status", status);
                     return false;
                 }
-                const auto* fits = static_cast<const S::GpuSpectrum*>(mapped);
+                const Arvo::RayTracing::SpectralSceneData::GpuSpectrum* fits = static_cast<const S::GpuSpectrum*>(mapped);
                 uint32_t failed = batch;
                 for (uint32_t index = 0; index < batch; ++index)
                 {
-                    const auto& value = fits[index];
+                    const Arvo::RayTracing::SpectralSceneData::GpuSpectrum& value = fits[index];
                     if (value.Status != Converged || !std::isfinite(value.Quadratic) ||
                         !std::isfinite(value.Linear) || !std::isfinite(value.Offset) ||
                         !std::isfinite(value.Scale) || !std::isfinite(value.Constant) ||
@@ -4313,7 +4758,7 @@ namespace RayTracing
             commands->CopyBufferRegion(snapshot.Coefficients.Get(),
                                        uint64_t(snapshot.SceneSourceCount) * sizeof(S::GpuSpectrum),
                                        candidate.Get(), 0, std::size(sources) * sizeof(S::GpuSpectrum));
-            const auto ready = TransitionBarrier(snapshot.Coefficients.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            const D3D12_RESOURCE_BARRIER ready = TransitionBarrier(snapshot.Coefficients.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             commands->ResourceBarrier(1, &ready);
             status = commands->Close();
@@ -4343,7 +4788,7 @@ namespace RayTracing
             if (DxrSpectralHost::BuildGpuInputs(scene, medium, cancelled, inputs, error) !=
                 RenderStatus::Completed)
                 return false;
-            auto candidate = std::make_shared<SpectralSnapshot>();
+            std::shared_ptr<SpectralSnapshot> candidate = std::make_shared<SpectralSnapshot>();
             if (!PrepareSpectralCoefficients(inputs.Sources.data(), uint32_t(inputs.Sources.size()),
                                              cancelled, candidate->Coefficients, error) ||
                 !CreateUploadBuffer(inputs.References.data(), inputs.References.size() * sizeof(uint32_t),
@@ -4368,17 +4813,22 @@ namespace RayTracing
 
         RenderResult RenderNative(const Scene& scene, const std::shared_ptr<const Scene>& owner,
                                   const Camera& camera, const RenderSettings& settings,
-                                  const Detail::CancellationProbe& cancellation) const
+                                  const Detail::CancellationProbe& cancellation,
+                                  const std::optional<DxrPreviewOptions>& preview = std::nullopt) const
         {
             RenderResult renderResult;
+            if (settings.Progress)
+                settings.Progress->Set(RenderProgressStage::PreparingScene);
             const bool knownScene = owner && Resident && ResidentOwner.lock() == owner;
-            if (!ValidateDxrInput(scene, camera, settings, renderResult.Error, knownScene))
+            if (!ValidateDxrInput(scene, camera, settings, renderResult.Error, knownScene, preview.has_value()))
             {
                 return renderResult;
             }
             if (!Detail::ValidateMaterialTransport(scene, BackendType::DXR,
-                    settings.Integrator, renderResult.Error)) return renderResult;
-            if (cancellation()) return Detail::MakeCancelledResult();
+                    settings.Integrator, renderResult.Error))
+                return renderResult;
+            if (cancellation())
+                return Detail::MakeCancelledResult();
 
             std::shared_ptr<SpectralSnapshot> spectral;
             if (settings.Radiometry == RadiometryMode::Spectral &&
@@ -4423,7 +4873,7 @@ namespace RayTracing
                 constexpr uint32_t PointGiSourceLimit = 1u << 24;
                 if (pointGi && emission.Sources.size() > PointGiSourceLimit)
                     return Detail::MakeFailedResult("DXR Point GI source count exceeds uniform sampling precision.");
-                for (const auto& source : emission.Sources)
+                for (const Arvo::RayTracing::PackedEmitter& source : emission.Sources)
                     if (!(source.Flags & EmitterCastsShadows))
                         return Detail::MakeFailedResult("DXR bidirectional, photon and point GI integrators require shadow casting on every emitter.");
             }
@@ -4432,13 +4882,18 @@ namespace RayTracing
             if (pointGi && settings.MaxReflectionBounces > 0 &&
                 !DxrPointGi::BuildSurfaceCache(scene, settings.PointGi, cancellation, pointGiGeometry, renderResult.Error))
             {
-                if (cancellation()) return Detail::MakeCancelledResult();
+                if (cancellation())
+                    return Detail::MakeCancelledResult();
                 return renderResult;
             }
 
             const Pipeline* pipeline = nullptr;
-            if (!EnsureIntegratorPipeline(settings.Integrator, pipeline, renderResult.Error)) return renderResult;
-            if (cancellation()) return Detail::MakeCancelledResult();
+            if (settings.Progress)
+                settings.Progress->Set(RenderProgressStage::PreparingShaders);
+            if (!EnsureIntegratorPipeline(settings.Integrator, pipeline, renderResult.Error, preview.has_value()))
+                return renderResult;
+            if (cancellation())
+                return Detail::MakeCancelledResult();
 
             // An immutable shared owner is the scene identity. Camera/sample
             // changes reuse upload buffers and hardware BLAS/TLAS; a new owner
@@ -4448,37 +4903,40 @@ namespace RayTracing
                 settings.Acceleration == AccelerationType::Bvh &&
                 settings.BvhPolicy == BvhBuildPolicy::Default;
             const bool reuseResident = residentEligible && Resident && ResidentOwner.lock() == owner;
-            auto resident = reuseResident ? Resident : std::make_shared<ResidentScene>();
-            auto& vertices = resident->Vertices;
-            auto& triangles = resident->Triangles;
-            auto& spheres = resident->Spheres;
-            auto& sphereBounds = resident->SphereBounds;
-            auto& materials = resident->Materials;
-            auto& lights = resident->Lights;
-            auto& textureAtlas = resident->Textures;
-            auto& instancePlan = resident->Instances;
-            auto& vertexBuffer = resident->VertexBuffer;
-            auto& triangleBuffer = resident->TriangleBuffer;
-            auto& sphereBuffer = resident->SphereBuffer;
-            auto& sphereBoundsBuffer = resident->SphereBoundsBuffer;
-            auto& materialBuffer = resident->MaterialBuffer;
-            auto& lightBuffer = resident->LightBuffer;
-            auto& textureDescriptorBuffer = resident->TextureDescriptors;
-            auto& textureTexelBuffer = resident->TextureTexels;
+            std::shared_ptr<Arvo::RayTracing::DxrRayTracingRHI::Impl::ResidentScene> resident = reuseResident ? Resident : std::make_shared<ResidentScene>();
+            std::vector<Arvo::RayTracing::GpuVertex>& vertices = resident->Vertices;
+            std::vector<Arvo::RayTracing::GpuTriangle>& triangles = resident->Triangles;
+            std::vector<Arvo::RayTracing::GpuSphere>& spheres = resident->Spheres;
+            std::vector<D3D12_RAYTRACING_AABB>& sphereBounds = resident->SphereBounds;
+            std::vector<Arvo::RayTracing::GpuMaterial>& materials = resident->Materials;
+            std::vector<Arvo::RayTracing::GpuLight>& lights = resident->Lights;
+            Arvo::RayTracing::Detail::PackedRayTextureAtlas& textureAtlas = resident->Textures;
+            Arvo::RayTracing::DxrInstances::Hierarchy& instancePlan = resident->Instances;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& vertexBuffer = resident->VertexBuffer;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& triangleBuffer = resident->TriangleBuffer;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& sphereBuffer = resident->SphereBuffer;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& sphereBoundsBuffer = resident->SphereBoundsBuffer;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& materialBuffer = resident->MaterialBuffer;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& lightBuffer = resident->LightBuffer;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& textureDescriptorBuffer = resident->TextureDescriptors;
+            Microsoft::WRL::ComPtr<ID3D12Resource>& textureTexelBuffer = resident->TextureTexels;
             if (!reuseResident)
             {
+                if (settings.Progress)
+                    settings.Progress->Set(RenderProgressStage::PackingScene);
                 if (!BuildSceneGeometry(scene,cancellation,instancePlan,vertices,triangles,spheres,sphereBounds,renderResult.Error))
                 {
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     return renderResult;
                 }
                 if (spectral)
                 {
-                    for (auto& triangle : triangles)
+                    for (Arvo::RayTracing::GpuTriangle& triangle : triangles)
                     {
-                        const auto* a = triangle.Color0;
-                        const auto* b = triangle.Color1;
-                        const auto* c = triangle.Color2;
+                        const float* a = triangle.Color0;
+                        const float* b = triangle.Color1;
+                        const float* c = triangle.Color2;
                         const auto link = spectral->TriangleReferences.find(
                             {a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]});
                         if (link == spectral->TriangleReferences.end())
@@ -4497,6 +4955,9 @@ namespace RayTracing
                 {
                     return renderResult;
                 }
+
+                if (settings.Progress)
+                    settings.Progress->Set(RenderProgressStage::UploadingScene);
 
                 if (!CreateUploadBuffer(
                         vertices.data(), vertices.size() * sizeof(GpuVertex), vertexBuffer, renderResult.Error)
@@ -4543,23 +5004,28 @@ namespace RayTracing
                 allocator.Get(),
                 nullptr,
                 IID_PPV_ARGS(&baseCommandList));
-            if (SUCCEEDED(result)) result = baseCommandList.As(&commandList);
+            if (SUCCEEDED(result))
+                result = baseCommandList.As(&commandList);
             if (FAILED(result))
             {
                 renderResult.Error = HResultMessage("ID3D12Device::CreateCommandList", result);
                 return renderResult;
             }
 
-            auto& acceleration = resident->Acceleration;
-            const auto buildBegin = std::chrono::steady_clock::now();
+            Arvo::RayTracing::Dxr::HardwareBvhResources& acceleration = resident->Acceleration;
+            if (settings.Progress)
+                settings.Progress->Set(RenderProgressStage::BuildingAcceleration);
+            const std::chrono::steady_clock::time_point buildBegin = std::chrono::steady_clock::now();
             SoftwareAccelerationResources software;
             if (!PrepareSoftwareAcceleration(scene, {settings.Acceleration, settings.BvhPolicy}, cancellation, software, renderResult.Error, instancePlan))
             {
-                if (cancellation()) return Detail::MakeCancelledResult();
+                if (cancellation())
+                    return Detail::MakeCancelledResult();
                 return renderResult;
             }
             InstanceResources instanceBuffers;
-            if (!PrepareInstances(instancePlan,instanceBuffers,commandList.Get(),renderResult.Error)) return renderResult;
+            if (!PrepareInstances(instancePlan, instanceBuffers, commandList.Get(), renderResult.Error))
+                return renderResult;
             if (settings.Acceleration == AccelerationType::Bvh
                 && settings.BvhPolicy == BvhBuildPolicy::Default
                 && !reuseResident
@@ -4567,7 +5033,8 @@ namespace RayTracing
                 static_cast<uint32_t>(spheres.size()), vertexBuffer.Get(), sphereBoundsBuffer.Get(),
                 acceleration, renderResult.Error, instancePlan, cancellation))
             {
-                if (cancellation()) return Detail::MakeCancelledResult();
+                if (cancellation())
+                    return Detail::MakeCancelledResult();
                 return renderResult;
             }
             const D3D12_GPU_VIRTUAL_ADDRESS topLevelAddress = acceleration.TopLevel
@@ -4581,11 +5048,16 @@ namespace RayTracing
                 }
                 return renderResult;
             }
-            const auto buildEnd = std::chrono::steady_clock::now();
-            if (cancellation()) return Detail::MakeCancelledResult();
+            const std::chrono::steady_clock::time_point buildEnd = std::chrono::steady_clock::now();
+            if (cancellation())
+                return Detail::MakeCancelledResult();
+
+            if (settings.Progress)
+                settings.Progress->Set(RenderProgressStage::Rendering);
 
             result = allocator->Reset();
-            if (SUCCEEDED(result)) result = commandList->Reset(allocator.Get(), nullptr);
+            if (SUCCEEDED(result))
+                result = commandList->Reset(allocator.Get(), nullptr);
             if (FAILED(result))
             {
                 renderResult.Error = HResultMessage("Resetting the DXR command list", result);
@@ -4596,7 +5068,7 @@ namespace RayTracing
             const uint64_t outputSize = uint64_t(pixelCount) * sizeof(uint32_t);
             static_assert(sizeof(FilmPixel) == 20 && offsetof(FilmPixel, SampleCount) == 16,
                 "DXR linear film layout must match LinearFilmPixel in native HLSL.");
-            const uint64_t filmSize = pixelCount * sizeof(FilmPixel);
+            const uint64_t filmSize = preview ? sizeof(FilmPixel) : pixelCount * sizeof(FilmPixel);
             constexpr uint64_t StatisticsSize = sizeof(GpuStatistics);
             ComPtr<ID3D12Resource> outputBuffer;
             ComPtr<ID3D12Resource> outputReadback;
@@ -4606,8 +5078,28 @@ namespace RayTracing
             ComPtr<ID3D12Resource> statisticsReadback;
             ComPtr<ID3D12Resource> zeroUpload;
             ComPtr<ID3D12Resource> budgetUpload;
+            const bool reusePreviewTargets = preview && PreviewTargets.Width == settings.Width &&
+                PreviewTargets.Height == settings.Height && PreviewTargets.Output;
+            if (reusePreviewTargets)
+            {
+                outputBuffer = PreviewTargets.Output;
+                outputReadback = PreviewTargets.OutputReadback;
+                filmBuffer = PreviewTargets.Film;
+                statisticsBuffer = PreviewTargets.Statistics;
+                statisticsReadback = PreviewTargets.StatisticsReadback;
+                zeroUpload = PreviewTargets.Zero;
+                PreviewTargets.Width = 0;
+                const D3D12_RESOURCE_BARRIER reset[] = {
+                    TransitionBarrier(outputBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    TransitionBarrier(statisticsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST)};
+                commandList->ResourceBarrier(static_cast<UINT>(std::size(reset)), reset);
+            }
             const std::array<uint8_t, StatisticsSize> zeroData{};
-            if (!CreateBuffer(
+            if (!reusePreviewTargets && (!CreateBuffer(
                     outputSize,
                     D3D12_HEAP_TYPE_DEFAULT,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -4625,10 +5117,10 @@ namespace RayTracing
                     filmSize, D3D12_HEAP_TYPE_DEFAULT,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, filmBuffer, renderResult.Error)
-                || !CreateBuffer(
+                || (!preview && !CreateBuffer(
                     filmSize, D3D12_HEAP_TYPE_READBACK,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_FLAG_NONE, filmReadback, renderResult.Error)
+                    D3D12_RESOURCE_FLAG_NONE, filmReadback, renderResult.Error))
                 || !CreateBuffer(
                     StatisticsSize,
                     D3D12_HEAP_TYPE_DEFAULT,
@@ -4644,7 +5136,7 @@ namespace RayTracing
                     statisticsReadback,
                     renderResult.Error)
                 || !CreateUploadBuffer(
-                    zeroData.data(), zeroData.size(), zeroUpload, renderResult.Error))
+                    zeroData.data(), zeroData.size(), zeroUpload, renderResult.Error)))
             {
                 return renderResult;
             }
@@ -4656,11 +5148,11 @@ namespace RayTracing
                     initial[index].SampleCount = settings.ProductionBudgets->Counts[index];
                 if (!CreateUploadBuffer(initial.data(), size_t(filmSize), budgetUpload, renderResult.Error))
                     return renderResult;
-                auto toCopy = TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_BARRIER toCopy = TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                D3D12_RESOURCE_STATE_COPY_DEST);
                 commandList->ResourceBarrier(1, &toCopy);
                 commandList->CopyBufferRegion(filmBuffer.Get(), 0, budgetUpload.Get(), 0, filmSize);
-                auto toTrace = TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_BARRIER toTrace = TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 commandList->ResourceBarrier(1, &toTrace);
             }
@@ -4677,6 +5169,15 @@ namespace RayTracing
             StoreFloat3(constants.CameraForward, forward);
             constants.LensRadius = camera.Lens.Radius;
             constants.FocusDistance = camera.Lens.FocusDistance;
+            if (preview)
+            {
+                // The pinhole-only preview library gives the inactive lens
+                // slots explicit pool offset, time and ID semantics.
+                constants.LensRadius = preview->WaterOffsetX;
+                constants.FocusDistance = preview->Seconds;
+                constants.LensPadding1 = ((preview->WaterMaterial + 1u) & 0xffffu) |
+                    ((preview->IrradianceMaterials + 1u) << 16);
+            }
             StoreFloat3(constants.CameraRight, right);
             StoreFloat3(constants.CameraUp, up);
             constants.Width = settings.Width;
@@ -4703,7 +5204,8 @@ namespace RayTracing
             constants.SamplesPerPixel = settings.SamplesPerPixel;
             constants.MaxReflectionBounces = settings.MaxReflectionBounces;
             constants.HalfHeight = halfHeight;
-            constants.HalfWidth = halfHeight * static_cast<float>(FullImageWidth(settings)) / FullImageHeight(settings);
+            constants.HalfWidth = halfHeight * static_cast<float>(FullImageWidth(settings)) /
+                FullImageHeight(settings) * camera.PixelAspectRatio;
             constants.MaterialCount = static_cast<uint32_t>(materials.size());
             constants.LightCount = static_cast<uint32_t>(lights.size());
             StoreFloat3(constants.BackgroundTop, scene.BackgroundTop);
@@ -4717,7 +5219,7 @@ namespace RayTracing
             constants.SphereCount = static_cast<uint32_t>(spheres.size());
             constants.PrimitiveCount = constants.TriangleCount + constants.SphereCount;
             constants.TextureCount = static_cast<uint32_t>(
-                textureAtlas.Descriptors.size());
+                textureAtlas.MaterialTextureCount);
             constants.TextureTexelCount = static_cast<uint32_t>(
                 textureAtlas.Texels.size());
             std::array<uint8_t, 256> constantData{};
@@ -4730,13 +5232,15 @@ namespace RayTracing
             }
 
             ComPtr<ID3D12Resource> shaderTable;
-            if (!CreateShaderTable(*pipeline, shaderTable, renderResult.Error)) return renderResult;
+            if (!CreateShaderTable(*pipeline, shaderTable, renderResult.Error))
+                return renderResult;
 
             ComPtr<ID3D12Resource> mediumBuffer, pathTimeBuffer;
             if (settings.Integrator == Algorithm::PathTracing || settings.Integrator == Algorithm::DistributedRayTracing)
             {
                 const PathFrameData medium{PackMedium(settings.Medium), {camera.Motion, HasSceneMotion(scene)}};
-                if (!CreateUploadBuffer(&medium, sizeof(medium), mediumBuffer, renderResult.Error)) return renderResult;
+                if (!CreateUploadBuffer(&medium, sizeof(medium), mediumBuffer, renderResult.Error))
+                    return renderResult;
                 // Every dispatch lane owns one clock, reused only after its
                 // previous path has completed. Exposure-off paths publish zero.
                 if (!CreateBuffer(pixelCount * sizeof(float), D3D12_HEAP_TYPE_DEFAULT,
@@ -4751,60 +5255,93 @@ namespace RayTracing
                 statisticsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commandList->ResourceBarrier(1, &statisticsTransition);
-            auto bindScene = [&] {
-                commandList->SetPipelineState1(pipeline->StateObject.Get());
-                commandList->SetComputeRootSignature(pointGi ? PointGiRoot.Get() : vcm ? VcmRoot.Get() : progressive ? ProgressiveRoot.Get() : photon ? PhotonRoot.Get() :
-                                                     metropolis ? MetropolisRoot.Get() : RootSignature.Get());
-                BindInstances(commandList.Get(), instanceBuffers);
-                commandList->SetComputeRootShaderResourceView(0, topLevelAddress);
-                commandList->SetComputeRootUnorderedAccessView(1, outputBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootUnorderedAccessView(2, statisticsBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(3, vertexBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(4, triangleBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(5, materialBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(6, lightBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(
-                    7, textureDescriptorBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(8, textureTexelBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootConstantBufferView(9, constantBuffer->GetGPUVirtualAddress());
-                if (mediumBuffer)
-                {
-                    constexpr UINT MediumRoot = 24;
-                    commandList->SetComputeRootConstantBufferView(MediumRoot, mediumBuffer->GetGPUVirtualAddress());
-                }
-                if (pathTimeBuffer)
-                {
-                    constexpr UINT PathTimeRoot = 27;
-                    commandList->SetComputeRootUnorderedAccessView(PathTimeRoot,
-                                                                  pathTimeBuffer->GetGPUVirtualAddress());
-                }
-                if (settings.Integrator == Algorithm::PathTracing)
-                {
-                    constexpr UINT SpectralPaletteRoot = 25, SpectralReferenceRoot = 26;
-                    commandList->SetComputeRootShaderResourceView(
-                        SpectralPaletteRoot, spectral ? spectral->Coefficients->GetGPUVirtualAddress() : 0);
-                    commandList->SetComputeRootShaderResourceView(
-                        SpectralReferenceRoot, spectral ? spectral->References->GetGPUVirtualAddress() : 0);
-                }
-                commandList->SetComputeRootUnorderedAccessView(10, filmBuffer->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(11, sphereBuffer->GetGPUVirtualAddress());
+            struct BindSceneCallable
+            {
+                const Impl* capturedOwner;
+                ComPtr<ID3D12GraphicsCommandList4>& commandList;
+                const Pipeline *& pipeline;
+                const bool& pointGi;
+                const bool& vcm;
+                const bool& progressive;
+                const bool& photon;
+                const bool& metropolis;
+                InstanceResources& instanceBuffers;
+                const D3D12_GPU_VIRTUAL_ADDRESS& topLevelAddress;
+                ComPtr<ID3D12Resource>& outputBuffer;
+                ComPtr<ID3D12Resource>& statisticsBuffer;
+                Microsoft::WRL::ComPtr<ID3D12Resource>& vertexBuffer;
+                Microsoft::WRL::ComPtr<ID3D12Resource>& triangleBuffer;
+                Microsoft::WRL::ComPtr<ID3D12Resource>& materialBuffer;
+                Microsoft::WRL::ComPtr<ID3D12Resource>& lightBuffer;
+                Microsoft::WRL::ComPtr<ID3D12Resource>& textureDescriptorBuffer;
+                Microsoft::WRL::ComPtr<ID3D12Resource>& textureTexelBuffer;
+                ComPtr<ID3D12Resource>& constantBuffer;
+                ComPtr<ID3D12Resource>& mediumBuffer;
+                ComPtr<ID3D12Resource>& pathTimeBuffer;
+                const RenderSettings& settings;
+                std::shared_ptr<SpectralSnapshot>& spectral;
+                ComPtr<ID3D12Resource>& filmBuffer;
+                Microsoft::WRL::ComPtr<ID3D12Resource>& sphereBuffer;
+                SoftwareAccelerationResources& software;
 
-                commandList->SetComputeRootShaderResourceView(14, software.Nodes->GetGPUVirtualAddress());
-                commandList->SetComputeRootShaderResourceView(
-                    15, software.PrimitiveIndices->GetGPUVirtualAddress());
+                void operator()() const
+                {
+                    commandList->SetPipelineState1(pipeline->StateObject.Get());
+                    commandList->SetComputeRootSignature(pointGi ? capturedOwner->PointGiRoot.Get() : vcm ? capturedOwner->VcmRoot.Get() : progressive ? capturedOwner->ProgressiveRoot.Get() : photon ? capturedOwner->PhotonRoot.Get() :
+                                                         metropolis ? capturedOwner->MetropolisRoot.Get() : capturedOwner->RootSignature.Get());
+                    capturedOwner->BindInstances(commandList.Get(), instanceBuffers);
+                    commandList->SetComputeRootShaderResourceView(0, topLevelAddress);
+                    commandList->SetComputeRootUnorderedAccessView(1, outputBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootUnorderedAccessView(2, statisticsBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(3, vertexBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(4, triangleBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(5, materialBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(6, lightBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(
+                        7, textureDescriptorBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(8, textureTexelBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootConstantBufferView(9, constantBuffer->GetGPUVirtualAddress());
+                    if (mediumBuffer)
+                    {
+                        constexpr UINT MediumRoot = 24;
+                        commandList->SetComputeRootConstantBufferView(MediumRoot, mediumBuffer->GetGPUVirtualAddress());
+                    }
+                    if (pathTimeBuffer)
+                    {
+                        constexpr UINT PathTimeRoot = 27;
+                        commandList->SetComputeRootUnorderedAccessView(PathTimeRoot,
+                                                                      pathTimeBuffer->GetGPUVirtualAddress());
+                    }
+                    if (settings.Integrator == Algorithm::PathTracing)
+                    {
+                        constexpr UINT SpectralPaletteRoot = 25, SpectralReferenceRoot = 26;
+                        commandList->SetComputeRootShaderResourceView(
+                            SpectralPaletteRoot, spectral ? spectral->Coefficients->GetGPUVirtualAddress() : 0);
+                        commandList->SetComputeRootShaderResourceView(
+                            SpectralReferenceRoot, spectral ? spectral->References->GetGPUVirtualAddress() : 0);
+                    }
+                    commandList->SetComputeRootUnorderedAccessView(10, filmBuffer->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(11, sphereBuffer->GetGPUVirtualAddress());
+
+                    commandList->SetComputeRootShaderResourceView(14, software.Nodes->GetGPUVirtualAddress());
+                    commandList->SetComputeRootShaderResourceView(
+                        15, software.PrimitiveIndices->GetGPUVirtualAddress());
+                }
             };
+            BindSceneCallable bindScene{this, commandList, pipeline, pointGi, vcm, progressive, photon, metropolis, instanceBuffers, topLevelAddress, outputBuffer, statisticsBuffer, vertexBuffer, triangleBuffer, materialBuffer, lightBuffer, textureDescriptorBuffer, textureTexelBuffer, constantBuffer, mediumBuffer, pathTimeBuffer, settings, spectral, filmBuffer, sphereBuffer, software};
             bindScene();
 
             const D3D12_DISPATCH_RAYS_DESC dispatch =
                 MakeDispatch(shaderTable.Get(), settings.Width, settings.Height, pipeline->CallableCount);
-            const auto renderBegin = std::chrono::steady_clock::now();
+            const std::chrono::steady_clock::time_point renderBegin = std::chrono::steady_clock::now();
             RenderStatistics vcmStatistics;
             if (pointGi)
             {
                 if (!DispatchPointGi(pointGiGeometry, emission, constants, settings.PointGi, allocator.Get(),
                     commandList.Get(), shaderTable.Get(), instanceBuffers, bindScene, cancellation, renderResult.Error))
                 {
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     return renderResult;
                 }
             }
@@ -4813,7 +5350,8 @@ namespace RayTracing
                 if (!DispatchVcm(emission, constants, settings, allocator.Get(), commandList.Get(), shaderTable.Get(),
                                  instanceBuffers, bindScene, cancellation, vcmStatistics, renderResult.Error))
                 {
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     return renderResult;
                 }
             }
@@ -4822,7 +5360,8 @@ namespace RayTracing
                 if (!DispatchBidirectional(emission, constants, allocator.Get(), commandList.Get(), shaderTable.Get(),
                                            instanceBuffers, bindScene, cancellation, renderResult.Error))
                 {
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     return renderResult;
                 }
             }
@@ -4831,7 +5370,8 @@ namespace RayTracing
                 if (!DispatchMetropolis(emission, constants, settings.Metropolis, allocator.Get(), commandList.Get(),
                                         shaderTable.Get(), instanceBuffers, bindScene, cancellation, renderResult.Error))
                 {
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     return renderResult;
                 }
             }
@@ -4841,7 +5381,8 @@ namespace RayTracing
                                                commandList.Get(), shaderTable.Get(), instanceBuffers, bindScene,
                                                cancellation, renderResult.Error))
                 {
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     return renderResult;
                 }
             }
@@ -4850,11 +5391,13 @@ namespace RayTracing
                 if (!DispatchPhotons(emission, constants, settings.Photons, allocator.Get(), commandList.Get(),
                                      shaderTable.Get(), instanceBuffers, bindScene, cancellation, renderResult.Error))
                 {
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     return renderResult;
                 }
             }
-            else commandList->DispatchRays(&dispatch);
+            else
+                commandList->DispatchRays(&dispatch);
             CopyInstanceError(commandList.Get(),instanceBuffers);
 
             D3D12_RESOURCE_BARRIER dispatchBarriers[] = {
@@ -4872,7 +5415,10 @@ namespace RayTracing
                     D3D12_RESOURCE_STATE_COPY_SOURCE)};
             commandList->ResourceBarrier(static_cast<UINT>(std::size(dispatchBarriers)), dispatchBarriers);
             commandList->CopyResource(outputReadback.Get(), outputBuffer.Get());
-            commandList->CopyResource(filmReadback.Get(), filmBuffer.Get());
+            if (!preview)
+            {
+                commandList->CopyResource(filmReadback.Get(), filmBuffer.Get());
+            }
             commandList->CopyResource(statisticsReadback.Get(), statisticsBuffer.Get());
             result = commandList->Close();
             if (FAILED(result) || !ExecuteAndWait(commandList.Get(), renderResult.Error))
@@ -4883,8 +5429,12 @@ namespace RayTracing
                 }
                 return renderResult;
             }
-            const auto renderEnd = std::chrono::steady_clock::now();
-            if (!CheckInstanceError(instanceBuffers,renderResult.Error)) return renderResult;
+            const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
+            if (!CheckInstanceError(instanceBuffers, renderResult.Error))
+                return renderResult;
+
+            if (settings.Progress)
+                settings.Progress->Set(RenderProgressStage::ReadingBack);
 
             renderResult.Output = Image(settings.Width, settings.Height);
             void* mappedOutput = nullptr;
@@ -4903,24 +5453,110 @@ namespace RayTracing
             const D3D12_RANGE noOutputWrite{0, 0};
             outputReadback->Unmap(0, &noOutputWrite);
 
-            void* mappedFilm = nullptr;
-            const D3D12_RANGE filmReadRange{0, static_cast<SIZE_T>(filmSize)};
-            result = filmReadback->Map(0, &filmReadRange, &mappedFilm);
-            if (FAILED(result))
+            if (preview)
             {
-                renderResult.Output = Image();
-                renderResult.Error = HResultMessage("Mapping the DXR linear film readback", result);
-                return renderResult;
+                if (settings.Progress)
+                {
+                    settings.Progress->Set(RenderProgressStage::ConvertingImage);
+                }
+                // Reconstruct optical surfaces in display-linear space. The
+                // shader's temporary alpha tag prevents smoothing silhouettes
+                // or mixing different materials; presentation remains opaque.
+                const std::vector<uint8_t> source = std::move(renderResult.Output.GetPixelsRGBA8());
+                std::vector<uint8_t>& destination = renderResult.Output.GetPixelsRGBA8();
+                destination.resize(source.size());
+                static const std::array<float, 256> decode = [] {
+                    std::array<float, 256> table{};
+                    for (size_t index = 0; index < table.size(); ++index)
+                    {
+                        table[index] = Maths::SRGBToLinear(static_cast<float>(index) / 255);
+                    }
+                    return table;
+                }();
+                static const std::array<uint8_t, 4097> encode = [] {
+                    std::array<uint8_t, 4097> table{};
+                    for (size_t index = 0; index < table.size(); ++index)
+                    {
+                        table[index] = Maths::LinearToSRGB8(static_cast<float>(index) / 4096);
+                    }
+                    return table;
+                }();
+                const int width = static_cast<int>(settings.Width);
+                const int height = static_cast<int>(settings.Height);
+                const std::function<void(int, int)> filter = [&](int first, int last) {
+                    for (int y = first; y < last; ++y)
+                    {
+                        for (int x = 0; x < width; ++x)
+                        {
+                            const size_t offset = (static_cast<size_t>(y) * width + x) * 4;
+                            const uint8_t tag = source[offset + 3];
+                            if (!tag)
+                            {
+                                std::memcpy(destination.data() + offset, source.data() + offset, 3);
+                            }
+                            else
+                            {
+                                float red = 0, green = 0, blue = 0, weight = 0;
+                                for (int dy = -1; dy <= 1; ++dy)
+                                {
+                                    for (int dx = -1; dx <= 1; ++dx)
+                                    {
+                                        const int sx = std::clamp(x + dx, 0, width - 1);
+                                        const int sy = std::clamp(y + dy, 0, height - 1);
+                                        const size_t sample = (static_cast<size_t>(sy) * width + sx) * 4;
+                                        if (source[sample + 3] != tag)
+                                        {
+                                            continue;
+                                        }
+                                        const float w = static_cast<float>((dx == 0 ? 2 : 1) * (dy == 0 ? 2 : 1));
+                                        red += decode[source[sample]] * w;
+                                        green += decode[source[sample + 1]] * w;
+                                        blue += decode[source[sample + 2]] * w;
+                                        weight += w;
+                                    }
+                                }
+                                destination[offset] = encode[static_cast<size_t>(std::clamp(red / weight, 0.0f, 1.0f) * 4096 + .5f)];
+                                destination[offset + 1] = encode[static_cast<size_t>(std::clamp(green / weight, 0.0f, 1.0f) * 4096 + .5f)];
+                                destination[offset + 2] = encode[static_cast<size_t>(std::clamp(blue / weight, 0.0f, 1.0f) * 4096 + .5f)];
+                            }
+                            destination[offset + 3] = 255;
+                        }
+                    }
+                };
+                std::array<std::future<void>, 3> workers;
+                for (int index = 1; index < 4; ++index)
+                {
+                    workers[index - 1] = std::async(std::launch::async, filter, height * index / 4, height * (index + 1) / 4);
+                }
+                filter(0, height / 4);
+                for (std::future<void>& worker : workers)
+                {
+                    worker.get();
+                }
             }
-            renderResult.Film = LinearFilm(settings.Width, settings.Height);
-            std::memcpy(renderResult.Film.Pixels.data(), mappedFilm, static_cast<size_t>(filmSize));
-            const D3D12_RANGE noFilmWrite{0, 0};
-            filmReadback->Unmap(0, &noFilmWrite);
-            const uint32_t minimumSamples = settings.Adaptive.Enabled
-                ? settings.Adaptive.MinimumSamples : settings.SamplesPerPixel;
-            for (const auto& pixel : renderResult.Film.Pixels)
-                if (pixel.SampleCount < minimumSamples || pixel.SampleCount > settings.SamplesPerPixel)
-                    return Detail::MakeFailedResult("DXR film sample count is outside the requested limits.");
+
+            if (!preview)
+            {
+                void* mappedFilm = nullptr;
+                const D3D12_RANGE filmReadRange{0, static_cast<SIZE_T>(filmSize)};
+                result = filmReadback->Map(0, &filmReadRange, &mappedFilm);
+                if (FAILED(result))
+                {
+                    renderResult.Output = Image();
+                    renderResult.Error = HResultMessage("Mapping the DXR linear film readback", result);
+                    return renderResult;
+                }
+                renderResult.Film = LinearFilm(settings.Width, settings.Height);
+                std::memcpy(renderResult.Film.Pixels.data(), mappedFilm, static_cast<size_t>(filmSize));
+                const D3D12_RANGE noFilmWrite{0, 0};
+                filmReadback->Unmap(0, &noFilmWrite);
+                const uint32_t minimumSamples = settings.Adaptive.Enabled
+                    ? settings.Adaptive.MinimumSamples : settings.SamplesPerPixel;
+                for (const Arvo::RayTracing::FilmPixel& pixel : renderResult.Film.Pixels)
+                    if (pixel.SampleCount < minimumSamples || pixel.SampleCount > settings.SamplesPerPixel)
+                        return Detail::MakeFailedResult("DXR film sample count is outside the requested limits.");
+
+            }
 
             void* mappedStatisticsData = nullptr;
             const D3D12_RANGE statisticsReadRange{0, StatisticsSize};
@@ -4931,13 +5567,14 @@ namespace RayTracing
                 renderResult.Error = HResultMessage("Mapping the DXR statistics readback", result);
                 return renderResult;
             }
-            const auto counters = *static_cast<const GpuStatistics*>(mappedStatisticsData);
+            const Arvo::RayTracing::GpuStatistics counters = *static_cast<const GpuStatistics*>(mappedStatisticsData);
             const D3D12_RANGE noStatisticsWrite{0, 0};
             statisticsReadback->Unmap(0, &noStatisticsWrite);
             renderResult.Statistics.PilotRays = settings.Adaptive.Enabled && !settings.ProductionBudgets
                 ? pixelCount * settings.Adaptive.PilotSamples : 0u;
-            uint64_t expectedPrimaryRays = renderResult.Statistics.PilotRays;
-            for (const auto& pixel : renderResult.Film.Pixels)
+            uint64_t expectedPrimaryRays = preview ? pixelCount * settings.SamplesPerPixel
+                : renderResult.Statistics.PilotRays;
+            for (const Arvo::RayTracing::FilmPixel& pixel : renderResult.Film.Pixels)
                 expectedPrimaryRays += pixel.SampleCount;
             renderResult.Statistics.PrimaryRays = vcm ? vcmStatistics.PrimaryRays : counters.Primary.Value();
             renderResult.Statistics.ShadowRays = vcm ? vcmStatistics.ShadowRays : counters.Shadow.Value();
@@ -4969,6 +5606,17 @@ namespace RayTracing
             renderResult.Statistics.RenderMilliseconds =
                 std::chrono::duration<double, std::milli>(renderEnd - renderBegin).count();
             renderResult.Status = cancellation() ? RenderStatus::Cancelled : RenderStatus::Completed;
+            if (preview && renderResult.Status == RenderStatus::Completed)
+            {
+                PreviewTargets.Width = settings.Width;
+                PreviewTargets.Height = settings.Height;
+                PreviewTargets.Output = outputBuffer;
+                PreviewTargets.OutputReadback = outputReadback;
+                PreviewTargets.Film = filmBuffer;
+                PreviewTargets.Statistics = statisticsBuffer;
+                PreviewTargets.StatisticsReadback = statisticsReadback;
+                PreviewTargets.Zero = zeroUpload;
+            }
             if (residentEligible && renderResult.Status == RenderStatus::Completed)
             {
                 ResidentOwner = owner;
@@ -4984,9 +5632,6 @@ namespace RayTracing
         ComPtr<IDXGIFactory4> Factory;
         ComPtr<IDXGIAdapter1> Adapter;
         ComPtr<ID3D12Device5> Device;
-        ComPtr<ID3D12InfoQueue1> DiagnosticInfo;
-        DWORD DiagnosticCookie = 0;
-        std::vector<unsigned char> DiagnosticPathBytecode;
         ComPtr<ID3D12CommandQueue> CommandQueue;
         ComPtr<ID3D12Fence> Fence;
         ComPtr<ID3D12RootSignature> RootSignature;
@@ -5018,6 +5663,13 @@ namespace RayTracing
         mutable std::weak_ptr<const Scene> ResidentOwner;
         mutable std::shared_ptr<ResidentScene> Resident;
         mutable Pipeline WhittedPipeline;
+        mutable Pipeline PreviewPipeline;
+        struct PreviewFrameTargets
+        {
+            uint32_t Width = 0, Height = 0;
+            ComPtr<ID3D12Resource> Output, OutputReadback, Film, Statistics, StatisticsReadback, Zero;
+        };
+        mutable PreviewFrameTargets PreviewTargets;
         mutable Pipeline PathTracingPipeline;
         mutable Pipeline DistributedRayPipeline;
         mutable Pipeline BidirectionalPipeline;
@@ -5074,8 +5726,9 @@ namespace RayTracing
         const RenderResult completion = m_Impl->RHIQueue.Submit(
             [this, &scene, &rays, &query, accelerationType, cancellation](const CancellationToken& queued)
             {
-                const auto cancelled = Detail::CombineCancellation(queued, cancellation);
-                if (cancelled()) return Detail::MakeCancelledResult();
+                const Arvo::RayTracing::Detail::CancellationProbe cancelled = Detail::CombineCancellation(queued, cancellation);
+                if (cancelled())
+                    return Detail::MakeCancelledResult();
                 if (!m_Impl->Available)
                     return Detail::MakeFailedResult("DXR is unavailable: " + m_Impl->AvailabilityError);
 #if defined(_WIN32)
@@ -5090,7 +5743,8 @@ namespace RayTracing
             }).GetResult();
         query.Status = completion.Status;
         query.Error = completion.Error;
-        if (query.Status != RenderStatus::Completed) query.Hits.clear();
+        if (query.Status != RenderStatus::Completed)
+            query.Hits.clear();
         return query;
     }
 
@@ -5099,22 +5753,24 @@ namespace RayTracing
                                                               const CancellationToken& cancellation) const
     {
         MicropolygonResult result;
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->RHIQueue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     if (stopped())
                         return Detail::MakeCancelledResult();
                     if (!m_Impl->Available)
                         return Detail::MakeFailedResult("DXR is unavailable: " + m_Impl->AvailabilityError);
 #if defined(_WIN32)
-                    result = Detail::PrepareMicropolygons(scene, camera, settings, stopped,
-                                                          [&](const auto& controls, const auto& patches,
-                                                              const auto& ranges, auto& words, auto& error) {
-                                                              return m_Impl->MicropolygonPassNative(
-                                                                  controls, patches, ranges, words, stopped,
-                                                                  error);
-                                                          });
+                    result = Detail::PrepareMicropolygons(
+                        scene, camera, settings, stopped,
+                        [&](const ::Arvo::RayTracing::MicropolygonData::Controls& controls,
+                            const std::vector<::Arvo::RayTracing::MicropolygonData::Patch>& patches,
+                            const std::vector<::Arvo::RayTracing::MicropolygonData::Range>& ranges,
+                            std::vector<uint32_t>& words, std::string& error)
+                        {
+                            return m_Impl->MicropolygonPassNative(controls, patches, ranges, words, stopped, error);
+                        });
                     RenderResult completion;
                     completion.Status = result.Status;
                     completion.Error = result.Error;
@@ -5135,10 +5791,10 @@ namespace RayTracing
                                                          const CancellationToken& cancellation) const
     {
         TemporalResult result;
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->RHIQueue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     if (stopped())
                         return Detail::MakeCancelledResult();
                     if (!m_Impl->Available)
@@ -5146,9 +5802,14 @@ namespace RayTracing
 #if defined(_WIN32)
                     result = Detail::ReconstructTemporal(
                         BackendType::DXR, frame, history, options, stopped,
-                        [&](const auto& controls, const auto& current, const auto& guides,
-                            const auto& previous, const auto& oldGuides, auto& output, auto& display,
-                            auto& error) {
+                        [&](const ::Arvo::RayTracing::TemporalData::Controls& controls,
+                            const std::vector<::Arvo::RayTracing::TemporalPixel>& current,
+                            const std::vector<::Arvo::RayTracing::GeometryGuide>& guides,
+                            const std::vector<::Arvo::RayTracing::TemporalPixel>& previous,
+                            const std::vector<::Arvo::RayTracing::GeometryGuide>& oldGuides,
+                            std::vector<::Arvo::RayTracing::TemporalPixel>& output, ::Arvo::RayTracing::Image& display,
+                            std::string& error)
+                        {
                             return m_Impl->ReconstructTemporalNative(controls, current, guides, previous,
                                                                      oldGuides, stopped, output, display,
                                                                      error);
@@ -5180,18 +5841,18 @@ namespace RayTracing
         GeometryGuideResult result;
         if (settings.Micropolygons.Enabled)
         {
-            auto diced = PrepareMicropolygons(scene, camera, settings, cancellation);
+            Arvo::RayTracing::MicropolygonResult diced = PrepareMicropolygons(scene, camera, settings, cancellation);
             if (diced.Status != RenderStatus::Completed)
                 return {diced.Status, {}, diced.Error};
-            auto prepared = settings;
+            Arvo::RayTracing::RenderSettings prepared = settings;
             prepared.Micropolygons.Enabled = false;
             prepared.DicingPlan.reset();
             return CaptureGeometryGuides(*diced.Geometry, camera, prepared, cancellation);
         }
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->RHIQueue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     if (stopped())
                         return Detail::MakeCancelledResult();
                     if (!m_Impl->Available)
@@ -5238,6 +5899,24 @@ namespace RayTracing
     {
         const Scene* pointer = scene.get();
         return m_Impl->Submit(pointer, std::move(scene), camera, settings);
+    }
+
+    RenderJob DxrRayTracingRHI::RenderPreviewAsync(std::shared_ptr<const Scene> scene,
+        Camera camera, RenderSettings settings, DxrPreviewOptions options) const
+    {
+        // One primary rough footprint adds two paths to the binary depth-first
+        // stack. Four optical boundaries fit in the preview's eight slots.
+        settings.MaxReflectionBounces = std::min(settings.MaxReflectionBounces, 4u);
+        settings.Integrator = Algorithm::DistributedRayTracing;
+        settings.SamplesPerPixel = 1;
+        settings.Adaptive.Enabled = false;
+        settings.ProductionBudgets.reset();
+        settings.GammaCorrection = true;
+        settings.Acceleration = AccelerationType::Bvh;
+        settings.BvhPolicy = BvhBuildPolicy::Default;
+        camera.Lens.Radius = 0;
+        const Scene* pointer = scene.get();
+        return m_Impl->Submit(pointer, std::move(scene), camera, settings, CancellationToken(), options);
     }
 
     void DxrRayTracingRHI::WaitIdle() const

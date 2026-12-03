@@ -144,14 +144,22 @@ VcmWeights VertexConnectionMergingMisWeights(const VcmVertexPdf* vertices, uint3
     const VcmDensity volume = VcmMergeVolume(volumeRadius > 0 ? volumeRadius : radius);
     double maximum = 0;
     bool any = false;
-    auto record = [&](LogProduct score, uint32_t& active) {
-        if (score.Valid)
+    struct RecordCallable
+    {
+        double& maximum;
+        bool& any;
+
+        void operator()(LogProduct score, uint32_t& active) const
         {
-            maximum = any ? std::max(maximum, score.Value) : score.Value;
-            any = true;
-            ++active;
+            if (score.Valid)
+            {
+                maximum = any ? std::max(maximum, score.Value) : score.Value;
+                any = true;
+                ++active;
+            }
         }
     };
+    RecordCallable record{maximum, any};
     for (uint32_t s = 0; s <= count; ++s)
     {
         LogProduct path{forward[s].Value + reverse[s].Value, forward[s].Valid && reverse[s].Valid};
@@ -163,8 +171,8 @@ VcmWeights VertexConnectionMergingMisWeights(const VcmVertexPdf* vertices, uint3
         {
             // Merging has its own endpoint factors/enable state. It does not
             // inherit the eligibility of the connection at this array slot.
-            const auto measure = vertices[s - 1].Flags & VcmVolumeScattering ? volume : area;
-            auto mergedPath = Append(Append(path, vertices[s - 1].Reverse), measure);
+            const Arvo::RayTracing::VcmDensity measure = vertices[s - 1].Flags & VcmVolumeScattering ? volume : area;
+            Arvo::RayTracing::Cpu::LogProduct mergedPath = Append(Append(path, vertices[s - 1].Reverse), measure);
             mergingScore[s] = StrategyScore(mergedPath, mergings[s]);
         }
         record(connectionScore[s], result.ActiveConnections);

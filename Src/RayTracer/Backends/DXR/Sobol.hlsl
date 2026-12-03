@@ -18,7 +18,8 @@ uint SobolScramble(uint bits, uint seed)
 uint SobolPermute(uint index, uint count, uint seed)
 {
     uint mask = 1u;
-    [loop] while (mask < count) mask <<= 1u;
+    [loop] while (mask < count)
+        mask <<= 1u;
     --mask;
     [loop] do
     {
@@ -28,7 +29,9 @@ uint SobolPermute(uint index, uint count, uint seed)
             index = (index * (key | 1u) + Hash(key)) & mask;
             index ^= index >> SobolPermutationShift;
         }
-    } while (index >= count);
+    }
+    while (index >= count)
+        ;
     return index;
 }
 
@@ -42,7 +45,8 @@ float2 SobolSample(SampleContext context, uint dimension)
     uint second = 0u, direction = SobolLeadingBit;
     [loop] for (uint bits = index; bits != 0u; bits >>= 1u)
     {
-        if ((bits & 1u) != 0u) second ^= direction;
+        if ((bits & 1u) != 0u)
+            second ^= direction;
         direction ^= direction >> 1u;
     }
     const uint x = SobolScramble(reversebits(index), seed);

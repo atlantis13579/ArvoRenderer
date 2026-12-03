@@ -135,37 +135,50 @@ bool RunDispatchPlan(const DispatchPlan& plan, Cancel cancelled, Execute execute
 {
     WalkControls walk = plan.Walk;
     FrameControls frame = plan.Frame;
-    const auto launch = [&](Stage stage, uint32_t count, uint32_t statisticsBegin, uint32_t statisticsCount) {
-        if (cancelled())
-            return false;
-        const Dispatch command{walk, frame, stage, count, statisticsBegin, statisticsCount};
-        // Execute retires its submitted commands before returning, even if the
-        // cancellation request arrives while the GPU is working.
-        return execute(command) && !cancelled();
-    };
-    const auto linear = [&](Stage stage, uint32_t total, uint32_t batch, bool counters) {
-        for (uint32_t begin = 0; begin < total;)
+    struct Scheduler
+    {
+        const DispatchPlan& plan;
+        WalkControls& walk;
+        FrameControls& frame;
+        Cancel& cancelled;
+        Execute& execute;
+
+        bool launch(Stage stage, uint32_t count, uint32_t statisticsBegin, uint32_t statisticsCount) const
         {
-            frame.WorkBegin = begin;
-            frame.WorkCount = std::min(batch, total - begin);
-            if (!launch(stage, frame.WorkCount, 0, counters ? frame.WorkCount : 0))
+            if (cancelled())
                 return false;
-            begin += frame.WorkCount;
+            const Dispatch command{walk, frame, stage, count, statisticsBegin, statisticsCount};
+            // Execute retires its submitted commands before returning, even if the
+            // cancellation request arrives while the GPU is working.
+            return execute(command) && !cancelled();
         }
-        return true;
-    };
-    const auto sort = [&]() {
-        for (uint64_t span = 2; span <= frame.IndexCapacity; span *= 2)
-            for (uint32_t stride = uint32_t(span / 2); stride; stride /= 2)
+        bool linear(Stage stage, uint32_t total, uint32_t batch, bool counters) const
+        {
+            for (uint32_t begin = 0; begin < total;)
             {
-                frame.SortSpan = uint32_t(span);
-                frame.SortStride = stride;
-                if (!linear(Stage::SortIndex, frame.IndexCapacity, plan.Limits.Linear, false))
+                frame.WorkBegin = begin;
+                frame.WorkCount = std::min(batch, total - begin);
+                if (!launch(stage, frame.WorkCount, 0, counters ? frame.WorkCount : 0))
                     return false;
+                begin += frame.WorkCount;
             }
-        return true;
+            return true;
+        }
+        bool sort() const
+        {
+            for (uint64_t span = 2; span <= frame.IndexCapacity; span *= 2)
+                for (uint32_t stride = uint32_t(span / 2); stride; stride /= 2)
+                {
+                    frame.SortSpan = uint32_t(span);
+                    frame.SortStride = stride;
+                    if (!linear(Stage::SortIndex, frame.IndexCapacity, plan.Limits.Linear, false))
+                        return false;
+                }
+            return true;
+        }
     };
-    if (!linear(Stage::Initialize, plan.Pixels, plan.Limits.Linear, false))
+    const Scheduler scheduler{plan, walk, frame, cancelled, execute};
+    if (!scheduler.linear(Stage::Initialize, plan.Pixels, plan.Limits.Linear, false))
         return false;
     for (uint32_t pass = 0; pass < plan.Passes; ++pass)
     {
@@ -175,18 +188,18 @@ bool RunDispatchPlan(const DispatchPlan& plan, Cancel cancelled, Execute execute
             walk.PathBegin = begin;
             walk.PathCount = std::min(plan.Limits.Transport, frame.LightPathCount - begin);
             walk.OutputOffset = frame.LightPathBase + begin;
-            if (!launch(Stage::LightWalk, walk.PathCount, walk.OutputOffset, walk.PathCount))
+            if (!scheduler.launch(Stage::LightWalk, walk.PathCount, walk.OutputOffset, walk.PathCount))
                 return false;
             begin += walk.PathCount;
         }
-        if (!linear(Stage::BuildGrid, frame.IndexCapacity, plan.Limits.Linear, false) || !sort())
+        if (!scheduler.linear(Stage::BuildGrid, frame.IndexCapacity, plan.Limits.Linear, false) || !scheduler.sort())
             return false;
         for (uint32_t begin = 0; begin < plan.Pixels;)
         {
             walk.PathBegin = begin;
             walk.PathCount = std::min(plan.Limits.Transport, plan.Pixels - begin);
             walk.OutputOffset = frame.CameraPathBase;
-            if (!launch(Stage::CameraWalk, walk.PathCount, walk.OutputOffset, walk.PathCount))
+            if (!scheduler.launch(Stage::CameraWalk, walk.PathCount, walk.OutputOffset, walk.PathCount))
                 return false;
             frame.CameraPixelBegin = begin;
             frame.WorkBegin = begin;
@@ -196,13 +209,13 @@ bool RunDispatchPlan(const DispatchPlan& plan, Cancel cancelled, Execute execute
             // accumulation order; every prefix and every global photon remains.
             for (frame.CameraPrefix = 2; frame.CameraPrefix <= plan.Coupling.MaximumVertices;
                  ++frame.CameraPrefix)
-                if (!launch(Stage::CameraEstimate, frame.WorkCount, 0, frame.WorkCount) ||
-                    !launch(Stage::CameraMerge, frame.WorkCount, 0, frame.WorkCount))
+                if (!scheduler.launch(Stage::CameraEstimate, frame.WorkCount, 0, frame.WorkCount) ||
+                    !scheduler.launch(Stage::CameraMerge, frame.WorkCount, 0, frame.WorkCount))
                     return false;
             begin += walk.PathCount;
         }
-        if (!linear(Stage::SplatEstimate, frame.IndexCapacity, plan.Limits.Transport, true) || !sort() ||
-            !linear(Stage::Commit, plan.Pixels, plan.Limits.Linear, false))
+        if (!scheduler.linear(Stage::SplatEstimate, frame.IndexCapacity, plan.Limits.Transport, true) || !scheduler.sort() ||
+            !scheduler.linear(Stage::Commit, plan.Pixels, plan.Limits.Linear, false))
             return false;
     }
     return true;

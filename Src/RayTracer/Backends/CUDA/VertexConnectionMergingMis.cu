@@ -77,7 +77,7 @@ __device__ double VertexReference(const VertexPdf* vertices, unsigned count, uns
 {
     if (index == 0 || index + 1 == count)
         return 0;
-    const auto& vertex = vertices[index];
+    const Arvo::RayTracing::CudaVcm::VertexPdf& vertex = vertices[index];
     const bool forward = HasDensity(vertex.Forward), reverse = HasDensity(vertex.Reverse);
     if (forward && reverse)
         return fmax(vertex.Forward.Log2Value, vertex.Reverse.Log2Value);
@@ -166,7 +166,7 @@ __device__ Weights EvaluateStrategies(const VertexPdf* vertices, unsigned count,
     double denominator = 0;
     for (unsigned split = 0; split <= count; ++split)
     {
-        const auto bit = 1ull << split;
+        const unsigned long long bit = 1ull << split;
         result.Connection[split] =
             (activeConnection & bit)
                 ? (heuristic == EqualMis ? 1 : exp2(exponent * (result.Connection[split] - maximum)))

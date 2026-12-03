@@ -2,6 +2,7 @@
     // direction avoids a determinant tolerance that changes with instance scale.
     __device__ bool IntersectTriangle(
         const PackedTriangle& triangle,
+        const FrameConstants& scene,
         const Ray& ray,
         Hit& hit)
     {
@@ -13,14 +14,17 @@
         const Vec3 determinantVector = Cross(scaledDirection, edge2);
         const float determinant = Dot(edge1, determinantVector);
         if (!isfinite(determinant)
-            || fabsf(determinant) < MinimumTriangleDeterminant * sqrtf(Dot(scaledDirection, scaledDirection))) return false;
+            || fabsf(determinant) < MinimumTriangleDeterminant * sqrtf(Dot(scaledDirection, scaledDirection)))
+            return false;
         const float inverseDeterminant = 1.0f / determinant;
         const Vec3 originOffset = Subtract(ray.Origin, position0);
         const float barycentric1 = Dot(originOffset, determinantVector) * inverseDeterminant;
-        if (barycentric1 < 0.0f || barycentric1 > 1.0f) return false;
+        if (barycentric1 < 0.0f || barycentric1 > 1.0f)
+            return false;
         const Vec3 crossValue = Cross(originOffset, edge1);
         const float barycentric2 = Dot(scaledDirection, crossValue) * inverseDeterminant;
-        if (barycentric2 < 0.0f || barycentric1 + barycentric2 > 1.0f) return false;
+        if (barycentric2 < 0.0f || barycentric1 + barycentric2 > 1.0f)
+            return false;
         const float distance = (Dot(edge2, crossValue) * inverseDeterminant) / directionScale;
         if (!isfinite(distance) || distance <= ray.MinimumDistance || distance >= ray.MaximumDistance || distance > hit.Distance)
         {
@@ -36,9 +40,29 @@
                 Add(Multiply(ToVec3(triangle.Normal0), barycentric0),
                     Multiply(ToVec3(triangle.Normal1), barycentric1)),
                 Multiply(ToVec3(triangle.Normal2), barycentric2));
-            if (Dot(smoothNormal, smoothNormal) > MinimumDirectionLengthSquared) normal = Normalize(smoothNormal);
+            if (Dot(smoothNormal, smoothNormal) > MinimumDirectionLengthSquared)
+                normal = Normalize(smoothNormal);
         }
-        if (Dot(normal, ray.Direction) > 0.0f) normal = Multiply(normal, -1.0f);
+        const float2 uv = make_float2(
+            triangle.TexCoord01.X * barycentric0 + triangle.TexCoord01.Z * barycentric1 + triangle.TexCoord2.X * barycentric2,
+            triangle.TexCoord01.Y * barycentric0 + triangle.TexCoord01.W * barycentric1 + triangle.TexCoord2.Y * barycentric2);
+        if (!SurfaceCovered(scene, triangle.MaterialIndex, uv, ray, distance))
+        {
+            return false;
+        }
+        const float2 duv1 = make_float2(triangle.TexCoord01.Z - triangle.TexCoord01.X,
+                                        triangle.TexCoord01.W - triangle.TexCoord01.Y);
+        const float2 duv2 = make_float2(triangle.TexCoord2.X - triangle.TexCoord01.X,
+                                        triangle.TexCoord2.Y - triangle.TexCoord01.Y);
+        const float determinantUV = duv1.x * duv2.y - duv1.y * duv2.x;
+        if (fabsf(determinantUV) > 1.0e-20f)
+        {
+            normal = SurfaceMappedNormal(scene, triangle.MaterialIndex, uv, normal,
+                Multiply(Subtract(Multiply(edge1, duv2.y), Multiply(edge2, duv1.y)), 1 / determinantUV),
+                Multiply(Subtract(Multiply(edge2, duv1.x), Multiply(edge1, duv2.x)), 1 / determinantUV));
+        }
+        if (Dot(normal, ray.Direction) > 0.0f)
+            normal = Multiply(normal, -1.0f);
         hit.Distance = distance;
         hit.Normal = normal;
         hit.GeometricNormal = geometricNormal;
@@ -48,12 +72,8 @@
                 Multiply(ToVec3(triangle.Color1), barycentric1)),
             Multiply(ToVec3(triangle.Color2), barycentric2));
         hit.MaterialIndex = triangle.MaterialIndex;
-        hit.TexCoordX = triangle.TexCoord01.X * barycentric0
-            + triangle.TexCoord01.Z * barycentric1
-            + triangle.TexCoord2.X * barycentric2;
-        hit.TexCoordY = triangle.TexCoord01.Y * barycentric0
-            + triangle.TexCoord01.W * barycentric1
-            + triangle.TexCoord2.Y * barycentric2;
+        hit.TexCoordX = uv.x;
+        hit.TexCoordY = uv.y;
         hit.HasTexCoord = 1u;
 #if defined(ARVO_SPECTRAL_TRANSPORT)
         hit.VertexSpectrumBase = triangle.Padding0;

@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "EnvironmentMap.cuh"
 
 namespace ArvoCudaEmission
 {
@@ -18,6 +19,7 @@ struct Source
     unsigned Type;
     float3 Position, Direction, Strength, BackgroundTop, BackgroundBottom;
     float2 Size;
+    ArvoCudaEnvironment::View EnvironmentMap;
 };
 struct Sample
 {
@@ -52,7 +54,8 @@ __device__ float2 EnvironmentWeights(const Source& light)
 {
     const float3 top = light.BackgroundTop, bottom = light.BackgroundBottom;
     float scale = fmaxf(fmaxf(top.x,top.y), fmaxf(top.z,fmaxf(bottom.x,fmaxf(bottom.y,bottom.z))));
-    if (!(scale > 0)) return make_float2(0,0);
+    if (!(scale > 0))
+        return make_float2(0,0);
     // Normalize HDR before taking luminance, avoiding a bright top+bottom sum.
     float lo = Dot(make_float3(bottom.x/scale,bottom.y/scale,bottom.z/scale),make_float3(RedLuminance,GreenLuminance,BlueLuminance));
     float hi = Dot(make_float3(top.x/scale,top.y/scale,top.z/scale),make_float3(RedLuminance,GreenLuminance,BlueLuminance));
@@ -65,16 +68,21 @@ __device__ float EnvironmentPdf(float2 weights, float outwardY)
 // Position is already known to lie on the source support. Direction is unit.
 __device__ float2 Pdf(const Source& light, const Domain& domain, float3 direction)
 {
-    if (light.Type == Point) return make_float2(0,1/(4*Pi));
+    if (light.Type == Point)
+        return make_float2(0,1/(4*Pi));
     if (light.Type == Rectangle)
     {
-        if (!(light.Size.x > 0 && light.Size.y > 0)) return make_float2(0,0);
+        if (!(light.Size.x > 0 && light.Size.y > 0))
+            return make_float2(0,0);
         return make_float2(1/(light.Size.x*light.Size.y),fmaxf(0,Dot(Unit(light.Direction),direction))/Pi);
     }
-    if (!(domain.Radius > 0)) return make_float2(0,0);
+    if (!(domain.Radius > 0))
+        return make_float2(0,0);
     float areaPdf = 1/(Pi*domain.Radius*domain.Radius);
-    if (light.Type == Directional) return make_float2(areaPdf,0);
-    if (light.Type == Environment) return make_float2(areaPdf,EnvironmentPdf(EnvironmentWeights(light),-direction.y));
+    if (light.Type == Directional)
+        return make_float2(areaPdf,0);
+    if (light.Type == Environment)
+        return make_float2(areaPdf,ArvoCudaEnvironment::Has(light.EnvironmentMap) ? ArvoCudaEnvironment::Pdf(light.EnvironmentMap, Scale(direction, -1)) : EnvironmentPdf(EnvironmentWeights(light),-direction.y));
     return make_float2(0,0);
 }
 // Source is validated: finite/nonnegative RGB, nonzero axes, unit-square samples.
@@ -95,14 +103,16 @@ __device__ Sample Emit(const Source& light, const Domain& domain, float2 positio
     }
     if (light.Type == Rectangle)
     {
-        if (!(light.Size.x > 0 && light.Size.y > 0)) return result;
+        if (!(light.Size.x > 0 && light.Size.y > 0))
+            return result;
         result.Normal = Unit(light.Direction);
         float3 right,up; Basis(result.Normal,right,up);
         result.Origin = Add(light.Position,Add(Scale(right,(positionU.x-0.5f)*light.Size.x),
                                              Scale(up,(positionU.y-0.5f)*light.Size.y)));
         float2 disk = UniformDisk(directionU);
         float cosine = sqrtf(fmaxf(0,1-directionU.x));
-        if (!(cosine > 0)) return Sample{};
+        if (!(cosine > 0))
+            return Sample{};
         result.Direction = Add(Add(Scale(right,disk.x),Scale(up,disk.y)),Scale(result.Normal,cosine));
         result.PositionPdf = 1/(light.Size.x*light.Size.y); result.DirectionPdf = cosine/Pi;
         result.Value = Scale(light.Strength,result.PositionPdf);
@@ -110,7 +120,8 @@ __device__ Sample Emit(const Source& light, const Domain& domain, float2 positio
         result.Flags = Valid;
         return result;
     }
-    if (!(domain.Radius > 0)) return result;
+    if (!(domain.Radius > 0))
+        return result;
     float3 outward;
     if (light.Type == Directional)
     {
@@ -120,18 +131,29 @@ __device__ Sample Emit(const Source& light, const Domain& domain, float2 positio
     }
     else if (light.Type == Environment)
     {
-        float2 weights = EnvironmentWeights(light);
-        if (!(weights.x+weights.y > 0)) return result;
-        float u = directionU.x;
-        float denominator = weights.x + sqrtf((1-u)*weights.x*weights.x + u*weights.y*weights.y);
-        float q = denominator > 0 ? fminf(1,fmaxf(0,u/denominator)) : 0;
-        outward = SphereLatitude(2*q-1,directionU.y);
-        result.DirectionPdf = EnvironmentPdf(weights,outward.y);
-        if (!(result.DirectionPdf > 0)) return Sample{};
-        result.Value = Add(Scale(light.BackgroundBottom,1-q),Scale(light.BackgroundTop,q));
+        if (ArvoCudaEnvironment::Has(light.EnvironmentMap))
+        {
+            outward = ArvoCudaEnvironment::Sample(light.EnvironmentMap, directionU, result.DirectionPdf);
+            result.Value = ArvoCudaEnvironment::Radiance(light.EnvironmentMap, outward);
+        }
+        else
+        {
+            float2 weights = EnvironmentWeights(light);
+            if (!(weights.x+weights.y > 0))
+                return result;
+            float u = directionU.x;
+            float denominator = weights.x + sqrtf((1-u)*weights.x*weights.x + u*weights.y*weights.y);
+            float q = denominator > 0 ? fminf(1,fmaxf(0,u/denominator)) : 0;
+            outward = SphereLatitude(2*q-1,directionU.y);
+            result.DirectionPdf = EnvironmentPdf(weights,outward.y);
+            if (!(result.DirectionPdf > 0))
+                return Sample{};
+            result.Value = Add(Scale(light.BackgroundBottom,1-q),Scale(light.BackgroundTop,q));
+        }
         result.Flags = Valid|Infinite;
     }
-    else return result;
+    else
+        return result;
     float3 right,up; Basis(outward,right,up);
     float2 disk = UniformDisk(positionU);
     result.Origin = Add(domain.Center,Scale(Add(outward,Add(Scale(right,disk.x),Scale(up,disk.y))),domain.Radius));

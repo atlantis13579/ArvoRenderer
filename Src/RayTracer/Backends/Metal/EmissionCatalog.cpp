@@ -1,3 +1,4 @@
+#include "Renderer/EnvironmentData.h"
 #include "Renderer/EmissionCatalog.h"
 #include <algorithm>
 #include <cmath>
@@ -86,7 +87,7 @@ class Collector
     {
         if (index >= Input_.Materials.size())
             throw std::invalid_argument("Missing Metal emitter material.");
-        const auto& material = Input_.Materials[index];
+        const Arvo::RayTracing::Material& material = Input_.Materials[index];
         bool bright = VisibleEmission(material.Emission);
         return bright && !material.SampledEmitter;
     }
@@ -107,7 +108,7 @@ class Collector
             throw std::overflow_error("Metal light primitive identity overflow.");
         for (size_t index = 0; index < geometry.Triangles.size(); ++index)
         {
-            const auto& triangle = geometry.Triangles[index];
+            const Arvo::RayTracing::Triangle& triangle = geometry.Triangles[index];
             Position a = Transformed(matrix, triangle.Position0), b = Transformed(matrix, triangle.Position1),
                      c = Transformed(matrix, triangle.Position2);
             Point(a);
@@ -131,7 +132,7 @@ class Collector
         }
         for (size_t index = 0; index < geometry.Spheres.size(); ++index)
         {
-            const auto& sphere = geometry.Spheres[index];
+            const Arvo::RayTracing::Sphere& sphere = geometry.Spheres[index];
             if (!std::isfinite(sphere.Radius) || !(sphere.Radius > 0))
                 throw std::invalid_argument("Invalid Metal light sphere radius.");
             Position lower = Transformed(matrix, sphere.Center), upper = lower;
@@ -177,21 +178,21 @@ EmissionCatalog BuildCatalog(const Scene& scene)
     Collector collector(scene);
     for (size_t index = 0; index < scene.DirectionalLights.size(); ++index)
     {
-        const auto& light = scene.DirectionalLights[index];
+        const Arvo::RayTracing::DirectionalLight& light = scene.DirectionalLights[index];
         Nonzero(light.DirectionToLight);
         if (ActiveLight(light.Color, light.Intensity))
             collector.Source(EmitterKind::Directional, index);
     }
     for (size_t index = 0; index < scene.PointLights.size(); ++index)
     {
-        const auto& light = scene.PointLights[index];
+        const Arvo::RayTracing::PointLight& light = scene.PointLights[index];
         Finite(light.Position);
         if (ActiveLight(light.Color, light.Intensity))
             collector.Source(EmitterKind::Point, index);
     }
     for (size_t index = 0; index < scene.RectAreaLights.size(); ++index)
     {
-        const auto& light = scene.RectAreaLights[index];
+        const Arvo::RayTracing::RectAreaLight& light = scene.RectAreaLights[index];
         Finite(light.Position);
         Nonzero(light.Direction);
         if (!std::isfinite(light.Size.X) || !std::isfinite(light.Size.Y) ||
@@ -204,13 +205,13 @@ EmissionCatalog BuildCatalog(const Scene& scene)
             collector.Source(EmitterKind::Rectangle, index);
     }
     bool top = VisibleEmission(scene.BackgroundTop), bottom = VisibleEmission(scene.BackgroundBottom);
-    if (top || bottom)
+    if (scene.Environment.Image.IsValid() ? EnvironmentHasRadiance(scene.Environment) : top || bottom)
         collector.Source(EmitterKind::Environment, 0);
     const Affine identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     collector.Geometry(scene, identity, InvalidEmitterIndex);
     for (size_t index = 0; index < scene.Instances.size(); ++index)
     {
-        const auto& instance = scene.Instances[index];
+        const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[index];
         if (index >= InvalidEmitterIndex || instance.GeometryIndex >= scene.Geometries.size() ||
             !scene.Geometries[instance.GeometryIndex])
             throw std::invalid_argument("Missing Metal emitter instance geometry.");

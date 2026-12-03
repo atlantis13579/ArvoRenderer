@@ -27,7 +27,7 @@ static const uint ChannelStride = RadianceSumWords * ScalarBytes, FilmStride = C
 
 struct TextureRecord
 {
-    uint OffsetTexels, Width, Height, Reserved;
+    uint OffsetTexels, Width, Height, Format;
 };
 struct BdptVertex
 {
@@ -44,6 +44,8 @@ struct BdptVertex
     float3 Throughput;
     float ReversePdf;
     uint Event, Reserved0, Reserved1, Reserved2;
+    float2 TexCoord;
+    uint HasTexCoord, TexturePadding;
 };
 struct PathState
 {
@@ -179,7 +181,8 @@ EmissionDomain WorldDomain()
 }
 float3 Offset(BdptVertex vertex, float3 direction)
 {
-    if (vertex.Kind == VolumeVertex) return vertex.Position;
+    if (vertex.Kind == VolumeVertex)
+        return vertex.Position;
     return vertex.Position +
            vertex.Geometry * (dot(vertex.Geometry, direction) >= 0 ? RayEpsilon : -RayEpsilon);
 }
@@ -192,21 +195,12 @@ RayData MakeRay(float3 origin, float3 direction, float maximum = MaximumRayDista
     ray.MaximumDistance = maximum;
     return ray;
 }
-float LinearChannel(uint channel)
-{
-    static const float ByteMaximum = 255, Threshold = 0.04045f, LinearScale = 12.92f;
-    static const float Offset = 0.055f, Scale = 1.055f, Exponent = 2.4f;
-    float x = channel / ByteMaximum;
-    return x <= Threshold ? x / LinearScale : pow((x + Offset) / Scale, Exponent);
-}
 float3 Texel(TextureRecord texture, int2 coordinate)
 {
     int2 size = int2(texture.Width, texture.Height);
     coordinate = (coordinate % size + size) % size;
-    uint texel = TextureTexels[texture.OffsetTexels + coordinate.y * texture.Width + coordinate.x];
-    static const uint ByteMask = 0xffu, GreenShift = 8, BlueShift = 16;
-    return float3(LinearChannel(texel & ByteMask), LinearChannel((texel >> GreenShift) & ByteMask),
-                  LinearChannel((texel >> BlueShift) & ByteMask));
+    return TextureReadReflectance(TextureTexels, texture.OffsetTexels +
+        (coordinate.y * texture.Width + coordinate.x) * TextureWordStride(texture.Format), texture.Format);
 }
 float3 ReflectanceColor(HitData hit)
 {
@@ -216,7 +210,7 @@ float3 ReflectanceColor(HitData hit)
     TextureRecord texture = Textures[index];
     if (texture.Width == 0 || texture.Height == 0 || texture.Height > TextureTexelCount / texture.Width ||
         texture.OffsetTexels > TextureTexelCount ||
-        texture.Width * texture.Height > TextureTexelCount - texture.OffsetTexels)
+        texture.Width * texture.Height > (TextureTexelCount - texture.OffsetTexels) / TextureWordStride(texture.Format))
         return hit.Color;
     float2 location =
         frac(float2(hit.TexCoord.x, 1 - hit.TexCoord.y)) * float2(texture.Width, texture.Height) - 0.5f;
@@ -232,6 +226,8 @@ SurfaceBsdf SurfaceFrame(BdptVertex vertex, float3 view, uint mode)
     hit.Normal = dot(vertex.Normal, view) < 0 ? -vertex.Normal : vertex.Normal;
     hit.GeometricNormal = vertex.Geometry;
     hit.FrontFace = dot(vertex.Geometry, view) > 0;
+    hit.TexCoord = vertex.TexCoord;
+    hit.HasTexCoord = vertex.HasTexCoord;
     PackedMaterial material = Materials[vertex.Material];
     if (material.Model == MaterialLegacy)
         material.Model = MaterialDiffuse;
@@ -326,7 +322,7 @@ bool HitRectangle(PackedEmitter source, RayData ray, inout float distance)
 float3 EmittedValue(PackedEmitter source, float3 outward)
 {
     if (source.Kind == PackedEmitterEnvironment)
-        return lerp(source.BackgroundBottom, source.BackgroundTop, (1 - outward.y) / 2);
+        return EnvironmentRadiance(source.BackgroundBottom, source.BackgroundTop, -outward);
     if (source.Kind == PackedEmitterRectangle)
         return dot(source.Direction, outward) > 0 ? source.Strength / (source.Width * source.Height)
                                                   : float3(0, 0, 0);
@@ -429,7 +425,8 @@ void Walk(inout PathState path, RayData ray, float3 throughput, SampleContext sa
                 vertex.ReversePdf = phase.ReversePdf;
                 vertex.Event = phase.Event;
                 Vertices[slot] = vertex;
-                if (!(phase.Pdf > 0)) return;
+                if (!(phase.Pdf > 0))
+                    return;
                 throughput = vertex.Throughput * phase.Weight;
                 ray = MakeRay(vertex.Position, phase.Direction);
                 continue;
@@ -458,6 +455,8 @@ void Walk(inout PathState path, RayData ray, float3 throughput, SampleContext sa
         vertex.FrontFace = hit.FrontFace;
         vertex.Material = hit.MaterialIndex;
         vertex.Color = ReflectanceColor(hit);
+        vertex.TexCoord = hit.TexCoord;
+        vertex.HasTexCoord = hit.HasTexCoord;
         vertex.Emitter = SourceForHit(hit.PrimitiveIndex, false);
         if (path.Count == path.Limit)
         {
@@ -561,8 +560,10 @@ CameraEndpointEvaluation CameraDensity(PathState camera)
 uint SegmentInterior(BdptVertex from, BdptVertex to)
 {
     // Validated SSS solids have separated, outward-facing closed boundaries.
-    if (from.Kind == VolumeVertex) return from.Material;
-    if (to.Kind == VolumeVertex) return to.Material;
+    if (from.Kind == VolumeVertex)
+        return from.Material;
+    if (to.Kind == VolumeVertex)
+        return to.Material;
     float3 segment = to.Position - from.Position;
     if (from.Kind == SurfaceVertex && Materials[from.Material].Optical.w > 0 &&
         dot(from.Geometry, segment) < 0)
@@ -585,17 +586,21 @@ PathDensity DensityAtVertex(float pdf, uint event, BdptVertex from, BdptVertex t
         (to.Kind == VolumeVertex ? PathVolumeDestination : PathSurfaceDestination);
     PathDensity density = ConvertPathDensity(angular, to.Position - from.Position, to.Geometry,
                                             destination);
-    if (!ValidPathDensity(density) || infinite) return density;
+    if (!ValidPathDensity(density) || infinite)
+        return density;
     uint interior = SegmentInterior(from, to);
     if (interior == InvalidPrimitiveIndex)
     {
-        if (destination == PathVolumeDestination) return ZeroPathDensity();
+        if (destination == PathVolumeDestination)
+            return ZeroPathDensity();
         return density;
     }
     float meanFreePath = Materials[interior].Optical.w;
     density.Log2Value -= length(to.Position - from.Position) / meanFreePath * log2(exp(1.0f));
-    if (destination == PathVolumeDestination) density.Log2Value -= log2(meanFreePath);
-    if (!isfinite(density.Log2Value)) return ZeroPathDensity();
+    if (destination == PathVolumeDestination)
+        density.Log2Value -= log2(meanFreePath);
+    if (!isfinite(density.Log2Value))
+        return ZeroPathDensity();
     return density;
 }
 // Reconstruct a canonical light-to-camera path. Interior cached densities are
@@ -685,7 +690,7 @@ float3 HitEmission(PathState light, PathState camera, uint t)
     BdptVertex vertex = Vertices[camera.Base + t - 1];
     if (vertex.Emitter >= EmitterCount)
         return 0;
-    float3 value = vertex.Throughput * EmittedValue(Emitters[vertex.Emitter], vertex.Previous);
+    float3 value = vertex.Throughput * (IsSurfaceEmitter(Emitters[vertex.Emitter]) ? EmitterHitValue(Emitters[vertex.Emitter], vertex.TexCoord, vertex.HasTexCoord) : EmittedValue(Emitters[vertex.Emitter], vertex.Previous));
     if (!all(isfinite(value)))
     {
         FailArithmetic();
@@ -722,7 +727,7 @@ float3 ConnectEmitter(PathState light, PathState camera, uint t, inout ThreadSta
     SurfaceEvaluation bsdf = Scattering(vertex, vertex.Previous, direction, TransportRadiance);
     float density = light.SelectionProbability * (infinite ? light.DirectionPdf : light.PositionPdf);
     float cosine = vertex.Kind == VolumeVertex ? 1 : abs(dot(vertex.Normal, direction));
-    float3 value = vertex.Throughput * bsdf.Value * EmittedValue(Emitters[root.Emitter], -direction) *
+    float3 value = vertex.Throughput * bsdf.Value * (IsSurfaceEmitter(Emitters[root.Emitter]) ? root.Throughput * density : EmittedValue(Emitters[root.Emitter], -direction)) *
                    (cosine * geometry / density *
                     (infinite ? 1 : SegmentTransmittance(vertex, root)));
     if (!all(isfinite(value)))

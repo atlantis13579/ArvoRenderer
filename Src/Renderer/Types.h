@@ -226,6 +226,8 @@ namespace Arvo::Renderer
 		RayTracing::MaterialScattering Scattering;
 		float MaterialShininess = 32.0f;
 		float MaterialOpacity = 1.0f;
+		// Raster dielectric shell approximation, in world units.
+		float TransmissionThickness = 0.0f;
 		float AlphaCutoff = 0.0f;
 		TextureHandle DiffuseTexture;
 		TextureHandle NormalTexture;
@@ -247,10 +249,6 @@ namespace Arvo::Renderer
 		void* NativeWindow = nullptr;
 		int Width = 1280;
 		int Height = 720;
-		bool EnableValidation = true;
-		// Live editor presentation can skip diagnostic depth captures. Main depth
-		// is still captured on demand when the outline compositor needs it.
-		bool CaptureDiagnosticBuffers = true;
 	};
 
 	struct RHICapabilities
@@ -300,9 +298,6 @@ namespace Arvo::Renderer
 		// Top-left RGBA8 with display-sRGB RGB and straight linear alpha.
 		std::vector<std::uint8_t> ColorRGBA8;
 		std::vector<float> Depth32;
-		std::uint32_t ShadowWidth = 0;
-		std::uint32_t ShadowHeight = 0;
-		std::vector<float> ShadowDepth32;
 
 		bool HasColorOutput() const
 		{
@@ -338,8 +333,6 @@ namespace Arvo::Renderer
 		int Width = 1280;
 		int Height = 720;
 		int ShadowMapSize = 2048;
-		bool EnableValidation = true;
 		bool AutomaticViewProjection = true;
-		bool CaptureDiagnosticBuffers = true;
 	};
 }

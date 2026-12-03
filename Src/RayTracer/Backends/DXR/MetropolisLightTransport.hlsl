@@ -133,7 +133,7 @@ static const double DoubleMaximum = 1.7976931348623157e308L;
 #include "EmitterData.hlsl"
 struct TextureInfo
 {
-    uint OffsetTexels, Width, Height, Reserved;
+    uint OffsetTexels, Width, Height, Format;
 };
 struct PathValue
 {
@@ -148,6 +148,7 @@ struct RayCounts
 StructuredBuffer<MaterialData> Materials : register(t3);
 StructuredBuffer<TextureInfo> Textures : register(t5);
 StructuredBuffer<uint> TextureTexels : register(t6);
+#include "SurfaceTextures.hlsl"
 StructuredBuffer<PackedEmitter> Emitters : register(t13);
 RWStructuredBuffer<uint> OutputPixels : register(u0);
 RWStructuredBuffer<uint> Statistics : register(u1);
@@ -223,8 +224,8 @@ PathValue ReadPath(uint address)
 PrimaryVector ReadPrimary(uint address)
 {
     PrimaryVector primary;
-    [loop] for (uint dimension = 0; dimension < PrimaryDimensions; ++dimension) primary.Values[dimension] =
-        Arena.Load(address + dimension * WordBytes);
+    [loop] for (uint dimension = 0; dimension < PrimaryDimensions; ++dimension)
+        primary.Values[dimension] = Arena.Load(address + dimension * WordBytes);
     return primary;
 }
 void WritePrimary(uint address, PrimaryVector primary)
@@ -270,11 +271,8 @@ float3 LoadColor(TextureInfo image, int2 texel)
 {
     int2 size = int2(image.Width, image.Height);
     texel = (texel % size + size) % size;
-    uint packed = TextureTexels[image.OffsetTexels + texel.y * image.Width + texel.x];
-    static const uint ChannelMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(DecodeTexelChannel(packed & ChannelMask),
-                  DecodeTexelChannel((packed >> GreenShift) & ChannelMask),
-                  DecodeTexelChannel((packed >> BlueShift) & ChannelMask));
+    return TextureReadReflectance(TextureTexels, image.OffsetTexels +
+        (texel.y * image.Width + texel.x) * TextureWordStride(image.Format), image.Format);
 }
 float3 MaterialColor(Payload surface)
 {
@@ -283,7 +281,7 @@ float3 MaterialColor(Payload surface)
         return surface.Color;
     TextureInfo image = Textures[index];
     if (!image.Width || !image.Height || image.OffsetTexels > TextureTexelCount ||
-        image.Height > (TextureTexelCount - image.OffsetTexels) / image.Width)
+        image.Height > ((TextureTexelCount - image.OffsetTexels) / TextureWordStride(image.Format)) / image.Width)
         return surface.Color;
     float2 position =
         frac(float2(surface.TexCoord.x, 1 - surface.TexCoord.y)) * float2(image.Width, image.Height) - 0.5f;
@@ -325,7 +323,7 @@ float3 EndpointRadiance(uint source, float3 launch)
 {
     PackedEmitter light = Emitters[source];
     if (light.Kind == PackedEmitterEnvironment)
-        return lerp(light.BackgroundBottom, light.BackgroundTop, (1 - launch.y) / 2);
+        return EnvironmentRadiance(light.BackgroundBottom, light.BackgroundTop, -launch);
     if (light.Kind == PackedEmitterRectangle)
         return dot(light.Direction, launch) > 0 ? light.Strength / (light.Width * light.Height) : 0;
     return light.Strength;
@@ -413,12 +411,13 @@ float3 SampleDirect(inout PrimaryVector primary, uint dimensions, SurfaceBsdf su
     float angularPdf = infinite || delta ? endpointPdf : geometry > 0 ? endpointPdf / geometry : 0;
     float mis = delta ? 1 : TechniqueWeight(angularPdf, scattering.Pdf * continuousFraction);
     float3 estimate =
-        scattering.Value * EndpointRadiance(endpoint.EmitterIndex, -direction) *
+        scattering.Value * (IsSurfaceEmitter(Emitters[endpoint.EmitterIndex]) ? light.Value : EndpointRadiance(endpoint.EmitterIndex, -direction)) *
         (continuousFraction * abs(dot(surface.Normal, direction)) * geometry * mis / endpointPdf);
     float connectionMeanFreePath = surface.Material.Optical.w > 0
         ? (dot(surface.GeometricNormal, direction) < 0 ? surface.Material.Optical.w : 0)
         : currentInterior;
-    if (connectionMeanFreePath > 0) estimate *= exp(-distance / connectionMeanFreePath);
+    if (connectionMeanFreePath > 0)
+        estimate *= exp(-distance / connectionMeanFreePath);
     if (!all(isfinite(estimate)) || !any(estimate > 0))
         return estimate;
     float3 origin = SurfaceOffset(surface, position, direction);
@@ -442,37 +441,43 @@ float3 SampleInteriorDirect(inout PrimaryVector primary, uint dimensions, float3
         Primary2D(primary, dimensions + LightPointDimension),
         Primary2D(primary, dimensions + LightRayDimension));
     EmissionSample light = endpoint.Emission;
-    if (!(light.Flags & EmissionValid)) return 0;
+    if (!(light.Flags & EmissionValid))
+        return 0;
     bool infinite = (light.Flags & EmissionInfinite) != 0;
     bool deltaPosition = (light.Flags & EmissionDeltaPosition) != 0;
     bool delta = (light.Flags & (EmissionDeltaPosition | EmissionDeltaDirection)) != 0;
-    if (!delta && !(TransportFlags & NeeBit)) return 0;
+    if (!delta && !(TransportFlags & NeeBit))
+        return 0;
     float3 direction = -light.Direction;
     float distance = MaximumRayDistance, geometry = 1;
     if (!infinite)
     {
         float3 separation = light.Origin - position;
         float squared = dot(separation, separation);
-        if (!(squared > 0) || !isfinite(squared)) return 0;
+        if (!(squared > 0) || !isfinite(squared))
+            return 0;
         distance = sqrt(squared);
         direction = separation / distance;
         geometry = (deltaPosition ? 1 : abs(dot(light.Normal, direction))) / squared;
     }
     float endpointPdf = endpoint.SelectionProbability * (infinite ? light.DirectionPdf : light.PositionPdf);
-    if (!(endpointPdf > 0) || !(geometry > 0)) return 0;
+    if (!(endpointPdf > 0) || !(geometry > 0))
+        return 0;
     float angularPdf = delta ? endpointPdf : infinite ? endpointPdf : endpointPdf / geometry;
     float phase = SubsurfacePhase(dot(incoming, direction), interior.ConductorIndex.w);
     float phasePdf = (TransportFlags & ImportanceBit) != 0 ? phase : 1 / (4 * Pi);
     float mis = delta ? 1 : TechniqueWeight(angularPdf, phasePdf);
-    float3 estimate = EndpointRadiance(endpoint.EmitterIndex, -direction)
+    float3 estimate = (IsSurfaceEmitter(Emitters[endpoint.EmitterIndex]) ? light.Value : EndpointRadiance(endpoint.EmitterIndex, -direction))
         * (phase * geometry * mis / endpointPdf * exp(-distance / interior.Optical.w));
-    if (!all(isfinite(estimate)) || !any(estimate > 0)) return estimate;
+    if (!all(isfinite(estimate)) || !any(estimate > 0))
+        return estimate;
     if (!infinite)
     {
         float3 target = deltaPosition ? light.Origin : OffsetSurface(light.Origin, light.Normal, -direction);
         float3 separation = target - position;
         distance = length(separation);
-        if (!(distance > RayEpsilon)) return 0;
+        if (!(distance > RayEpsilon))
+            return 0;
         direction = separation / distance;
         distance -= RayEpsilon;
     }
@@ -532,27 +537,40 @@ PathValue CameraContribution(inout PrimaryVector primary, inout RayCounts counts
                 interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
                 direction, endpoint, Primary1D(primary, dimensions + InteriorFreeFlight));
             beta *= flight.Weight;
-            if (!all(isfinite(beta))) { ReportFailure(); return result; }
-            if (!any(beta > 0)) break;
+            if (!all(isfinite(beta)))
+            {
+                ReportFailure();
+                return result;
+            }
+            if (!any(beta > 0))
+                break;
             if (flight.Scattered != 0)
             {
-                if (bounce > MaxReflectionBounces) break;
+                if (bounce > MaxReflectionBounces)
+                    break;
                 float3 position = origin + direction * flight.Distance;
                 result.Radiance += beta * SampleInteriorDirect(primary, dimensions, position,
                     direction, interior, counts);
                 SubsurfaceDirection phase = SubsurfaceSampleDirection(direction,
                     interior.ConductorIndex.w, Primary2D(primary, dimensions + InteriorPhaseDirection),
                     (TransportFlags & ImportanceBit) != 0);
-                if (!(phase.Pdf > 0)) break;
+                if (!(phase.Pdf > 0))
+                    break;
                 beta *= phase.Weight;
-                if (!all(isfinite(beta))) { ReportFailure(); return result; }
-                if (!any(beta > 0)) break;
+                if (!all(isfinite(beta)))
+                {
+                    ReportFailure();
+                    return result;
+                }
+                if (!any(beta > 0))
+                    break;
                 if ((TransportFlags & RouletteBit) && bounce + 1 >= RouletteStartDepth)
                 {
                     static const float SurvivalFloor = 0.05f, SurvivalCeiling = 0.95f;
                     float survival = clamp(max(beta.x, max(beta.y, beta.z)) * etaScale,
                         SurvivalFloor, SurvivalCeiling);
-                    if (Primary1D(primary, dimensions + RouletteDimension) >= survival) break;
+                    if (Primary1D(primary, dimensions + RouletteDimension) >= survival)
+                        break;
                     beta /= survival;
                 }
                 previous = position;
@@ -574,7 +592,7 @@ PathValue CameraContribution(inout PrimaryVector primary, inout RayCounts counts
                 rectangle != InvalidPrimitiveIndex ? Emitters[light].Direction : hit.GeometricNormal;
             float weight = VisibleEmissionWeight(light, normal, -direction, position - previous, infinite,
                                                  previousDelta, previousPdf);
-            result.Radiance += beta * EndpointRadiance(light, -direction) * weight;
+            result.Radiance += beta * (IsSurfaceEmitter(Emitters[light]) ? EmitterHitValue(Emitters[light], hit.TexCoord, hit.Flags & SurfaceTexCoordFlag) : EndpointRadiance(light, -direction)) * weight;
         }
         if (infinite || rectangle != InvalidPrimitiveIndex || bounce > MaxReflectionBounces)
             break;

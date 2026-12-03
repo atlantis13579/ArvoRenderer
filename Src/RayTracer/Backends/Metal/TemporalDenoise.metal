@@ -12,7 +12,7 @@ struct TemporalControls
     packed_float3 Eye;
     float FieldOfView;
     packed_float3 Target;
-    float ReservedTarget;
+    float PixelAspectRatio;
     packed_float3 Up;
     float ReservedUp;
 };
@@ -106,7 +106,7 @@ kernel void ArvoTemporalDenoise(device const TemporalPixel* current [[buffer(0)]
     if (c.HistoryAvailable && depth > 0 && isfinite(depth))
     {
         const float halfY = tan(c.FieldOfView * TemporalPi / (2 * TemporalHalfTurn));
-        const float halfX = halfY * float(c.Width) / float(c.Height);
+        const float halfX = halfY * float(c.Width) / float(c.Height) * c.PixelAspectRatio;
         const float rasterX = (dot(relative, side) / depth / halfX + 1) * c.Width / 2 - TemporalPixelCenter;
         const float rasterY = (1 - dot(relative, up) / depth / halfY) * c.Height / 2 - TemporalPixelCenter;
         if (isfinite(rasterX) && isfinite(rasterY) && rasterX > -1 && rasterY > -1 && rasterX < c.Width &&

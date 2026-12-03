@@ -3,14 +3,16 @@
 // PBRT 4e, "Specular Reflection and Transmission".
 float DielectricFresnel(float cosine, float incidentIndex, float transmittedIndex)
 {
-    if (incidentIndex == transmittedIndex) return 0.0f;
+    if (incidentIndex == transmittedIndex)
+        return 0.0f;
     float incidentCosine = clamp(cosine, 0.0f, 1.0f);
     float eta = incidentIndex / transmittedIndex;
     // Avoid cancellation between squared indices near an index-matched interface.
     float difference = (transmittedIndex - incidentIndex) / transmittedIndex;
     float sum = (transmittedIndex + incidentIndex) / transmittedIndex;
     precise float transmittedCosineSquared = difference * sum + eta * eta * incidentCosine * incidentCosine;
-    if (transmittedCosineSquared <= 0.0f) return 1.0f;
+    if (transmittedCosineSquared <= 0.0f)
+        return 1.0f;
     float transmittedCosine = sqrt(transmittedCosineSquared);
     float normalIncident = incidentIndex * incidentCosine;
     float normalTransmitted = transmittedIndex * transmittedCosine;
@@ -22,7 +24,8 @@ float DielectricFresnel(float cosine, float incidentIndex, float transmittedInde
 }
 float ConductorFresnel(float cosine, float relativeIndex, float relativeAbsorption)
 {
-    if (relativeAbsorption == 0.0f) return DielectricFresnel(cosine, 1.0f, relativeIndex);
+    if (relativeAbsorption == 0.0f)
+        return DielectricFresnel(cosine, 1.0f, relativeIndex);
     float c = clamp(cosine, 0.0f, 1.0f);
     float sineSquared = 1.0f - c * c;
     float etaSquared = relativeIndex * relativeIndex;
@@ -45,11 +48,17 @@ bool RefractDirection(float3 view, float3 normal, float indexRatio, out float3 d
 {
     direction = float3(0.0f, 0.0f, 0.0f);
     float cosine = dot(view, normal);
-    if (cosine < 0.0f) return false;
-    if (indexRatio == 1.0f) { direction = -view; return true; }
+    if (cosine < 0.0f)
+        return false;
+    if (indexRatio == 1.0f)
+    {
+        direction = -view;
+        return true;
+    }
     float projected = indexRatio * cosine;
     precise float transmittedCosineSquared = (1.0f - indexRatio) * (1.0f + indexRatio) + projected * projected;
-    if (transmittedCosineSquared <= 0.0f) return false;
+    if (transmittedCosineSquared <= 0.0f)
+        return false;
     float transmittedCosine = sqrt(transmittedCosineSquared);
     direction = -indexRatio * view + (indexRatio * cosine - transmittedCosine) * normal;
     return true;

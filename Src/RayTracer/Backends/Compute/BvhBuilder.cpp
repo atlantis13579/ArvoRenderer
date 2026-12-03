@@ -236,17 +236,19 @@ class Builder
         output[outputIndex].PrimitiveCount = 0;
     }
 
+    bool Stop(std::string &error) const
+    {
+        if (!IsCancelled())
+            return false;
+        error = "Compute BVH construction was cancelled";
+        return true;
+    }
+
   public:
     explicit Builder(const std::function<bool()> &cancelled) : Cancellation(cancelled) {}
     bool Run(const std::vector<Primitive> &input, Tree &tree, std::string &error)
     {
-        const auto stop = [&] {
-            if (!IsCancelled())
-                return false;
-            error = "Compute BVH construction was cancelled";
-            return true;
-        };
-        if (stop())
+        if (Stop(error))
             return false;
         constexpr size_t MaximumPrimitiveCount = std::numeric_limits<uint32_t>::max() / 2;
         if (input.size() > MaximumPrimitiveCount)
@@ -259,7 +261,7 @@ class Builder
         Primitives.reserve(input.size());
         for (size_t index = 0; index < input.size(); ++index)
         {
-            if (index % CancellationPeriod == 0 && stop())
+            if (index % CancellationPeriod == 0 && Stop(error))
                 return false;
             const Primitive &primitive = input[index];
             for (uint32_t axis = 0; axis < 3; ++axis)
@@ -277,18 +279,18 @@ class Builder
         }
         BuildNodes.reserve(input.size() * 2);
         const uint32_t root = BuildRecursive(0, uint32_t(Primitives.size()), 0);
-        if (stop())
+        if (Stop(error))
             return false;
         tree.Nodes.reserve(BuildNodes.size());
         Flatten(root, tree.Nodes);
         tree.References.reserve(Primitives.size());
         for (size_t index = 0; index < Primitives.size(); ++index)
         {
-            if (index % CancellationPeriod == 0 && stop())
+            if (index % CancellationPeriod == 0 && Stop(error))
                 return false;
             tree.References.push_back(Primitives[index].Reference.TypeAndIndex);
         }
-        return !stop();
+        return !Stop(error);
     }
 };
 } // namespace

@@ -33,19 +33,25 @@ BihNode LoadBihNode(uint index, uint byteOffset)
 
 bool BihClipMaximum(float origin, float direction, float maximum, inout float nearT, inout float farT)
 {
-    if (direction == 0.0f) return origin <= maximum;
+    if (direction == 0.0f)
+        return origin <= maximum;
     const float planeT = (maximum - origin) / direction;
-    if (direction > 0.0f) farT = min(farT, planeT);
-    else nearT = max(nearT, planeT);
+    if (direction > 0.0f)
+        farT = min(farT, planeT);
+    else
+        nearT = max(nearT, planeT);
     return nearT <= farT;
 }
 
 bool BihClipMinimum(float origin, float direction, float minimum, inout float nearT, inout float farT)
 {
-    if (direction == 0.0f) return origin >= minimum;
+    if (direction == 0.0f)
+        return origin >= minimum;
     const float planeT = (minimum - origin) / direction;
-    if (direction > 0.0f) nearT = max(nearT, planeT);
-    else farT = min(farT, planeT);
+    if (direction > 0.0f)
+        nearT = max(nearT, planeT);
+    else
+        farT = min(farT, planeT);
     return nearT <= farT;
 }
 
@@ -59,7 +65,8 @@ bool BihInitialInterval(RayData ray, uint byteOffset, out float nearT, out float
     [unroll] for (uint axis = 0u; axis < 3u; ++axis)
     {
         if (!BihClipMinimum(ray.Origin[axis], ray.Direction[axis], minimum[axis], nearT, farT)
-            || !BihClipMaximum(ray.Origin[axis], ray.Direction[axis], maximum[axis], nearT, farT)) return false;
+            || !BihClipMaximum(ray.Origin[axis], ray.Direction[axis], maximum[axis], nearT, farT))
+            return false;
     }
     return true;
 }
@@ -73,10 +80,12 @@ struct BihVisit
 
 bool IntersectBih(RayData ray, GeometryRange geometry, bool anyHit, inout HitData hit, inout uint2 primitiveTests)
 {
-    if (geometry.NodeCount == 0u) return false;
+    if (geometry.NodeCount == 0u)
+        return false;
     BihVisit current;
     current.Index = 0u;
-    if (!BihInitialInterval(ray, geometry.NodeByteOffset, current.NearT, current.FarT)) return false;
+    if (!BihInitialInterval(ray, geometry.NodeByteOffset, current.NearT, current.FarT))
+        return false;
     // Reuse invocation-private scratch across sequential ray queries. Only
     // pendingCount entries are live; each is written before it can be popped.
     static BihVisit pending[BihMaximumDepth + 1u];
@@ -113,8 +122,16 @@ bool IntersectBih(RayData ray, GeometryRange geometry, bool anyHit, inout HitDat
                     }
                     continue;
                 }
-                if (visitLeft) { current = left; continue; }
-                if (visitRight) { current = right; continue; }
+                if (visitLeft)
+                {
+                    current = left;
+                    continue;
+                }
+                if (visitRight)
+                {
+                    current = right;
+                    continue;
+                }
             }
             else
             {
@@ -133,12 +150,14 @@ bool IntersectBih(RayData ray, GeometryRange geometry, bool anyHit, inout HitDat
                     if (primitiveHit)
                     {
                         found = true;
-                        if (anyHit) return true;
+                        if (anyHit)
+                            return true;
                     }
                 }
             }
         }
-        if (pendingCount == 0u) break;
+        if (pendingCount == 0u)
+            break;
         current = pending[--pendingCount];
     }
     return found;

@@ -10,7 +10,7 @@ constexpr uint32_t PhotonsBinding = 16, HeadsBinding = 17, ControlsBinding = 18,
 constexpr uint32_t VisibleBinding = 20, PixelsBinding = 21;
 constexpr uint32_t ClearStage = 0, InitializeStage = 1, CameraStage = 2, EmitStage = 3;
 constexpr uint32_t IndexStage = 4, GatherStage = 5, UpdateStage = 6, StageCount = 7;
-constexpr uint32_t PhotonStride = 64, VisibleStride = 96, PixelStride = 336;
+constexpr uint32_t PhotonStride = 64, VisibleStride = 112, PixelStride = 336;
 struct Controls
 {
     float Center[3], WorldRadius;

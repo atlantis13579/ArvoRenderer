@@ -91,18 +91,11 @@ VcmContribution ConnectVcmSubpaths(const Scene&, const SceneAccelerator&, const 
 VcmContribution MergeVcmSubpaths(const Scene&, const PreparedEmissionScene&, const VcmSubpath& light,
                                  uint32_t s, const VcmSubpath& camera, uint32_t t,
                                  const VcmCouplingOptions&, const SceneAccelerator* = nullptr);
-struct VcmDiagnostics
-{
-    uint64_t EmittedPaths = 0, MergedPairs = 0, CameraSplats = 0;
-    uint32_t CompletedPasses = 0;
-    double InitialRadius = 0, LastRadius = 0;
-};
 // Pass zero uses the initial radius. No lower radius clamp changes the limit.
 double VcmPassRadius(double initialRadius, double alpha, uint32_t pass);
 double VcmPassVolumeRadius(double initialRadius, double alpha, uint32_t pass);
 using VcmDispatcher = std::function<void(uint32_t, const std::function<void(uint32_t)>&)>;
 bool RenderVertexConnectionMergingFrame(const Scene&, const SceneAccelerator&, const CameraFrame&,
                                         const RenderSettings&, LinearFilm&, AtomicStatistics&,
-                                        const CancellationProbe&, const VcmDispatcher&, std::string& error,
-                                        VcmDiagnostics* = nullptr);
+                                        const CancellationProbe&, const VcmDispatcher&, std::string& error);
 } // namespace Arvo::RayTracing::Cpu

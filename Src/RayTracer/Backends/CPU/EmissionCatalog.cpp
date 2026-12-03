@@ -1,3 +1,4 @@
+#include "Renderer/EnvironmentData.h"
 #include "Renderer/EmissionCatalog.h"
 #include <algorithm>
 #include <cmath>
@@ -103,29 +104,36 @@ EmissionCatalog BuildEmissionCatalog(const Scene& scene)
 {
     EmissionCatalog catalog;
     Bounds bounds;
-    const auto add = [&](EmitterKind kind, size_t index, uint32_t instance = InvalidEmitterIndex,
-                         uint64_t primitive = InvalidRayPrimitiveIndex) {
-        if (index > std::numeric_limits<uint32_t>::max() || catalog.Sources.size() >= MaximumUniformEmitters)
-            throw std::overflow_error("Emission catalog exceeds uniform selection capacity.");
-        catalog.Sources.push_back({kind, uint32_t(index), instance, uint32_t(primitive)});
+    struct CatalogAppender
+    {
+        EmissionCatalog& Catalog;
+
+        void operator()(EmitterKind kind, size_t index, uint32_t instance = InvalidEmitterIndex,
+                        uint64_t primitive = InvalidRayPrimitiveIndex) const
+        {
+            if (index > std::numeric_limits<uint32_t>::max() || Catalog.Sources.size() >= MaximumUniformEmitters)
+                throw std::overflow_error("Emission catalog exceeds uniform selection capacity.");
+            Catalog.Sources.push_back({kind, uint32_t(index), instance, uint32_t(primitive)});
+        }
     };
+    const CatalogAppender add{catalog};
     for (size_t i = 0; i < scene.DirectionalLights.size(); ++i)
     {
-        const auto& light = scene.DirectionalLights[i];
+        const Arvo::RayTracing::DirectionalLight& light = scene.DirectionalLights[i];
         Axis(light.DirectionToLight);
         if (Lit(light.Color, light.Intensity))
             add(EmitterKind::Directional, i);
     }
     for (size_t i = 0; i < scene.PointLights.size(); ++i)
     {
-        const auto& light = scene.PointLights[i];
+        const Arvo::RayTracing::PointLight& light = scene.PointLights[i];
         Finite(light.Position);
         if (Lit(light.Color, light.Intensity))
             add(EmitterKind::Point, i);
     }
     for (size_t i = 0; i < scene.RectAreaLights.size(); ++i)
     {
-        const auto& light = scene.RectAreaLights[i];
+        const Arvo::RayTracing::RectAreaLight& light = scene.RectAreaLights[i];
         Finite(light.Position);
         Axis(light.Direction);
         if (!(std::isfinite(light.Size.X) && std::isfinite(light.Size.Y) && light.Size.X > 0 &&
@@ -138,57 +146,74 @@ EmissionCatalog BuildEmissionCatalog(const Scene& scene)
             add(EmitterKind::Rectangle, i);
     }
     const bool top = Colored(scene.BackgroundTop), bottom = Colored(scene.BackgroundBottom);
-    if (top || bottom)
+    if (scene.Environment.Image.IsValid() ? EnvironmentHasRadiance(scene.Environment) : top || bottom)
         add(EmitterKind::Environment, 0);
     uint64_t primitiveBase = 0;
-    const auto geometry = [&](const SceneGeometry& object, const Transform& transform, uint32_t instance) {
-        const uint64_t count = uint64_t(object.Triangles.size()) + object.Spheres.size();
-        if (count > InvalidRayPrimitiveIndex - primitiveBase)
-            throw std::overflow_error("Emitter primitive ID overflow.");
-        const auto emits = [&](uint32_t material) {
-            if (material >= scene.Materials.size())
-                throw std::invalid_argument("Invalid emitter material index.");
-            const auto& m = scene.Materials[material];
-            const bool nonblack = Colored(m.Emission);
-            return nonblack && !m.SampledEmitter;
-        };
-        for (size_t i = 0; i < object.Triangles.size(); ++i)
+    struct GeometryCallable
+    {
+        uint64_t& primitiveBase;
+        const Scene& scene;
+        Bounds& bounds;
+        const CatalogAppender& add;
+
+        void operator()(const SceneGeometry& object, const Transform& transform, uint32_t instance) const
         {
-            const auto& triangle = object.Triangles[i];
-            const Point a = Apply(transform, triangle.Position0), b = Apply(transform, triangle.Position1),
-                        c = Apply(transform, triangle.Position2);
-            bounds.Include(a);
-            bounds.Include(b);
-            bounds.Include(c);
-            if (emits(triangle.MaterialIndex) && HasArea(triangle))
-                add(EmitterKind::Triangle, i, instance, primitiveBase + i);
-        }
-        for (size_t i = 0; i < object.Spheres.size(); ++i)
-        {
-            const auto& sphere = object.Spheres[i];
-            if (!(std::isfinite(sphere.Radius) && sphere.Radius > 0))
-                throw std::invalid_argument("Invalid emitter sphere radius.");
-            Point low = Apply(transform, sphere.Center), high = low;
-            for (uint32_t row = 0; row < AxisCount; ++row)
+            const uint64_t count = uint64_t(object.Triangles.size()) + object.Spheres.size();
+            if (count > InvalidRayPrimitiveIndex - primitiveBase)
+                throw std::overflow_error("Emitter primitive ID overflow.");
+            struct EmitsCallable
             {
-                const uint32_t offset = row * MatrixStride;
-                const double extent = double(sphere.Radius) * std::hypot(double(transform[offset]),
-                                                                         double(transform[offset + 1]),
-                                                                         double(transform[offset + 2]));
-                low[row] -= extent;
-                high[row] += extent;
+                const Scene& scene;
+
+                bool operator()(uint32_t material) const
+                {
+                    if (material >= scene.Materials.size())
+                        throw std::invalid_argument("Invalid emitter material index.");
+                    const Arvo::RayTracing::Material& m = scene.Materials[material];
+                    const bool nonblack = Colored(m.Emission);
+                    return nonblack && !m.SampledEmitter;
+                }
+            };
+            const EmitsCallable emits{scene};
+            for (size_t i = 0; i < object.Triangles.size(); ++i)
+            {
+                const Arvo::RayTracing::Triangle& triangle = object.Triangles[i];
+                const Point a = Apply(transform, triangle.Position0), b = Apply(transform, triangle.Position1),
+                            c = Apply(transform, triangle.Position2);
+                bounds.Include(a);
+                bounds.Include(b);
+                bounds.Include(c);
+                if (emits(triangle.MaterialIndex) && HasArea(triangle))
+                    add(EmitterKind::Triangle, i, instance, primitiveBase + i);
             }
-            bounds.Include(low);
-            bounds.Include(high);
-            if (emits(sphere.MaterialIndex))
-                add(EmitterKind::Sphere, i, instance, primitiveBase + object.Triangles.size() + i);
+            for (size_t i = 0; i < object.Spheres.size(); ++i)
+            {
+                const Arvo::RayTracing::Sphere& sphere = object.Spheres[i];
+                if (!(std::isfinite(sphere.Radius) && sphere.Radius > 0))
+                    throw std::invalid_argument("Invalid emitter sphere radius.");
+                Point low = Apply(transform, sphere.Center), high = low;
+                for (uint32_t row = 0; row < AxisCount; ++row)
+                {
+                    const uint32_t offset = row * MatrixStride;
+                    const double extent = double(sphere.Radius) * std::hypot(double(transform[offset]),
+                                                                             double(transform[offset + 1]),
+                                                                             double(transform[offset + 2]));
+                    low[row] -= extent;
+                    high[row] += extent;
+                }
+                bounds.Include(low);
+                bounds.Include(high);
+                if (emits(sphere.MaterialIndex))
+                    add(EmitterKind::Sphere, i, instance, primitiveBase + object.Triangles.size() + i);
+            }
+            primitiveBase += count;
         }
-        primitiveBase += count;
     };
+    const GeometryCallable geometry{primitiveBase, scene, bounds, add};
     geometry(scene, Identity, InvalidEmitterIndex);
     for (size_t i = 0; i < scene.Instances.size(); ++i)
     {
-        const auto& instance = scene.Instances[i];
+        const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[i];
         if (i >= InvalidEmitterIndex || instance.GeometryIndex >= scene.Geometries.size() ||
             !scene.Geometries[instance.GeometryIndex])
             throw std::invalid_argument("Invalid emitter geometry instance.");

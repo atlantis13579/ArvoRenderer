@@ -17,7 +17,8 @@
             const float maximumValue = Component(maximum, axis);
             if (direction == 0.0f)
             {
-                if (origin < minimumValue || origin > maximumValue) return false;
+                if (origin < minimumValue || origin > maximumValue)
+                    return false;
                 continue;
             }
             // Divide directly: 0 * an overflowing reciprocal would become NaN.
@@ -31,7 +32,8 @@
             }
             nearDistance = fmaxf(nearDistance, distance0);
             farDistance = fminf(farDistance, distance1);
-            if (nearDistance > farDistance) return false;
+            if (nearDistance > farDistance)
+                return false;
         }
         return true;
     }
@@ -48,7 +50,8 @@
         unsigned long long& primitiveTests)
     {
         hit.PrimitiveIndex = InvalidPrimitiveIndex;
-        if (constants.NodeCount == 0) return false;
+        if (constants.NodeCount == 0)
+            return false;
         bool found = false;
         unsigned int nodeIndex = 0;
         while (nodeIndex < constants.NodeCount)
@@ -74,20 +77,22 @@
                 bool primitiveHit = false;
                 if ((encoded & SphereBit) != 0)
                 {
-                    primitiveHit = IntersectSphere(spheres[encoded & ~SphereBit], ray, candidate);
+                    primitiveHit = IntersectSphere(spheres[encoded & ~SphereBit], constants, ray, candidate);
                 }
                 else
                 {
-                    primitiveHit = IntersectTriangle(triangles[encoded], ray, candidate);
+                    primitiveHit = IntersectTriangle(triangles[encoded], constants, ray, candidate);
                 }
                 if (primitiveHit)
                 {
                     if (candidate.Distance > hit.Distance
-                        || (candidate.Distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex)) continue;
+                        || (candidate.Distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex))
+                        continue;
                     candidate.PrimitiveIndex = primitiveIndex;
                     hit = candidate;
                     found = true;
-                    if (anyHit) return true;
+                    if (anyHit)
+                        return true;
                 }
             }
             ++nodeIndex;

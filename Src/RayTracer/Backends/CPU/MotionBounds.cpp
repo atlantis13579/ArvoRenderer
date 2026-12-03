@@ -42,9 +42,9 @@ Box LinearMotionBounds(const Box& start, const Box& end, MotionData::Shutter shu
 {
     if (!ValidBox(start) || !ValidBox(end) || !ValidShutter(shutter))
         return {{}, 0, {}, 0};
-    const auto low = Minimum(InterpolateMotionPoint(start.Minimum, end.Minimum, shutter.Open),
+    const Arvo::RayTracing::Float3 low = Minimum(InterpolateMotionPoint(start.Minimum, end.Minimum, shutter.Open),
                              InterpolateMotionPoint(start.Minimum, end.Minimum, shutter.Close));
-    const auto high = Maximum(InterpolateMotionPoint(start.Maximum, end.Maximum, shutter.Open),
+    const Arvo::RayTracing::Float3 high = Maximum(InterpolateMotionPoint(start.Maximum, end.Maximum, shutter.Open),
                               InterpolateMotionPoint(start.Maximum, end.Maximum, shutter.Close));
     return Inflated(low, high,
                     std::max({Magnitude(start.Minimum), Magnitude(start.Maximum), Magnitude(end.Minimum),
@@ -62,8 +62,8 @@ Box RigidMotionBounds(const Box& box, const MotionData::Track& track, MotionData
     const float radius = std::max(std::abs(box.Minimum.X), std::abs(box.Maximum.X)) +
                          std::max(std::abs(box.Minimum.Y), std::abs(box.Maximum.Y)) +
                          std::max(std::abs(box.Minimum.Z), std::abs(box.Maximum.Z));
-    const auto a = InterpolateMotionPoint(track.Start.Translation, track.End.Translation, shutter.Open);
-    const auto b = InterpolateMotionPoint(track.Start.Translation, track.End.Translation, shutter.Close);
+    const Arvo::RayTracing::Float3 a = InterpolateMotionPoint(track.Start.Translation, track.End.Translation, shutter.Open);
+    const Arvo::RayTracing::Float3 b = InterpolateMotionPoint(track.Start.Translation, track.End.Translation, shutter.Close);
     const Float3 extent{radius, radius, radius};
     return Inflated(Minimum(a, b) - extent, Maximum(a, b) + extent,
                     radius + std::max(Magnitude(track.Start.Translation), Magnitude(track.End.Translation)));

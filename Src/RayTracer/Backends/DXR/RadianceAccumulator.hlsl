@@ -24,10 +24,15 @@ bool SplatAccumulate(RWByteAddressBuffer storage, uint address, float radiance)
     uint encoding = asuint(radiance);
     uint exponent = (encoding >> SplatFractionBits) & SplatExponentLimit;
     if (exponent == SplatExponentLimit ||
-        ((encoding & SplatSignMask) != 0 && (encoding & ~SplatSignMask) != 0)) return false;
+        ((encoding & SplatSignMask) != 0 && (encoding & ~SplatSignMask) != 0))
+        return false;
     uint mantissa = encoding & SplatFractionMask;
     uint shift = 0;
-    if (exponent > 0) { mantissa |= SplatImplicitBit; shift = exponent - 1; }
+    if (exponent > 0)
+    {
+        mantissa |= SplatImplicitBit;
+        shift = exponent - 1;
+    }
     uint digit = shift / SplatWordBits, bit = shift % SplatWordBits;
     bool valid = SplatAddInteger(storage, address, digit, mantissa << bit);
     if (bit > 0)
@@ -41,25 +46,39 @@ uint SplatDigit(RWByteAddressBuffer storage, uint address, uint digit)
 float SplatRound(RWByteAddressBuffer storage, uint address)
 {
     uint digit = SplatSumWordCount - 1;
-    while (digit > 0 && SplatDigit(storage, address, digit) == 0) --digit;
+    while (digit > 0 && SplatDigit(storage, address, digit) == 0)
+        --digit;
     uint head = SplatDigit(storage, address, digit);
-    if (digit == 0 && head < SplatImplicitBit) return asfloat(head);
+    if (digit == 0 && head < SplatImplicitBit)
+        return asfloat(head);
     uint highestBit = digit * SplatWordBits;
-    while (head > 1) { head >>= 1; ++highestBit; }
+    while (head > 1)
+    {
+        head >>= 1;
+        ++highestBit;
+    }
     uint shift = highestBit - SplatFractionBits;
     uint first = shift / SplatWordBits, bit = shift % SplatWordBits;
     uint mantissa = SplatDigit(storage, address, first) >> bit;
-    if (bit > 0) mantissa |= SplatDigit(storage, address, first + 1) << (SplatWordBits - bit);
+    if (bit > 0)
+        mantissa |= SplatDigit(storage, address, first + 1) << (SplatWordBits - bit);
     if (shift > 0)
     {
         uint guardDigit = (shift - 1) / SplatWordBits, guardBit = (shift - 1) % SplatWordBits;
         uint guard = SplatDigit(storage, address, guardDigit);
         bool remainder = (guard & ((1u << guardBit) - 1)) != 0;
-        for (uint i = 0; i < guardDigit; ++i) remainder = remainder || SplatDigit(storage, address, i) != 0;
-        if (((guard >> guardBit) & 1) != 0 && (remainder || (mantissa & 1) != 0)) ++mantissa;
+        for (uint i = 0; i < guardDigit; ++i)
+            remainder = remainder || SplatDigit(storage, address, i) != 0;
+        if (((guard >> guardBit) & 1) != 0 && (remainder || (mantissa & 1) != 0))
+            ++mantissa;
     }
     uint exponent = highestBit - SplatFractionBits + 1;
-    if (mantissa >= SplatImplicitBit * 2) { mantissa >>= 1; ++exponent; }
-    if (exponent >= SplatExponentLimit) return asfloat(SplatExponentLimit << SplatFractionBits);
+    if (mantissa >= SplatImplicitBit * 2)
+    {
+        mantissa >>= 1;
+        ++exponent;
+    }
+    if (exponent >= SplatExponentLimit)
+        return asfloat(SplatExponentLimit << SplatFractionBits);
     return asfloat((exponent << SplatFractionBits) | (mantissa & SplatFractionMask));
 }

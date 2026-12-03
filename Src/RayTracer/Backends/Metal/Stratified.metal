@@ -16,7 +16,8 @@ float2 StratifiedSample(SampleContext context, uint dimension)
     const uint count = context.SampleCount;
     const uint key = Hash(context.PixelSeed ^ dimension);
     uint multiplier = key % count;
-    while (StratifiedGcd(multiplier, count) != 1u) multiplier = (multiplier + 1u) % count;
+    while (StratifiedGcd(multiplier, count) != 1u)
+        multiplier = (multiplier + 1u) % count;
     const uint stratum = (context.SampleIndex * multiplier + Hash(key) % count) % count;
     const uint rows = uint(sqrt(float(count))), columns = count / rows;
     const uint wideCells = (count % rows) * (columns + 1u);

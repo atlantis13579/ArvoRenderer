@@ -42,7 +42,8 @@ cbuffer GeometryGuideControls : register(b0)
     float NearDistance;
     float3 Up;
     float FarDistance;
-    uint4 Padding;
+    float PixelAspectRatio;
+    uint3 Padding;
 };
 static const uint ExtentLimit = 32768, InvalidDispatch = 1, InvalidValue = 2;
 static const uint SurfaceFlag = 1, SkyFlag = 2, FrontFlag = 4, NoPrimitive = 0xffffffffu;
@@ -80,7 +81,7 @@ bool GuideDispatchValid()
     const float3 look = NormalizedGuide(Target - Eye);
     const float3 side = NormalizedGuide(cross(look, Up)), vertical = cross(side, look);
     const float halfY = tan(FieldOfView * Pi / (2 * DegreesPerHalfTurn));
-    const float halfX = halfY * float(ImageWidth) / float(ImageHeight);
+    const float halfX = halfY * float(ImageWidth) / float(ImageHeight) * PixelAspectRatio;
     // Center sampling is intentionally unjittered and uses the full film.
     static const float PixelCenter = 0.5f;
     const float u = (float(i % TileWidth + Left) + PixelCenter) / float(ImageWidth);

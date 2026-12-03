@@ -3,9 +3,12 @@
 float MisWeight(float sampled, float competing)
 {
     const uint heuristic = (TransportFlags >> MisShift) & MisMask;
-    if (heuristic == NoMis || competing <= 0.0f) return 1.0f;
-    if (sampled <= 0.0f) return 0.0f;
+    if (heuristic == NoMis || competing <= 0.0f)
+        return 1.0f;
+    if (sampled <= 0.0f)
+        return 0.0f;
     float ratio = competing / sampled;
-    if (heuristic == PowerMis) ratio *= ratio;
+    if (heuristic == PowerMis)
+        ratio *= ratio;
     return 1.0f / (1.0f + ratio);
 }

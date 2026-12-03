@@ -1,7 +1,147 @@
 """Compile handwritten native shaders and embed bytecode; never translate algorithms."""
 import argparse
+import hashlib
+import json
+import os
+import re
+import time
 from pathlib import Path
 import subprocess
+
+
+class ShaderCache:
+    """Cache successful native compilations using compiler-reported dependencies."""
+
+    def __init__(self, args):
+        self.digests = {}
+        compiler = (args.nvcc if args.backend == 'cuda' else args.dxc).resolve()
+        # Commands, compiler binaries and transitive source dependencies fully
+        # describe native bytecode. Adding a DXR program to this script must not
+        # invalidate unrelated Compute/CUDA programs with identical commands.
+        tools = {compiler}
+        names = ('dxcompiler.dll', 'dxil.dll') if args.backend != 'cuda' else ('cudafe++.exe', 'ptxas.exe')
+        for name in names:
+            candidate = compiler.parent / name
+            if candidate.is_file():
+                tools.add(candidate)
+        if args.backend == 'cuda':
+            toolkit = compiler.parent.parent
+            for folder in (toolkit / 'nvvm/bin', toolkit / 'nvvm/libdevice'):
+                if folder.is_dir():
+                    tools.update(path for path in folder.iterdir() if path.is_file())
+            if args.host_compiler:
+                tools.add(args.host_compiler.resolve())
+                frontend = args.host_compiler.parent / 'c1xx.dll'
+                if frontend.is_file():
+                    tools.add(frontend.resolve())
+        environment_names = ('PATH', 'INCLUDE', 'CPATH', 'CPLUS_INCLUDE_PATH', 'CUDA_PATH',
+                             'NVCC_PREPEND_FLAGS', 'NVCC_APPEND_FLAGS', 'NVCC_CCBIN', 'CL', '_CL_')
+        folder = {'compute': 'Compute', 'cuda': 'CUDA', 'dxr': 'DXR'}[args.backend]
+        shader_sources = args.root / 'Src/RayTracer/Backends' / folder
+        self.identity = {
+            'tools': {str(path): self.digest(path) for path in sorted(tools)},
+            'environment': {name: os.environ.get(name, '') for name in environment_names},
+            # These commands search the native source folder and compiler includes.
+            # New local headers can shadow an SDK include; unrelated C++ files cannot.
+            'source_names': sorted(str(path.relative_to(args.root)) for path in shader_sources.rglob('*')
+                                   if path.is_file()),
+        }
+
+    def digest(self, path):
+        path = Path(path).resolve()
+        information = path.stat()
+        key = (str(path), information.st_mtime_ns, information.st_size)
+        if key not in self.digests:
+            value = hashlib.sha256()
+            with path.open('rb') as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    value.update(block)
+            self.digests[key] = value.hexdigest()
+        return self.digests[key]
+
+    @staticmethod
+    def dependencies(path):
+        # Both DXC and NVCC write make-style dependencies. Preserve native
+        # Windows separators while decoding escaped whitespace and continuations.
+        text = re.sub(r'\\\r?\n', ' ', path.read_text(encoding='utf-8-sig'))
+        separator = re.search(r':\s', text)
+        if separator is None:
+            raise ValueError('Missing dependency target')
+        text = text[separator.end():]
+        words, word = [], []
+        index = 0
+        while index < len(text):
+            character = text[index]
+            if character == '\\' and index + 1 < len(text) and (text[index + 1].isspace() or text[index + 1] in '\\#$:'):
+                index += 1
+                word.append(text[index])
+            elif character == '$' and index + 1 < len(text) and text[index + 1] == '$':
+                index += 1
+                word.append('$')
+            elif character.isspace():
+                if word:
+                    words.append(''.join(word))
+                    word = []
+            else:
+                word.append(character)
+            index += 1
+        if word:
+            words.append(''.join(word))
+        if not words:
+            raise ValueError('Empty compiler dependency list')
+        return sorted({Path(word).resolve() for word in words})
+
+    @staticmethod
+    def directories(paths):
+        return {str(parent): sorted(child.name for child in parent.iterdir())
+                for parent in sorted({path.parent for path in paths})}
+
+    def matches(self, binary, command):
+        try:
+            manifest = json.loads(binary.with_suffix(binary.suffix + '.json').read_text(encoding='utf-8'))
+            # Migrate manifests that also hashed this orchestration script. All
+            # compiler/source/command/output checks below still apply.
+            manifest['identity']['tools'].pop(str(Path(__file__).resolve()), None)
+            if manifest['identity'] != self.identity or manifest['command'] != command:
+                return False
+            paths = [Path(name) for name in manifest['dependencies']]
+            # Removed non-dependency files cannot shadow a resolved include.
+            # Additions still invalidate; a removed actual dependency fails its
+            # digest check below. This avoids rebuilding after temporary headers.
+            directories = self.directories(paths)
+            unchanged_search = all(set(names).issubset(manifest['directories'][folder])
+                                   for folder, names in directories.items())
+            if unchanged_search and directories != manifest['directories']:
+                # Presence tests can observe an unlisted, never-included header.
+                # Retain the conservative check for sources using those probes.
+                for path in paths:
+                    source = path.read_bytes()
+                    if b'__has_include' in source or b'__has_embed' in source:
+                        return False
+            return (unchanged_search
+                    and manifest['binary'] == self.digest(binary)
+                    and all(manifest['dependencies'][str(path)] == self.digest(path) for path in paths))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    def remember(self, binary, command, dependency_file, started):
+        try:
+            paths = self.dependencies(dependency_file)
+            if any(path.stat().st_mtime_ns > started for path in paths):
+                return
+            manifest = {'identity': self.identity, 'command': command,
+                        'dependencies': {str(path): self.digest(path) for path in paths},
+                        'directories': self.directories(paths), 'binary': self.digest(binary)}
+            destination = binary.with_suffix(binary.suffix + '.json')
+            temporary = destination.with_suffix(destination.suffix + '.tmp')
+            temporary.write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
+            temporary.replace(destination)
+        except (OSError, ValueError):
+            # A missing/unreadable dependency disables reuse, never compilation.
+            try:
+                binary.with_suffix(binary.suffix + '.json').unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def main():
@@ -13,6 +153,8 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
+    args.root = args.root.resolve()
+    args.output = args.output.resolve()
     compute_programs = (
         ('ComputeMicropolygonRootSignature', 'MicropolygonRootSignature.hlsl', 'ArvoComputeMicropolygonRootSignature'),
         ('ComputeMicropolygonDxil', 'MicropolygonDicing.hlsl', 'DiceMicropolygons'),
@@ -101,6 +243,7 @@ def main():
         ('DxrSpectralRootSignature', 'SpectralRootSignature.hlsl', 'ArvoDxrSpectralRootSignature'),
         ('DxrSpectralPrepareDxil', 'SpectralPrepare.hlsl', None),
         ('DxrWhittedDxil', 'Whitted.hlsl', None),
+        ('DxrPreviewDxil', 'InteractivePreview.hlsl', None),
         ('DxrPathTracingDxil', 'PathTracing.hlsl', None),
         ('DxrDistributedRayDxil', 'DistributedRayTracing.hlsl', None),
         ('DxrRayQueriesDxil', 'QueryRays.hlsl', None),
@@ -131,25 +274,48 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     header = ['#pragma once', '// Compiled from native shader sources by Build/CompileShaders.py.',
               'namespace Arvo::RayTracing::Detail', '{']
+    if (cuda and args.nvcc is None) or (not cuda and args.dxc is None):
+        parser.error('--nvcc is required for CUDA; --dxc is required for HLSL')
+    cache = ShaderCache(args)
     for symbol, filename, entry in programs:
         binary = args.output.parent / (symbol + ('.ptx' if cuda else '.dxil'))
         if not cuda:
-            if args.dxc is None: parser.error('--dxc is required for HLSL shaders')
+            if args.dxc is None:
+                parser.error('--dxc is required for HLSL shaders')
             profile = 'lib_6_3' if args.backend == 'dxr' else 'cs_6_0'
-            if filename.endswith('RootSignature.hlsl'): profile = 'rootsig_1_0'
+            if filename.endswith('RootSignature.hlsl'):
+                profile = 'rootsig_1_0'
             command = [str(args.dxc), '-T', profile, '-HV', '2021', '-O3', '-Ges',
                        '-Fo', str(binary), str(shader_root / filename)]
-            if entry: command += ['-E', entry]
+            if entry:
+                command += ['-E', entry]
             if filename == 'VertexConnectionMerging.hlsl':
                 # Preserve cancellation of common log-density factors in VCM MIS.
                 command += ['-Gis', '-WX']
         else:
-            if args.nvcc is None: parser.error('--nvcc is required for CUDA kernels')
+            if args.nvcc is None:
+                parser.error('--nvcc is required for CUDA kernels')
             command = [str(args.nvcc), '--ptx', '--std=c++17', '-O3',
                        '--gpu-architecture=compute_75', '-o', str(binary), str(shader_root / filename)]
             if args.host_compiler:
                 command += ['--compiler-bindir', str(args.host_compiler.parent)]
-        subprocess.run(command, check=True)
+        dependency_file = binary.with_suffix(binary.suffix + '.d')
+        dependency_command = command + ['-MD', '-MF', str(dependency_file)]
+        if cuda:
+            # NVCC's -MD compiles and emits dependencies in the same invocation.
+            command = dependency_command
+        reused = cache.matches(binary, command)
+        started = time.time_ns()
+        print(('Reusing ' if reused else 'Compiling ') + symbol, flush=True)
+        if not reused:
+            # A dependency-only invocation must never accept an old bytecode file.
+            binary.unlink(missing_ok=True)
+            subprocess.run(command, check=True)
+            if not binary.is_file():
+                raise RuntimeError('Compiler did not create bytecode: ' + symbol)
+            if not cuda:
+                # DXC's -MD emits only dependencies, so run it after compilation.
+                subprocess.run(dependency_command, check=True)
         if args.backend == 'compute' and not filename.endswith('RootSignature.hlsl'):
             # Verify the exact production binding blob without creating a device.
             # HLSL compilation alone does not catch an oversized/incompatible root.
@@ -169,6 +335,8 @@ def main():
             }.get(filename, 'ComputeRootSignature.dxil')
             subprocess.run([str(args.dxc), '-dumpbin', '-verifyrootsignature',
                             str(args.output.parent / signature), str(binary)], check=True)
+        if not reused:
+            cache.remember(binary, command, dependency_file, started)
         # PTX is passed to the driver as a terminated string, without rewriting
         # its version header. Drivers must support the selected toolkit's ISA.
         data = binary.read_bytes() + (b'\0' if cuda else b'')

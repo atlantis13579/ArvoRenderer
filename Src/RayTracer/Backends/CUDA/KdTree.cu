@@ -23,7 +23,8 @@
         unsigned long long& primitiveTests)
     {
         hit.PrimitiveIndex = InvalidPrimitiveIndex;
-        if (constants.NodeCount == 0u) return false;
+        if (constants.NodeCount == 0u)
+            return false;
         float nearDistance = ray.MinimumDistance;
         float farDistance = fminf(ray.MaximumDistance, hit.Distance);
         const PackedAccelerationNode root = nodes[0];
@@ -35,14 +36,16 @@
             const float direction = Component(ray.Direction, axis);
             if (direction == 0.0f)
             {
-                if (origin < Component(lower, axis) || origin > Component(upper, axis)) return false;
+                if (origin < Component(lower, axis) || origin > Component(upper, axis))
+                    return false;
                 continue;
             }
             const float first = (Component(lower, axis) - origin) / direction;
             const float second = (Component(upper, axis) - origin) / direction;
             nearDistance = fmaxf(nearDistance, fminf(first, second));
             farDistance = fminf(farDistance, fmaxf(first, second));
-            if (nearDistance > farDistance) return false;
+            if (nearDistance > farDistance)
+                return false;
         }
         KdPendingCell pending[KdStackCapacity];
         unsigned int pendingCount = 0u;
@@ -90,19 +93,21 @@
                     const unsigned int originalIndex = sphere
                         ? constants.TriangleCount + (encoded & ~SphereBit) : encoded;
                     const bool accepted = sphere
-                        ? IntersectSphere(spheres[encoded & ~SphereBit], ray, candidate)
-                        : IntersectTriangle(triangles[encoded], ray, candidate);
+                        ? IntersectSphere(spheres[encoded & ~SphereBit], constants, ray, candidate)
+                        : IntersectTriangle(triangles[encoded], constants, ray, candidate);
                     if (accepted && (candidate.Distance < hit.Distance
                         || (candidate.Distance == hit.Distance && originalIndex < hit.PrimitiveIndex)))
                     {
                         candidate.PrimitiveIndex = originalIndex;
                         hit = candidate;
                         found = true;
-                        if (anyHit) return true;
+                        if (anyHit)
+                            return true;
                     }
                 }
             }
-            if (pendingCount == 0u) break;
+            if (pendingCount == 0u)
+                break;
             const KdPendingCell next = pending[--pendingCount];
             nodeIndex = next.NodeIndex;
             nearDistance = next.NearDistance;

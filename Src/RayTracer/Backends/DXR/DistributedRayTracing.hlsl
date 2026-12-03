@@ -52,7 +52,7 @@ struct RayTextureData
     uint OffsetTexels;
     uint Width;
     uint Height;
-    uint Padding;
+    uint Format;
 };
 
 struct LightData
@@ -80,6 +80,7 @@ StructuredBuffer<RayTextureData> Textures : register(t5);
 StructuredBuffer<uint> TextureTexels : register(t6);
 
 #include "Globals.hlsl"
+#include "SurfaceTextures.hlsl"
 #include "InstancePrograms.hlsli"
 #include "Triangle.hlsl"
 #include "Sphere.hlsl"
@@ -109,7 +110,7 @@ float Random01(uint seed)
 float3 Background(float3 direction)
 {
     float blend = saturate(direction.y * 0.5 + 0.5);
-    return lerp(BackgroundBottom, BackgroundTop, blend);
+    return EnvironmentRadiance(BackgroundBottom, BackgroundTop, direction);
 }
 
 float3 NormalizeSafe(float3 value, float3 fallback)
@@ -131,12 +132,6 @@ float3 LinearToSRGB(float3 color)
         color.b <= 0.0031308 ? low.b : high.b);
 }
 
-float SRGBToLinear(float value)
-{
-    return value <= 0.04045
-        ? value / 12.92
-        : pow((value + 0.055) / 1.055, 2.4);
-}
 
 int WrapTextureCoordinate(int value, uint size)
 {
@@ -147,14 +142,10 @@ int WrapTextureCoordinate(int value, uint size)
 
 float3 LoadDiffuseTexel(RayTextureData descriptor, int x, int y)
 {
-    uint offset = descriptor.OffsetTexels
-        + uint(WrapTextureCoordinate(y, descriptor.Height)) * descriptor.Width
-        + uint(WrapTextureCoordinate(x, descriptor.Width));
-    uint packed = TextureTexels[offset];
-    return float3(
-        SRGBToLinear(float(packed & 0xffu) / 255.0),
-        SRGBToLinear(float((packed >> 8u) & 0xffu) / 255.0),
-        SRGBToLinear(float((packed >> 16u) & 0xffu) / 255.0));
+    uint offset = descriptor.OffsetTexels +
+        (uint(WrapTextureCoordinate(y, descriptor.Height)) * descriptor.Width
+        + uint(WrapTextureCoordinate(x, descriptor.Width))) * TextureWordStride(descriptor.Format);
+    return TextureReadReflectance(TextureTexels, offset, descriptor.Format);
 }
 
 float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
@@ -174,7 +165,7 @@ float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
     }
     uint pixelCount = descriptor.Width * descriptor.Height;
     if (descriptor.OffsetTexels > TextureTexelCount
-        || pixelCount > TextureTexelCount - descriptor.OffsetTexels)
+        || pixelCount > (TextureTexelCount - descriptor.OffsetTexels) / TextureWordStride(descriptor.Format))
     {
         return 1.0.xxx;
     }
@@ -204,6 +195,8 @@ float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
 #include "Dielectric.hlsl"
 #include "SurfaceScattering.hlsl"
 #include "MultipleImportance.hlsl"
+#include "Importance.hlsl"
+#include "EnvironmentLighting.hlsl"
 #include "DirectLighting.hlsl"
 #include "VolumeLighting.hlsl"
 
@@ -336,7 +329,8 @@ MediumParameters SubsurfaceInterior(MaterialData material)
 void RayGen()
 {
     uint2 pixel = DispatchRaysIndex().xy;
-    if (pixel.x >= Width || pixel.y >= Height) return;
+    if (pixel.x >= Width || pixel.y >= Height)
+        return;
 
     uint2 primaryRays = uint2(0u, 0u);
     uint2 shadowRays = uint2(0u, 0u);
@@ -350,7 +344,8 @@ void RayGen()
         const bool pilot = iteration < pilotSamples;
         const uint sample = pilot ? iteration : iteration - pilotSamples;
         const uint targetSamples = pilot ? pilotSamples : productionSamples;
-        if (sample >= targetSamples) break;
+        if (sample >= targetSamples)
+            break;
         IncrementLocalCounter(primaryRays);
         const SampleContext samples = AdaptiveSamples(pixel, sample, targetSamples, pilot);
         float jitterX = 0.5;
@@ -368,7 +363,8 @@ void RayGen()
         float3 origin = CameraPosition;
         float3 direction = normalize(
             CameraForward + CameraRight * screenX + CameraUp * screenY);
-        if (LensRadius > 0) ApplyThinLens(origin, direction, Sample2D(samples, LensSampleDimension));
+        if (LensRadius > 0)
+            ApplyThinLens(origin, direction, Sample2D(samples, LensSampleDimension));
         float sceneTime = 0;
         if (CameraExposure.Enabled != 0 || CameraExposure.SceneEnabled != 0)
         {
@@ -392,7 +388,10 @@ void RayGen()
         {
             if (PrimitiveCount == 0)
             {
-                radiance += throughput * Background(direction);
+                if (includeRegisteredEmission || !HasEnvironmentMap())
+                {
+                    radiance += throughput * Background(direction);
+                }
                 break;
             }
             Payload payload = CastRay(
@@ -402,26 +401,40 @@ void RayGen()
                 MaximumRayDistance);
             const bool found = (payload.Flags & SurfaceHitFlag) != 0;
             if (bounce == 0 && found && (payload.Flags & SurfaceFrontFaceFlag) == 0 &&
-                Materials[payload.MaterialIndex].Optical.w > 0)
+                (Materials[payload.MaterialIndex].Optical.w > 0 ||
+                 any(Materials[payload.MaterialIndex].InteriorAbsorption.xyz > 0)))
                 interiorMaterial = payload.MaterialIndex;
             if (interiorMaterial != ~0u)
             {
                 const uint FreeFlightScramble = 0x7a4d2e91u, PhaseScramble = 0x3c6ef372u;
                 const uint domain = (bounce + 1u) * BounceSeedMultiplier;
                 const MaterialData interior = Materials[interiorMaterial];
-                const MediumParameters medium = SubsurfaceInterior(interior);
-                const SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                    interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                    direction, found ? asfloat(payload.DistanceBits) : MaximumRayDistance,
-                    Sample2D(samples, domain ^ FreeFlightScramble).x);
-                throughput *= flight.Weight;
-                if (all(throughput == 0)) break;
+                MediumParameters medium = (MediumParameters)0;
+                SubsurfaceFlight flight;
+                if (interior.Optical.w > 0)
+                {
+                    medium = SubsurfaceInterior(interior);
+                    flight = SubsurfaceFreeFlight(interior.Optical.w,
+                        interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                        direction, found ? asfloat(payload.DistanceBits) : MaximumRayDistance,
+                        Sample2D(samples, domain ^ FreeFlightScramble).x);
+                }
+                else
+                {
+                    flight.Weight = 1.0.xxx;
+                    flight.Distance = found ? asfloat(payload.DistanceBits) : MaximumRayDistance;
+                    flight.Scattered = 0;
+                }
+                throughput *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
+                if (all(throughput == 0))
+                    break;
                 if (flight.Scattered != 0)
                 {
                     const float3 position = origin + direction * flight.Distance;
                     radiance += throughput * VolumeDirectLighting(medium, position, direction,
                         samples, bounce, shadowRays);
-                    if (bounce == MaxReflectionBounces) break;
+                    if (bounce == MaxReflectionBounces)
+                        break;
                     const SubsurfaceDirection phase = SubsurfaceSampleDirection(direction,
                         medium.Anisotropy, Sample2D(samples, domain ^ PhaseScramble),
                         (TransportFlags & ImportanceBit) != 0);
@@ -435,11 +448,15 @@ void RayGen()
             }
             if (!found)
             {
-                radiance += throughput * Background(direction);
+                if (includeRegisteredEmission || !HasEnvironmentMap())
+                {
+                    radiance += throughput * Background(direction);
+                }
                 break;
             }
 
-            MaterialData material = Materials[min(payload.MaterialIndex, MaterialCount - 1)];
+            MaterialData material = ApplyEmissionTexture(Materials[min(payload.MaterialIndex, MaterialCount - 1)],
+                payload.TexCoord, payload.Flags & SurfaceTexCoordFlag);
             float3 surface = max(payload.Color, 0.0)
                 * max(
                     SampleDiffuse(
@@ -456,20 +473,26 @@ void RayGen()
                     ? material.Emission.xyz : 0.0.xxx;
                 radiance += throughput * (emission + PhysicalDirectLighting(scattering, position,
                     samples, bounce, shadowRays, 0,
-                    interiorMaterial == ~0u ? 0 : Materials[interiorMaterial].Optical.w));
+                    interiorMaterial == ~0u ? 0 : Materials[interiorMaterial].Optical.w,
+                    interiorMaterial == ~0u ? 0.0.xxx :
+                        Materials[interiorMaterial].InteriorAbsorption.xyz));
                 // Distributed tracing samples a single glossy/ideal continuation.
                 // Diffuse surfaces terminate after direct light; no roulette or
                 // diffuse indirect bounce turns this into the path integrator.
-                if (material.Model == MaterialDiffuse || bounce == MaxReflectionBounces) break;
+                if (material.Model == MaterialDiffuse || bounce == MaxReflectionBounces)
+                    break;
                 const uint dimension = (bounce + 1u) * BounceSeedMultiplier;
                 const SurfaceSample continuation = SampleSurface(scattering, Sample2D(samples, dimension),
                     Sample2D(samples, dimension ^ LobeSelectionScramble).x);
-                if (continuation.Event == 0u || continuation.Pdf <= 0) break;
+                if (continuation.Event == 0u || continuation.Pdf <= 0)
+                    break;
                 throughput *= continuation.Weight;
-                if (all(throughput == 0)) break;
+                if (all(throughput == 0))
+                    break;
                 origin = SurfaceOffset(scattering, position, continuation.Direction);
                 direction = continuation.Direction;
-                if (material.Optical.w > 0 && (continuation.Event & ScatteringTransmission) != 0)
+                if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
+                    (continuation.Event & ScatteringTransmission) != 0)
                     interiorMaterial = (payload.Flags & SurfaceFrontFaceFlag) != 0 ? payload.MaterialIndex : ~0u;
                 includeRegisteredEmission = false;
                 IncrementLocalCounter(reflectionRays);
@@ -574,11 +597,15 @@ void RayGen()
             float3 direct = surface * max(material.AmbientShininess.xyz, 0.0) * max(AmbientIntensity, 0.0)
                 + surface * max(material.AlbedoReflectivity.xyz, 0.0) * diffuseLight
                 + max(material.Specular.xyz, 0.0) * specularLight + max(material.Emission.xyz, 0.0);
+            direct += LegacyEnvironmentLighting(position, payload.Normal, viewDirection,
+                surface * max(material.AlbedoReflectivity.xyz, 0.0), material.Specular.xyz,
+                material.AmbientShininess.w, false, samples, bounce, shadowRays);
             float reflectivity = saturate(material.AlbedoReflectivity.w);
             if (!includeRegisteredEmission && material.SampledEmitter != 0u)
                 direct -= material.Emission.xyz;
             radiance += throughput * direct * (1.0 - reflectivity);
-            if (reflectivity <= 0.0 || bounce == MaxReflectionBounces) break;
+            if (reflectivity <= 0.0 || bounce == MaxReflectionBounces)
+                break;
             const float exponent = max(material.AmbientShininess.w, 1.0f);
             const uint dimension = ((bounce + 1u) * BounceSeedMultiplier);
             const float2 reflectionSample = Sample2D(samples, dimension);
@@ -593,7 +620,8 @@ void RayGen()
             const float3 outgoing = normalize(tangent * (lobeSine * cos(azimuth))
                 + bitangent * (lobeSine * sin(azimuth)) + reflection * lobeCosine);
             const float surfaceCosine = max(0.0f, dot(payload.Normal, outgoing));
-            if (surfaceCosine <= 0.0f) break;
+            if (surfaceCosine <= 0.0f)
+                break;
             throughput *= reflectivity * (exponent + 2.0f) / (exponent + 1.0f) * surfaceCosine;
             origin = position + payload.Normal * RayEpsilon;
             direction = outgoing;
@@ -611,7 +639,8 @@ void RayGen()
     LinearFilm[pixel.y * Width + pixel.x] = film;
     float3 color = max(film.MeanRadiance, 0.0);
     color /= max(1.0, max(color.r, max(color.g, color.b)));
-    if (GammaCorrection != 0) color = LinearToSRGB(color);
+    if (GammaCorrection != 0)
+        color = LinearToSRGB(color);
     uint3 encoded = uint3(color * 255.0 + 0.5);
     OutputPixels[pixel.y * Width + pixel.x] =
         encoded.x | (encoded.y << 8) | (encoded.z << 16) | 0xff000000;

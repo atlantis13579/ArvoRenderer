@@ -11,20 +11,28 @@ RenderStatus PrepareSpectralScene(const Scene& source, const SpectralSceneData::
     // A preparation transaction fits each palette entry once, then publishes
     // the immutable scene. Failed or cancelled fits never replace a usable cache.
     PreparedSpectralScene candidate;
-    const auto status = BuildSpectralSceneInputs(source, cancel, candidate.Inputs, error);
+    const Arvo::RayTracing::RenderStatus status = BuildSpectralSceneInputs(source, cancel, candidate.Inputs, error);
     if (status != RenderStatus::Completed)
         return status;
     std::atomic<bool> cancelledOnce{false};
-    const auto stopped = [&] {
-        if (cancelledOnce.load(std::memory_order_relaxed))
-            return true;
-        if (cancel && cancel())
+    struct CancellationCheck
+    {
+        std::atomic<bool>& Cancelled;
+        const SpectralSceneData::Cancellation& Cancel;
+
+        bool operator()() const
         {
-            cancelledOnce.store(true, std::memory_order_relaxed);
-            return true;
+            if (Cancelled.load(std::memory_order_relaxed))
+                return true;
+            if (Cancel && Cancel())
+            {
+                Cancelled.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
         }
-        return false;
     };
+    const CancellationCheck stopped{cancelledOnce, cancel};
     try
     {
         RgbFitTable response;
@@ -33,12 +41,20 @@ RenderStatus PrepareSpectralScene(const Scene& source, const SpectralSceneData::
         candidate.Spectra.resize(candidate.Inputs.Requests.size());
         // Independent fits write disjoint elements. The persistent backend pool
         // joins every fit before either publishing the cache or propagating failure.
-        const auto fitEntry = [&](uint32_t index) {
-            const auto fit = FitSceneSpectrum(candidate.Inputs.Requests[index], response);
-            if (fit.Status != SpectrumFitConverged)
-                throw std::runtime_error("CPU spectral palette fit failed at entry " + std::to_string(index));
-            candidate.Spectra[index] = fit;
+        struct SpectrumFitter
+        {
+            PreparedSpectralScene& Candidate;
+            const RgbFitTable& Response;
+
+            void operator()(uint32_t index) const
+            {
+                const RgbSpectrum fit = FitSceneSpectrum(Candidate.Inputs.Requests[index], Response);
+                if (fit.Status != SpectrumFitConverged)
+                    throw std::runtime_error("CPU spectral palette fit failed at entry " + std::to_string(index));
+                Candidate.Spectra[index] = fit;
+            }
         };
+        const SpectrumFitter fitEntry{candidate, response};
         const uint32_t count = uint32_t(candidate.Spectra.size());
         if (executor)
             executor->Execute(count, executor->GetWorkerCount(), fitEntry, stopped);
@@ -51,12 +67,20 @@ RenderStatus PrepareSpectralScene(const Scene& source, const SpectralSceneData::
             return RenderStatus::Cancelled;
         }
         uint32_t first = 0;
-        const auto indexGeometry = [&](const SceneGeometry& geometry) {
-            for (const auto& triangle : geometry.Triangles)
-                candidate.TriangleIndices.emplace(&triangle, first++);
+        struct IndexGeometryCallable
+        {
+            PreparedSpectralScene& candidate;
+            uint32_t& first;
+
+            void operator()(const SceneGeometry& geometry) const
+            {
+                for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
+                    candidate.TriangleIndices.emplace(&triangle, first++);
+            }
         };
+        const IndexGeometryCallable indexGeometry{candidate, first};
         indexGeometry(source);
-        for (const auto& geometry : source.Geometries)
+        for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : source.Geometries)
             indexGeometry(*geometry);
         if (stopped())
         {

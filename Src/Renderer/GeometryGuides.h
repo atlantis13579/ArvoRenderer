@@ -18,7 +18,8 @@ struct alignas(16) Controls
     float PositionX, PositionY, PositionZ, FieldOfView;
     float TargetX, TargetY, TargetZ, MinimumDistance;
     float UpX, UpY, UpZ, MaximumDistance;
-    uint32_t Reserved[4]{};
+    float PixelAspectRatio = 1;
+    uint32_t Reserved[3]{};
 };
 static_assert(sizeof(EncodedRay) == 32 && sizeof(Controls) == 96);
 static_assert(offsetof(Controls, PositionX) == 32 && offsetof(Controls, UpX) == 64);

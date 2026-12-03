@@ -30,11 +30,15 @@ bool SameIdentity(const TemporalIdentity& a, const TemporalIdentity& b)
 {
     return a.Sequence == b.Sequence && a.Content == b.Content && a.Frame == b.Frame && a.Samples == b.Samples;
 }
+bool SameVector(Float3 a, Float3 b)
+{
+    return a.X == b.X && a.Y == b.Y && a.Z == b.Z;
+}
 bool SameView(const Camera& a, const Camera& b)
 {
-    const auto same = [](Float3 x, Float3 y) { return x.X == y.X && x.Y == y.Y && x.Z == y.Z; };
-    return same(a.Position, b.Position) && same(a.Target, b.Target) && same(a.Up, b.Up) &&
-           a.VerticalFieldOfViewDegrees == b.VerticalFieldOfViewDegrees && a.Lens == b.Lens &&
+    return SameVector(a.Position, b.Position) && SameVector(a.Target, b.Target) && SameVector(a.Up, b.Up) &&
+           a.VerticalFieldOfViewDegrees == b.VerticalFieldOfViewDegrees &&
+           a.PixelAspectRatio == b.PixelAspectRatio && a.Lens == b.Lens &&
            a.Motion == b.Motion;
 }
 uint64_t Advance(uint64_t value)
@@ -63,7 +67,7 @@ struct TemporalSession::Prepared
 TemporalSession::TemporalSession() : State_(std::make_shared<State>()) {}
 std::unique_ptr<TemporalSession> TemporalSession::Fork() const
 {
-    auto branch = std::make_unique<TemporalSession>();
+    std::unique_ptr<TemporalSession> branch = std::make_unique<TemporalSession>();
     std::lock_guard<std::mutex> lock(State_->Mutex);
     branch->State_->Version = State_->Version;
     branch->State_->Sequence = State_->Sequence;
@@ -87,7 +91,7 @@ const TemporalIdentity& TemporalSession::Frame::Identity() const
 void TemporalSession::Reset()
 {
     std::lock_guard<std::mutex> lock(State_->Mutex);
-    const auto version = Advance(State_->Version), sequence = Advance(State_->Sequence);
+    const uint64_t version = Advance(State_->Version), sequence = Advance(State_->Sequence);
     State_->Version = version;
     State_->Sequence = sequence;
     State_->History.reset();
@@ -112,7 +116,7 @@ TemporalSession::Frame TemporalSession::Begin(const RenderSettings& settings, ui
         settings.TileX || settings.TileY || settings.Reconstruction.Filter != ReconstructionFilter::None ||
         settings.SampleStream != CameraSampleStream::Production || settings.ProductionBudgets)
         throw std::invalid_argument("A temporal sequence requires a complete raw film before reconstruction");
-    auto prepared = std::make_shared<Prepared>();
+    std::shared_ptr<Prepared> prepared = std::make_shared<Prepared>();
     prepared->Owner = State_;
     prepared->Requested = prepared->Sampling = settings;
     prepared->ContentRevision = contentRevision;
@@ -145,7 +149,8 @@ TemporalSession::Result TemporalSession::Reconstruct(IRayTracingRHI& backend, co
                                                      const GeometryGuideImage& geometry, const Camera& camera,
                                                      const CancellationToken& cancellation)
 {
-    return Reconstruct([&](const auto& input, const auto* previous, const auto& options, const auto& token) {
+    return Reconstruct([&](const TemporalFrame& input, const TemporalHistory* previous,
+                           const TemporalOptions& options, const CancellationToken& token) {
         return backend.ReconstructTemporal(input, previous, options, token);
     }, frame, film, geometry, camera, cancellation);
 }
@@ -155,7 +160,7 @@ TemporalSession::Result TemporalSession::Reconstruct(const Reconstruction& recon
                                                      const CancellationToken& cancellation)
 {
     Result result;
-    const auto prepared = frame.Data_;
+    const std::shared_ptr<const Prepared> prepared = frame.Data_;
     if (!prepared || prepared->Owner.lock() != State_)
     {
         result.Error = "Temporal frame belongs to another or expired sequence";
@@ -176,8 +181,12 @@ TemporalSession::Result TemporalSession::Reconstruct(const Reconstruction& recon
         return result;
     }
     TemporalFrame input{film, geometry, camera, prepared->Identity};
-    if (!reconstruct) { result.Error = "Temporal reconstruction callback is empty"; return result; }
-    auto filtered = reconstruct(input, prepared->Previous.get(), prepared->Options, cancellation);
+    if (!reconstruct)
+    {
+        result.Error = "Temporal reconstruction callback is empty";
+        return result;
+    }
+    Arvo::RayTracing::TemporalResult filtered = reconstruct(input, prepared->Previous.get(), prepared->Options, cancellation);
     result.Status = filtered.Status;
     result.Error = std::move(filtered.Error);
     if (filtered.Status != RenderStatus::Completed)
@@ -188,14 +197,14 @@ TemporalSession::Result TemporalSession::Reconstruct(const Reconstruction& recon
         result.Error = "Backend returned history for another temporal frame";
         return result;
     }
-    auto history = std::make_shared<const TemporalHistory>(std::move(filtered.History));
+    std::shared_ptr<const TemporalHistory> history = std::make_shared<const TemporalHistory>(std::move(filtered.History));
     result.Display = std::move(filtered.Display);
     result.Reset = filtered.Reset;
     result.AcceptedHistoryPixels = filtered.AcceptedHistoryPixels;
     // A cancelled/superseded candidate cannot advance frame, seed or history.
     // Capturing a weak owner also makes publication safe after session teardown.
     result.Accept = [prepared, history = std::move(history), cancellation]() {
-        auto state = prepared->Owner.lock();
+        std::shared_ptr<State> state = prepared->Owner.lock();
         if (!state || cancellation.IsCancellationRequested())
             return false;
         std::lock_guard<std::mutex> lock(state->Mutex);
@@ -226,10 +235,10 @@ TemporalSession::Result TemporalSession::Render(IRayTracingRHI& backend, std::sh
         result.Error = "Temporal rendering requires a static scene and instantaneous pinhole camera";
         return result;
     }
-    auto prepared = settings;
+    Arvo::RayTracing::RenderSettings prepared = settings;
     if (settings.Micropolygons.Enabled)
     {
-        auto diced = backend.PrepareMicropolygons(*scene, camera, settings, cancellation);
+        Arvo::RayTracing::MicropolygonResult diced = backend.PrepareMicropolygons(*scene, camera, settings, cancellation);
         if (diced.Status != RenderStatus::Completed)
         {
             result.Status = diced.Status;
@@ -242,16 +251,16 @@ TemporalSession::Result TemporalSession::Render(IRayTracingRHI& backend, std::sh
     }
     // A camera-dependent topology change invalidates primitive correspondence.
     // Keep the plan identity even after the geometry has been materialized.
-    auto frame = Begin(prepared, contentRevision, options);
-    auto job = backend.RenderAsync(scene, camera, frame.Settings());
-    constexpr auto FramePollInterval = std::chrono::milliseconds(1);
+    Arvo::RayTracing::TemporalSession::Frame frame = Begin(prepared, contentRevision, options);
+    Arvo::RayTracing::RenderJob job = backend.RenderAsync(scene, camera, frame.Settings());
+    constexpr std::chrono::milliseconds FramePollInterval = std::chrono::milliseconds(1);
     while (!job.IsReady())
     {
         if (cancellation.IsCancellationRequested())
             job.Cancel();
         std::this_thread::sleep_for(FramePollInterval);
     }
-    auto raw = job.GetResult();
+    Arvo::RayTracing::RenderResult raw = job.GetResult();
     if (raw.Status != RenderStatus::Completed || cancellation.IsCancellationRequested())
     {
         result.Status = cancellation.IsCancellationRequested() ? RenderStatus::Cancelled : raw.Status;
@@ -260,7 +269,7 @@ TemporalSession::Result TemporalSession::Render(IRayTracingRHI& backend, std::sh
     }
     // Center-ray geometry is deterministic. A stationary accepted frame already
     // owns the correct guides; a changed pose/content/backend needs a fresh query.
-    const auto previous = frame.Data_->Previous;
+    const std::shared_ptr<const TemporalHistory> previous = frame.Data_->Previous;
     const bool reuseGeometry =
         previous && previous->Identity.Content == frame.Identity().Content &&
         previous->Backend == backend.GetBackendInfo().Type && previous->Geometry.Width == settings.Width &&

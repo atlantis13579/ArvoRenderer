@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -125,6 +126,13 @@ struct Counter64Parts
     {
         return static_cast<std::uint64_t>(Low)
             | (static_cast<std::uint64_t>(High) << 32u);
+    }
+
+    void Add(std::uint64_t amount) noexcept
+    {
+        const std::uint64_t total = Value() + amount;
+        Low = static_cast<std::uint32_t>(total);
+        High = static_cast<std::uint32_t>(total >> 32u);
     }
 };
 
@@ -255,8 +263,10 @@ static_assert(sizeof(GroupStatistics) == 32u, "Metal statistics ABI mismatch.");
     const RenderSettings& settings,
     std::string& error, bool validateMotionSchedule = true)
 {
-    if (!MetalInstances::Validate(scene, error)) return false;
+    if (!MetalInstances::Validate(scene, error))
+        return false;
     if (!ValidateCameraLens(camera.Lens, error) ||
+        !ValidateCameraPixelAspect(camera.PixelAspectRatio, error) ||
                 (validateMotionSchedule && !ValidateSubsurfaceScene(scene, settings, error)) ||
         !ValidateCameraMotionSupport(settings.Integrator, camera.Motion, error) ||
                 (validateMotionSchedule && !ValidateSceneMotionSupport(settings.Integrator, scene, error)) ||
@@ -264,7 +274,8 @@ static_assert(sizeof(GroupStatistics) == 32u, "Metal statistics ABI mismatch.");
         return false;
     if (!ValidateTileSettings(settings, error))
         return false;
-    if (!ValidateIntegrator(BackendType::Metal, settings.Integrator, error)) return false;
+    if (!ValidateIntegrator(BackendType::Metal, settings.Integrator, error))
+        return false;
     if (settings.Width == 0u || settings.Height == 0u
         || settings.Width > 16384u || settings.Height > 16384u)
     {
@@ -371,9 +382,11 @@ static_assert(sizeof(GroupStatistics) == 32u, "Metal statistics ABI mismatch.");
             return false;
         }
     }
-    if (!ValidateGeometry(scene, scene.Materials.size(), error)) return false;
-    for (const auto& geometry : scene.Geometries)
-        if (!ValidateGeometry(*geometry, scene.Materials.size(), error)) return false;
+    if (!ValidateGeometry(scene, scene.Materials.size(), error))
+        return false;
+    for (const std::shared_ptr<const SceneGeometry>& geometry : scene.Geometries)
+        if (!ValidateGeometry(*geometry, scene.Materials.size(), error))
+            return false;
     for (const DirectionalLight& light : scene.DirectionalLights)
     {
         const Vec3 direction = ToVec3(light.DirectionToLight);
@@ -601,10 +614,12 @@ struct MetalRayTracingRHI::Impl
                 {
                     if (settings.Micropolygons.Enabled)
                     {
-                        auto diced = Detail::PrepareMicropolygons(
+                        MicropolygonResult diced = Detail::PrepareMicropolygons(
                             *scene, camera, settings, cancellation,
-                            [&](const auto& controls, const auto& patches, const auto& ranges, auto& words,
-                                auto& error) {
+                            [&](const MicropolygonData::Controls& controls,
+                                const std::vector<MicropolygonData::Patch>& patches,
+                                const std::vector<MicropolygonData::Range>& ranges,
+                                std::vector<uint32_t>& words, std::string& error) {
                                 return MicropolygonPassNative(controls, patches, ranges, words, cancellation,
                                                               error);
                             });
@@ -636,7 +651,9 @@ struct MetalRayTracingRHI::Impl
                             }
                             return ReconstructNative(film, settings, guides, cancellation, image, error);
                         },
-                        [&](const auto &input, auto controls, auto &counts, auto &error)
+                        [&](const std::vector<AdaptiveReconstructionData::Pixel>& input,
+                            AdaptiveReconstructionData::Controls controls,
+                            std::vector<uint32_t>& counts, std::string& error)
                         { return AllocateDenoisedNative(input, controls, cancellation, counts, error); });
                 }
             });
@@ -727,12 +744,12 @@ struct MetalRayTracingRHI::Impl
         ReleaseObject(TemporalDenoisePipeline);
         ReleaseObject(DicingPipeline);
         TemporalDenoisePipeline = nil;
-        for (auto& pipeline : GeometryGuidePipelines)
+        for (id<MTLComputePipelineState>& pipeline : GeometryGuidePipelines)
         {
             ReleaseObject(pipeline);
             pipeline = nil;
         }
-        for (auto& pipeline : VcmPipelines)
+        for (id<MTLComputePipelineState>& pipeline : VcmPipelines)
         {
             ReleaseObject(pipeline);
             pipeline = nil;
@@ -740,22 +757,22 @@ struct MetalRayTracingRHI::Impl
         ReleaseObject(BidirectionalPairs);
         ReleaseObject(BidirectionalClear);
         ReleaseObject(BidirectionalCommit);
-        for (auto& pipeline : MetropolisPipelines)
+        for (id<MTLComputePipelineState>& pipeline : MetropolisPipelines)
         {
             ReleaseObject(pipeline);
             pipeline = nil;
         }
-        for (auto& pipeline : PhotonPipelines)
+        for (id<MTLComputePipelineState>& pipeline : PhotonPipelines)
         {
             ReleaseObject(pipeline);
             pipeline = nil;
         }
-        for (auto& pipeline : ProgressivePipelines)
+        for (id<MTLComputePipelineState>& pipeline : ProgressivePipelines)
         {
             ReleaseObject(pipeline);
             pipeline = nil;
         }
-        for (auto& pipeline : PointGiPipelines)
+        for (id<MTLComputePipelineState>& pipeline : PointGiPipelines)
         {
             ReleaseObject(pipeline);
             pipeline = nil;
@@ -817,10 +834,10 @@ struct MetalRayTracingRHI::Impl
             }];
         [commandBuffer commit];
 
-        constexpr auto CommandTimeout = std::chrono::seconds(30);
-        constexpr auto CancellationPollInterval = std::chrono::milliseconds(10);
+        constexpr std::chrono::seconds CommandTimeout(30);
+        constexpr std::chrono::milliseconds CancellationPollInterval(10);
         bool cancellationObserved = false;
-        const auto deadline = std::chrono::steady_clock::now() + CommandTimeout;
+        const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + CommandTimeout;
         std::unique_lock<std::mutex> lock(completion->Mutex);
         while (!completion->Completed)
         {
@@ -987,7 +1004,7 @@ struct MetalRayTracingRHI::Impl
                 return false;
             }
             id<MTLComputePipelineState> response = nil, palette = nil;
-            const auto create = [&](NSString* name, id<MTLComputePipelineState>& pipeline) {
+            const std::function<bool(NSString*, id<MTLComputePipelineState>&)> create = [&](NSString* name, id<MTLComputePipelineState>& pipeline) {
                 id<MTLFunction> function = [library newFunctionWithName:name];
                 if (function)
                     pipeline = [Device newComputePipelineStateWithFunction:function error:&detail];
@@ -1095,7 +1112,7 @@ struct MetalRayTracingRHI::Impl
                 if (!CommitAndWait(command, "Metal spectral palette fitting", cancellation, error))
                     return false;
             }
-            const auto* data = static_cast<const S::GpuSpectrum*>(coefficients.Handle.contents);
+            const S::GpuSpectrum* data = static_cast<const S::GpuSpectrum*>(coefficients.Handle.contents);
             if (!data)
             {
                 error = "Metal spectral status is not CPU-visible.";
@@ -1103,7 +1120,7 @@ struct MetalRayTracingRHI::Impl
             }
             for (uint32_t index = first; index < first + batch; ++index)
             {
-                const auto& fit = data[index];
+                const S::GpuSpectrum& fit = data[index];
                 if (fit.Status != FitConverged || !std::isfinite(fit.Quadratic) ||
                     !std::isfinite(fit.Linear) || !std::isfinite(fit.Offset) || !std::isfinite(fit.Scale) ||
                     !std::isfinite(fit.Constant) || !std::isfinite(fit.Error) || fit.Scale < 0 ||
@@ -1141,7 +1158,7 @@ struct MetalRayTracingRHI::Impl
             error = "Metal spectral medium publication cancelled.";
             return false;
         }
-        auto* destination = static_cast<S::GpuSpectrum*>(SpectralPalette.Handle.contents);
+        S::GpuSpectrum* destination = static_cast<S::GpuSpectrum*>(SpectralPalette.Handle.contents);
         const void* source = candidate.Handle.contents;
         if (!destination || !source)
         {
@@ -1177,11 +1194,11 @@ struct MetalRayTracingRHI::Impl
             if (MetalSpectralHost::BuildGpuInputs(scene, *spectralMedium, cancellation, spectral, error) !=
                 RenderStatus::Completed)
                 return false;
-            for (auto& triangle : packed.Triangles)
+            for (PackedTriangle& triangle : packed.Triangles)
             {
-                const auto& a = triangle.Color0;
-                const auto& b = triangle.Color1;
-                const auto& c = triangle.Color2;
+                const Vec4& a = triangle.Color0;
+                const Vec4& b = triangle.Color1;
+                const Vec4& c = triangle.Color2;
                 const auto link =
                     spectral.TriangleReferences.find({a.X, a.Y, a.Z, b.X, b.Y, b.Z, c.X, c.Y, c.Z});
                 if (link == spectral.TriangleReferences.end())
@@ -1281,7 +1298,7 @@ struct MetalRayTracingRHI::Impl
         MaterialCount = static_cast<std::uint32_t>(packed.Materials.size());
         LightCount = static_cast<std::uint32_t>(packed.Lights.size());
         TextureCount = static_cast<std::uint32_t>(
-            packed.TextureAtlas.Descriptors.size());
+            packed.TextureAtlas.MaterialTextureCount);
         TextureTexelCount = static_cast<std::uint32_t>(
             packed.TextureAtlas.Texels.size());
         CachedOwner = owner;
@@ -1432,7 +1449,8 @@ struct MetalRayTracingRHI::Impl
     {
         uint32_t value = 0;
         std::memcpy(&value, InstanceError.Handle.contents, sizeof(value));
-        if (value == 0) return true;
+        if (value == 0)
+            return true;
         error = "Metal affine ray or normal exceeds native primitive arithmetic range.";
         return false;
     }
@@ -1448,7 +1466,8 @@ struct MetalRayTracingRHI::Impl
                                      const MotionData::FrameExposure& cameraExposure, GroupStatistics& totals,
                                      const Detail::CancellationProbe& cancellation, std::string& error) const
     {
-        if (!ResetTraversalError(error)) return false;
+        if (!ResetTraversalError(error))
+            return false;
         @autoreleasepool
         {
             id<MTLCommandBuffer> commandBuffer = [CommandQueue commandBuffer];
@@ -1527,7 +1546,8 @@ struct MetalRayTracingRHI::Impl
             {
                 return false;
             }
-            if (!CheckTraversalError(error)) return false;
+            if (!CheckTraversalError(error))
+                return false;
             if (cancellation())
             {
                 error = "Metal trace dispatch was cancelled.";
@@ -1535,7 +1555,7 @@ struct MetalRayTracingRHI::Impl
             }
         }
 
-        const auto* groups =
+        const GroupStatistics* groups =
             static_cast<const GroupStatistics*>(GroupStats.Handle.contents);
         if (groups == nullptr)
         {
@@ -1545,16 +1565,10 @@ struct MetalRayTracingRHI::Impl
         for (std::uint32_t group = 0u; group < constants.GroupCount; ++group)
         {
             const GroupStatistics& value = groups[group];
-            auto add = [](Counter64Parts& destination, std::uint64_t amount)
-            {
-                const std::uint64_t total = destination.Value() + amount;
-                destination.Low = static_cast<std::uint32_t>(total);
-                destination.High = static_cast<std::uint32_t>(total >> 32u);
-            };
-            add(totals.PrimaryRays, value.PrimaryRays.Value());
-            add(totals.ShadowRays, value.ShadowRays.Value());
-            add(totals.ReflectionRays, value.ReflectionRays.Value());
-            add(totals.PrimitiveTests, value.PrimitiveTests.Value());
+            totals.PrimaryRays.Add(value.PrimaryRays.Value());
+            totals.ShadowRays.Add(value.ShadowRays.Value());
+            totals.ReflectionRays.Add(value.ReflectionRays.Value());
+            totals.PrimitiveTests.Add(value.PrimitiveTests.Value());
         }
         return true;
     }
@@ -1622,12 +1636,22 @@ struct MetalRayTracingRHI::Impl
         RayQueryResult result;
         if (!ValidateAcceleration(acceleration, result.Error)
                 || !ValidateRayQueries(rays, result.Error)
-            || !ValidateInput(scene, Camera{}, RenderSettings{}, result.Error, false)) return result;
-        if (cancellation()) { result.Status = RenderStatus::Cancelled; return result; }
-        if (rays.empty()) { result.Status = RenderStatus::Completed; return result; }
+            || !ValidateInput(scene, Camera{}, RenderSettings{}, result.Error, false))
+            return result;
+        if (cancellation())
+        {
+            result.Status = RenderStatus::Cancelled;
+            return result;
+        }
+        if (rays.empty())
+        {
+            result.Status = RenderStatus::Completed;
+            return result;
+        }
         if (!EnsureScene(scene, {}, acceleration, cancellation, result.Error))
         {
-            if (cancellation()) result.Status = RenderStatus::Cancelled;
+            if (cancellation())
+                result.Status = RenderStatus::Cancelled;
             return result;
         }
         std::vector<QueryRay> input;
@@ -1638,8 +1662,12 @@ struct MetalRayTracingRHI::Impl
         Buffer queryInput, queryOutput;
         if (!CreateVectorBuffer(queryInput, input, "Arvo Metal query rays", result.Error)
             || !CreateBuffer(queryOutput, input.size() * sizeof(RayQueryHit), nullptr,
-                "Arvo Metal query hits", result.Error)) return result;
+                "Arvo Metal query hits", result.Error))
+            return result;
         FrameConstants constants;
+        constants.MaterialCount = MaterialCount;
+        constants.TextureCount = TextureCount;
+        constants.TextureTexelCount = TextureTexelCount;
         constants.Acceleration = static_cast<std::uint32_t>(acceleration.Type);
         constants.NodeCount = NodeCount;
         constants.InstanceNodeCount = InstanceNodeCount;
@@ -1648,16 +1676,29 @@ struct MetalRayTracingRHI::Impl
         constants.SphereCount = SphereCount;
         for (std::uint32_t begin = 0; begin < input.size(); begin += PixelChunkSize)
         {
-            if (cancellation()) { result.Status = RenderStatus::Cancelled; return result; }
+            if (cancellation())
+            {
+                result.Status = RenderStatus::Cancelled;
+                return result;
+            }
             constants.PixelBegin = begin;
             constants.PixelCount = std::min(PixelChunkSize, static_cast<std::uint32_t>(input.size()) - begin);
-            if (!ResetTraversalError(result.Error)) return result;
+            if (!ResetTraversalError(result.Error))
+                return result;
             @autoreleasepool
             {
                 id<MTLCommandBuffer> commandBuffer = [CommandQueue commandBuffer];
-                if (commandBuffer == nil) { result.Error = "Metal query did not create a command buffer."; return result; }
+                if (commandBuffer == nil)
+                {
+                    result.Error = "Metal query did not create a command buffer.";
+                    return result;
+                }
                 id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-                if (encoder == nil) { result.Error = "Metal query did not create a compute encoder."; return result; }
+                if (encoder == nil)
+                {
+                    result.Error = "Metal query did not create a compute encoder.";
+                    return result;
+                }
                 [encoder setComputePipelineState:QueryPipeline];
                 [encoder setBuffer:Nodes.Handle offset:0u atIndex:0u];
                 [encoder setBuffer:PrimitiveRefs.Handle offset:0u atIndex:1u];
@@ -1666,6 +1707,9 @@ struct MetalRayTracingRHI::Impl
                 [encoder setBytes:&constants length:sizeof(constants) atIndex:4u];
                 [encoder setBuffer:queryInput.Handle offset:0u atIndex:5u];
                 [encoder setBuffer:queryOutput.Handle offset:0u atIndex:6u];
+                [encoder setBuffer:Materials.Handle offset:0u atIndex:7u];
+                [encoder setBuffer:TextureDescriptors.Handle offset:0u atIndex:10u];
+                [encoder setBuffer:TextureTexels.Handle offset:0u atIndex:11u];
                 BindInstanceBuffers(encoder);
                 const std::uint32_t groups = (constants.PixelCount + ThreadsPerGroup - 1u) / ThreadsPerGroup;
                 [encoder dispatchThreadgroups:MTLSizeMake(groups, 1u, 1u)
@@ -1673,20 +1717,30 @@ struct MetalRayTracingRHI::Impl
                 [encoder endEncoding];
                 if (!CommitAndWait(commandBuffer, "Metal ray queries", cancellation, result.Error))
                 {
-                    if (cancellation()) result.Status = RenderStatus::Cancelled;
+                    if (cancellation())
+                        result.Status = RenderStatus::Cancelled;
                     return result;
                 }
-                if (!CheckTraversalError(result.Error)) return result;
+                if (!CheckTraversalError(result.Error))
+                    return result;
             }
         }
         const void* hits = queryOutput.Handle.contents;
-        if (hits == nullptr) { result.Error = "Metal query hits are not CPU-visible."; return result; }
+        if (hits == nullptr)
+        {
+            result.Error = "Metal query hits are not CPU-visible.";
+            return result;
+        }
         result.Hits.resize(rays.size());
         constexpr size_t ReadbackChunkSize = 32u * 1024u * 1024u;
         const size_t bytes = result.Hits.size() * sizeof(RayQueryHit);
         for (size_t offset = 0; offset < bytes; offset += ReadbackChunkSize)
         {
-            if (cancellation()) { result.Status = RenderStatus::Cancelled; return result; }
+            if (cancellation())
+            {
+                result.Status = RenderStatus::Cancelled;
+                return result;
+            }
             std::memcpy(reinterpret_cast<std::uint8_t*>(result.Hits.data()) + offset,
                 static_cast<const std::uint8_t*>(hits) + offset, std::min(ReadbackChunkSize, bytes - offset));
         }
@@ -1714,7 +1768,7 @@ struct MetalRayTracingRHI::Impl
                 return false;
             }
             id<MTLComputePipelineState> pairs = nil, clear = nil, commit = nil;
-            auto create = [&](NSString* name, id<MTLComputePipelineState>& pipeline) {
+            std::function<bool(NSString*, id<MTLComputePipelineState>&)> create = [&](NSString* name, id<MTLComputePipelineState>& pipeline) {
                 id<MTLFunction> function = [library newFunctionWithName:name];
                 if (function)
                     pipeline = [Device newComputePipelineStateWithFunction:function error:&detail];
@@ -1755,8 +1809,8 @@ struct MetalRayTracingRHI::Impl
     {
         if (!EnsureBidirectionalPipelines(result.Error))
             return false;
-        const auto emission = MetalEmission::PrepareEmitters(scene);
-        for (const auto& source : emission.Sources)
+        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
+        for (const PackedEmitter& source : emission.Sources)
             if (!(source.Flags & EmitterCastsShadows))
             {
                 result.Error = "Metal BDPT requires shadow casting on every emitter.";
@@ -1783,7 +1837,7 @@ struct MetalRayTracingRHI::Impl
                                      0,
                                      0,
                                      0};
-        auto dispatch = [&](id<MTLComputePipelineState> pipeline, uint32_t threads) {
+        std::function<bool(id<MTLComputePipelineState>, uint32_t)> dispatch = [&](id<MTLComputePipelineState> pipeline, uint32_t threads) {
             if (cancellation() || !ResetTraversalError(result.Error))
                 return false;
             @autoreleasepool
@@ -1853,7 +1907,7 @@ struct MetalRayTracingRHI::Impl
                 controls.PathCount = std::min(capacity, fullPixels - begin);
                 if (!dispatch(BidirectionalPairs, controls.PathCount))
                     return false;
-                const auto* rows = static_cast<const GroupStatistics*>(statistics.Handle.contents);
+                const GroupStatistics* rows = static_cast<const GroupStatistics*>(statistics.Handle.contents);
                 if (!rows)
                 {
                     result.Error = "Metal BDPT statistics are not CPU-visible.";
@@ -1926,7 +1980,7 @@ struct MetalRayTracingRHI::Impl
             ReleaseObject(library);
             if (!ready)
             {
-                for (auto pipeline : compiled)
+                for (id<MTLComputePipelineState> pipeline : compiled)
                     ReleaseObject(pipeline);
                 return false;
             }
@@ -1942,8 +1996,8 @@ struct MetalRayTracingRHI::Impl
     {
         if (!EnsureMetropolisPipelines(result.Error))
             return false;
-        const auto emission = MetalEmission::PrepareEmitters(scene);
-        for (const auto& source : emission.Sources)
+        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
+        for (const PackedEmitter& source : emission.Sources)
             if (!(source.Flags & EmitterCastsShadows))
             {
                 result.Error = "Metal MLT requires shadow casting on every emitter.";
@@ -1978,7 +2032,7 @@ struct MetalRayTracingRHI::Impl
                                     0,
                                     options.LargeStepProbability,
                                     options.MutationScale};
-        auto dispatch = [&](uint32_t stage, uint32_t threads, uint32_t counterRows = 0) {
+        std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t threads, uint32_t counterRows = 0) {
             if (cancellation() || !ResetTraversalError(result.Error))
                 return false;
             @autoreleasepool
@@ -2022,7 +2076,7 @@ struct MetalRayTracingRHI::Impl
                     return false;
             }
             const void* status = failures.Handle.contents;
-            const auto* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
+            const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
             if (!status || (counterRows && !counters))
             {
                 result.Error = "Metal MLT numerical status or counters are not CPU-visible.";
@@ -2044,7 +2098,7 @@ struct MetalRayTracingRHI::Impl
             }
             return true;
         };
-        if (!dispatch(MetalMlt::ClearStage, pixels))
+        if (!dispatch(MetalMlt::ClearStage, pixels, 0))
             return false;
         for (uint32_t first = 0; first < options.BootstrapSamples; first += MetalMlt::BootstrapBatch)
         {
@@ -2053,7 +2107,7 @@ struct MetalRayTracingRHI::Impl
             if (!dispatch(MetalMlt::BootstrapStage, controls.Count, controls.Count))
                 return false;
         }
-        if (!dispatch(MetalMlt::DistributionStage, 1) || !dispatch(MetalMlt::InitializeStage, chainCount))
+        if (!dispatch(MetalMlt::DistributionStage, 1, 0) || !dispatch(MetalMlt::InitializeStage, chainCount, 0))
             return false;
         // Crops replay the global chain schedule and keep only local splats.
         // A complete mutation pass, including untouched pixels, is one film sample.
@@ -2061,7 +2115,7 @@ struct MetalRayTracingRHI::Impl
         for (uint32_t sample = 0; sample < constants.TotalSamples; ++sample)
         {
             constants.SampleBegin = sample;
-            if (sample && !dispatch(MetalMlt::ClearStage, pixels))
+            if (sample && !dispatch(MetalMlt::ClearStage, pixels, 0))
                 return false;
             for (uint32_t first = 0; first < steps; first += MetalMlt::MutationBatch)
             {
@@ -2070,7 +2124,7 @@ struct MetalRayTracingRHI::Impl
                 if (!dispatch(MetalMlt::MutateStage, chainCount, chainCount))
                     return false;
             }
-            if (!dispatch(MetalMlt::CommitStage, pixels))
+            if (!dispatch(MetalMlt::CommitStage, pixels, 0))
                 return false;
         }
         return true;
@@ -2128,7 +2182,7 @@ struct MetalRayTracingRHI::Impl
             ReleaseObject(library);
             if (!complete)
             {
-                for (auto pipeline : compiled)
+                for (id<MTLComputePipelineState> pipeline : compiled)
                     ReleaseObject(pipeline);
                 return false;
             }
@@ -2143,8 +2197,8 @@ struct MetalRayTracingRHI::Impl
     {
         if (!EnsureProgressivePipelines(result.Error))
             return false;
-        const auto emission = MetalEmission::PrepareEmitters(scene);
-        for (const auto& source : emission.Sources)
+        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
+        for (const PackedEmitter& source : emission.Sources)
             if (!(source.Flags & EmitterCastsShadows))
             {
                 result.Error = "Metal PPM requires shadow casting on every emitter.";
@@ -2192,7 +2246,7 @@ struct MetalRayTracingRHI::Impl
             (options.Caustics ? CausticsEnabled : 0) | (options.Indirect ? IndirectEnabled : 0);
         controls.InitialRadiusScale = options.InitialRadiusScale;
         controls.Alpha = options.Alpha;
-        const auto dispatch = [&](uint32_t stage, uint32_t first, uint32_t count) {
+        const std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t first, uint32_t count) {
             if (cancellation() || !ResetTraversalError(result.Error))
                 return false;
             controls.First = first;
@@ -2237,7 +2291,7 @@ struct MetalRayTracingRHI::Impl
                     !CheckTraversalError(result.Error))
                     return false;
             }
-            const auto* failure = static_cast<const uint32_t*>(errors.Handle.contents);
+            const uint32_t* failure = static_cast<const uint32_t*>(errors.Handle.contents);
             if (!failure || *failure)
             {
                 result.Error = "Metal PPM kernel reported invalid configuration or numerical state.";
@@ -2246,7 +2300,7 @@ struct MetalRayTracingRHI::Impl
             if (stage == MetalPpm::CameraStage || stage == MetalPpm::EmitStage ||
                 stage == MetalPpm::GatherStage)
             {
-                const auto* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
+                const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
                 if (!counters)
                 {
                     result.Error = "Metal PPM statistics readback is unavailable.";
@@ -2262,7 +2316,7 @@ struct MetalRayTracingRHI::Impl
             }
             return true;
         };
-        const auto batch = [&](uint32_t stage, uint32_t total, uint32_t capacity) {
+        const std::function<bool(uint32_t, uint32_t, uint32_t)> batch = [&](uint32_t stage, uint32_t total, uint32_t capacity) {
             for (uint32_t first = 0; first < total; first += capacity)
                 if (!dispatch(stage, first, std::min(capacity, total - first)))
                     return false;
@@ -2343,7 +2397,7 @@ struct MetalRayTracingRHI::Impl
             ReleaseObject(library);
             if (!complete)
             {
-                for (auto pipeline : compiled)
+                for (id<MTLComputePipelineState> pipeline : compiled)
                     ReleaseObject(pipeline);
                 return false;
             }
@@ -2357,8 +2411,8 @@ struct MetalRayTracingRHI::Impl
     {
         if (!EnsurePhotonPipelines(result.Error))
             return false;
-        const auto emission = MetalEmission::PrepareEmitters(scene);
-        for (const auto& source : emission.Sources)
+        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
+        for (const PackedEmitter& source : emission.Sources)
             if (!(source.Flags & EmitterCastsShadows))
             {
                 result.Error = "Metal photon mapping requires shadow casting on every emitter.";
@@ -2400,7 +2454,7 @@ struct MetalRayTracingRHI::Impl
                                        options.RadiusScale,
                                        0,
                                        {}};
-        auto dispatch = [&](uint32_t stage, uint32_t threads, uint32_t counterRows = 0) {
+        std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t threads, uint32_t counterRows = 0) {
             if (cancellation() || !ResetTraversalError(result.Error))
                 return false;
             @autoreleasepool
@@ -2441,8 +2495,8 @@ struct MetalRayTracingRHI::Impl
                     !CheckTraversalError(result.Error))
                     return false;
             }
-            const auto* status = static_cast<const uint32_t*>(failure.Handle.contents);
-            const auto* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
+            const uint32_t* status = static_cast<const uint32_t*>(failure.Handle.contents);
+            const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
             if (!status || (counterRows && !counters))
             {
                 result.Error = "Metal photon readback is unavailable.";
@@ -2462,7 +2516,7 @@ struct MetalRayTracingRHI::Impl
             }
             return true;
         };
-        if (!dispatch(MetalPhoton::ClearStage, buckets))
+        if (!dispatch(MetalPhoton::ClearStage, buckets, 0))
             return false;
         for (uint32_t first = 0; first < options.PhotonPaths; first += MetalPhoton::TransportBatch)
         {
@@ -2475,7 +2529,7 @@ struct MetalRayTracingRHI::Impl
         {
             controls.First = first;
             controls.Count = std::min(MetalPhoton::IndexBatch, slotCount - first);
-            if (!dispatch(MetalPhoton::IndexStage, controls.Count))
+            if (!dispatch(MetalPhoton::IndexStage, controls.Count, 0))
                 return false;
         }
         // Camera tiles share the full-scene emission seed/budget and disk radius.
@@ -2545,22 +2599,22 @@ struct MetalRayTracingRHI::Impl
         using namespace MetalVcm;
         if (cancellation())
             return false;
-        const auto emission = MetalEmission::PrepareEmitters(scene);
+        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
         if (emission.Sources.size() > std::numeric_limits<uint32_t>::max() ||
             emission.Sources.size() > Device.maxBufferLength / sizeof(PackedEmitter))
         {
             result.Error = "Metal VCM source storage exceeds the device limit.";
             return false;
         }
-        for (const auto& source : emission.Sources)
+        for (const PackedEmitter& source : emission.Sources)
             if (!(source.Flags & EmitterCastsShadows))
             {
                 result.Error = "Metal VCM requires shadow casting on every emitter.";
                 return false;
             }
         FrameRequest request;
-        auto& c = request.Scene;
-        auto copyVector = [](float(&out)[3], Vec3 value) {
+        SceneControls& c = request.Scene;
+        void (*copyVector)(float (&)[3], Vec3) = [](float(&out)[3], Vec3 value) {
             out[0] = value.X;
             out[1] = value.Y;
             out[2] = value.Z;
@@ -2619,9 +2673,18 @@ struct MetalRayTracingRHI::Impl
                 return false;
             }
         }
-        auto buffer = [&](Storage slot) { return storage[uint32_t(slot)].Handle; };
-        auto* failure = static_cast<uint32_t*>(buffer(Storage::Errors).contents);
-        auto* pending = static_cast<uint32_t*>(buffer(Storage::Pending).contents);
+        struct BufferAccessor
+        {
+            std::array<Buffer, StorageCount>& Buffers;
+
+            id<MTLBuffer> operator()(Storage slot) const
+            {
+                return Buffers[uint32_t(slot)].Handle;
+            }
+        };
+        const BufferAccessor buffer{storage};
+        uint32_t* failure = static_cast<uint32_t*>(buffer(Storage::Errors).contents);
+        uint32_t* pending = static_cast<uint32_t*>(buffer(Storage::Pending).contents);
         *failure = *pending = 0;
         FrameCallbacks callbacks;
         callbacks.Cancelled = cancellation;
@@ -2687,9 +2750,9 @@ struct MetalRayTracingRHI::Impl
                     return false;
                 }
                 continuation = *pending;
-                const auto* counters =
+                const WalkStatistics* counters =
                     static_cast<const WalkStatistics*>(buffer(Storage::Statistics).contents);
-                auto counter = [](const uint32_t(&parts)[2]) {
+                uint64_t (*counter)(const uint32_t (&)[2]) = [](const uint32_t(&parts)[2]) {
                     return uint64_t(parts[0]) | (uint64_t(parts[1]) << 32);
                 };
                 for (uint32_t lane = 0; lane < dispatch.StatisticsRows; ++lane)
@@ -2702,7 +2765,7 @@ struct MetalRayTracingRHI::Impl
                 return true;
             }
         };
-        const auto* film = static_cast<const MetalVcm::FilmPixel*>(buffer(Storage::Film).contents);
+        const MetalVcm::FilmPixel* film = static_cast<const MetalVcm::FilmPixel*>(buffer(Storage::Film).contents);
         callbacks.Publish = [&](uint32_t completed, std::string& error) {
             for (uint32_t pixel = 0; pixel < plan.Frame.PixelCapacity; ++pixel)
             {
@@ -2720,7 +2783,7 @@ struct MetalRayTracingRHI::Impl
             return false;
         result.Film = LinearFilm(settings.Width, settings.Height);
         result.Output = Image(settings.Width, settings.Height);
-        auto& rgba = result.Output.GetPixelsRGBA8();
+        std::vector<uint8_t>& rgba = result.Output.GetPixelsRGBA8();
         constexpr size_t Channels = 4;
         constexpr uint8_t Opaque = 255;
         for (uint32_t pixel = 0; pixel < plan.Frame.PixelCapacity; ++pixel)
@@ -2907,13 +2970,13 @@ struct MetalRayTracingRHI::Impl
             previous.empty() ? sizeof(emptyColor) : previous.size() * sizeof(previous[0]),
             oldGuides.empty() ? sizeof(emptyGuide) : oldGuides.size() * sizeof(oldGuides[0])};
         const size_t outputBytes[] = {colorBytes, displayBytes, sizeof(uint32_t)};
-        for (auto bytes : inputBytes)
+        for (size_t bytes : inputBytes)
             if (bytes > Device.maxBufferLength)
             {
                 error = "Metal temporal input exceeds buffer limit";
                 return false;
             }
-        for (auto bytes : outputBytes)
+        for (size_t bytes : outputBytes)
             if (bytes > Device.maxBufferLength)
             {
                 error = "Metal temporal output exceeds buffer limit";
@@ -3020,7 +3083,7 @@ struct MetalRayTracingRHI::Impl
             ReleaseObject(library);
             if (!success)
             {
-                for (auto pipeline : compiled)
+                for (id<MTLComputePipelineState> pipeline : compiled)
                     ReleaseObject(pipeline);
                 error = ErrorDescription(detail, "Metal geometry guide pipeline creation failed");
                 return false;
@@ -3177,7 +3240,11 @@ struct MetalRayTracingRHI::Impl
                 id<MTLLibrary> library = [Device newLibraryWithSource:
                     [NSString stringWithUTF8String:Detail::MetalAdaptiveDenoiseSource] options:options error:&detail];
                 ReleaseObject(options);
-                if (library == nil) { error = ErrorDescription(detail, "Metal adaptive allocation compilation failed."); return false; }
+                if (library == nil)
+                {
+                    error = ErrorDescription(detail, "Metal adaptive allocation compilation failed.");
+                    return false;
+                }
                 id<MTLFunction> function = [library newFunctionWithName:@"ArvoAdaptiveDenoise"];
                 id<MTLComputePipelineState> pipeline = function == nil ? nil :
                     [Device newComputePipelineStateWithFunction:function error:&detail];
@@ -3189,24 +3256,37 @@ struct MetalRayTracingRHI::Impl
                 }
                 AdaptiveDenoisePipeline = pipeline;
             }
-            else { error = "Metal adaptive allocation requires macOS 11 or later."; return false; }
+            else
+            {
+                error = "Metal adaptive allocation requires macOS 11 or later.";
+                return false;
+            }
         }
         const size_t inputBytes = input.size() * sizeof(input.front()), bytes = input.size() * sizeof(uint32_t);
         if (std::max(inputBytes, bytes) > Device.maxBufferLength)
-        { error = "Metal adaptive allocation exceeds the device buffer limit."; return false; }
+        {
+            error = "Metal adaptive allocation exceeds the device buffer limit.";
+            return false;
+        }
         Buffer raw, counts;
         if (!CreateVectorBuffer(raw, input, "Arvo Metal allocation pilots", error) ||
-            !CreateBuffer(counts, bytes, nullptr, "Arvo Metal production budgets", error)) return false;
-        const auto pixels = uint32_t(input.size());
+            !CreateBuffer(counts, bytes, nullptr, "Arvo Metal production budgets", error))
+            return false;
+        const uint32_t pixels = uint32_t(input.size());
         for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
         {
-            if (cancellation()) return false;
+            if (cancellation())
+                return false;
             controls.Count = std::min(Batch, pixels - controls.Begin);
             @autoreleasepool
             {
                 id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (command == nil || encoder == nil) { error = "Metal allocation command creation failed."; return false; }
+                if (command == nil || encoder == nil)
+                {
+                    error = "Metal allocation command creation failed.";
+                    return false;
+                }
                 [encoder setComputePipelineState:AdaptiveDenoisePipeline];
                 [encoder setBuffer:raw.Handle offset:0 atIndex:0];
                 [encoder setBuffer:counts.Handle offset:0 atIndex:1];
@@ -3214,12 +3294,18 @@ struct MetalRayTracingRHI::Impl
                 [encoder dispatchThreadgroups:MTLSizeMake((controls.Count + Threads - 1) / Threads, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(Threads, 1, 1)];
                 [encoder endEncoding];
-                if (!CommitAndWait(command, "Metal adaptive allocation", cancellation, error)) return false;
+                if (!CommitAndWait(command, "Metal adaptive allocation", cancellation, error))
+                    return false;
             }
         }
-        if (cancellation()) return false;
-        const auto* data = static_cast<const uint32_t*>(counts.Handle.contents);
-        if (!data) { error = "Metal production budgets are not CPU-visible."; return false; }
+        if (cancellation())
+            return false;
+        const uint32_t* data = static_cast<const uint32_t*>(counts.Handle.contents);
+        if (!data)
+        {
+            error = "Metal production budgets are not CPU-visible.";
+            return false;
+        }
         result.assign(data, data + pixels);
         return true;
     }
@@ -3229,10 +3315,15 @@ struct MetalRayTracingRHI::Impl
                                             const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const
     {
         return Detail::CaptureGeometryGuides(
-            scene, camera, settings, spatialAlbedo, stopped, [&](const auto &controls, auto &rays, auto &error)
-            { return GeometryGuideStage(controls, {}, {}, stopped, rays, error); }, [&](const auto &rays)
+            scene, camera, settings, spatialAlbedo, stopped,
+            [&](const GeometryGuideData::Controls& controls, std::vector<GeometryGuideData::EncodedRay>& rays,
+                std::string& error)
+            { return GeometryGuideStage(controls, {}, {}, stopped, rays, error); },
+            [&](const std::vector<Ray>& rays)
             { return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped); },
-            [&](const auto &controls, const auto &rays, const auto &hits, auto &guides, auto &error)
+            [&](const GeometryGuideData::Controls& controls,
+                const std::vector<GeometryGuideData::EncodedRay>& rays,
+                const std::vector<RayQueryHit>& hits, std::vector<GeometryGuide>& guides, std::string& error)
             { return GeometryGuideStage(controls, rays, hits, stopped, guides, error); });
     }
 
@@ -3255,7 +3346,7 @@ struct MetalRayTracingRHI::Impl
         }
         std::vector<Data::Pixel> input;
         input.reserve(film.Pixels.size());
-        for (const auto& pixel : film.Pixels)
+        for (const FilmPixel& pixel : film.Pixels)
         {
             if (cancellation())
                 return false;
@@ -3277,7 +3368,7 @@ struct MetalRayTracingRHI::Impl
             return false;
         }
         std::memset(failures.Handle.contents, 0, sizeof(uint32_t));
-        const auto& options = settings.Reconstruction;
+        const ReconstructionOptions& options = settings.Reconstruction;
         Data::Controls controls{film.Width,
                                 film.Height,
                                 0,
@@ -3333,8 +3424,8 @@ struct MetalRayTracingRHI::Impl
             }
             std::swap(previous, next);
         }
-        const auto* colors = static_cast<const Vec4*>(previous.Handle.contents);
-        const auto* rgba = static_cast<const uint8_t*>(display.Handle.contents);
+        const Vec4* colors = static_cast<const Vec4*>(previous.Handle.contents);
+        const uint8_t* rgba = static_cast<const uint8_t*>(display.Handle.contents);
         if (!colors || !rgba)
         {
             error = "Metal reconstructed image is not CPU-visible.";
@@ -3417,14 +3508,14 @@ struct MetalRayTracingRHI::Impl
         namespace G = MetalPointGi;
         if (!ValidatePointGiOptions(options, result.Error))
             return false;
-        const auto emission = MetalEmission::PrepareEmitters(scene);
+        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
         constexpr size_t UniformSourceLimit = size_t(1) << 24;
         if (emission.Sources.size() > UniformSourceLimit)
         {
             result.Error = "Metal Point GI emitter count exceeds the uniform sampler's exact range.";
             return false;
         }
-        for (const auto& source : emission.Sources)
+        for (const PackedEmitter& source : emission.Sources)
             if (!(source.Flags & EmitterCastsShadows))
             {
                 result.Error = "Metal Point GI requires shadow casting on every emitter.";
@@ -3465,7 +3556,7 @@ struct MetalRayTracingRHI::Impl
                              options.Seed ^ constants.SamplingSeed,
                              options.DirectSamples,
                              options.GatherSamples};
-        const auto dispatch = [&](uint32_t stage, uint32_t first, uint32_t count) {
+        const std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t first, uint32_t count) {
             if (cancellation() || !ResetTraversalError(result.Error))
                 return false;
             controls.Begin = first;
@@ -3512,7 +3603,7 @@ struct MetalRayTracingRHI::Impl
                     !CheckTraversalError(result.Error))
                     return false;
             }
-            const auto* failure = static_cast<const uint32_t*>(errors.Handle.contents);
+            const uint32_t* failure = static_cast<const uint32_t*>(errors.Handle.contents);
             if (!failure || *failure)
             {
                 result.Error =
@@ -3521,7 +3612,7 @@ struct MetalRayTracingRHI::Impl
             }
             if (stage != G::Initialize)
             {
-                const auto* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
+                const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
                 if (!counters)
                 {
                     result.Error = "Metal Point GI statistics are not CPU-visible.";
@@ -3537,13 +3628,13 @@ struct MetalRayTracingRHI::Impl
             }
             return true;
         };
-        const auto population = [&](uint32_t stage, uint32_t count) {
+        const std::function<bool(uint32_t, uint32_t)> population = [&](uint32_t stage, uint32_t count) {
             for (uint32_t first = 0; first < count; first += G::WorkBatch)
                 if (!dispatch(stage, first, std::min(G::WorkBatch, count - first)))
                     return false;
             return true;
         };
-        const auto samples = [&](uint32_t stage, uint32_t count, uint32_t budget) {
+        const std::function<bool(uint32_t, uint32_t, uint32_t)> samples = [&](uint32_t stage, uint32_t count, uint32_t budget) {
             for (controls.FirstSample = 0; controls.FirstSample < budget;
                  controls.FirstSample += G::SampleBatch)
             {
@@ -3579,7 +3670,8 @@ struct MetalRayTracingRHI::Impl
             return result;
         }
         if (!Detail::ValidateMaterialTransport(scene, BackendType::Metal,
-                settings.Integrator, result.Error)) return result;
+                settings.Integrator, result.Error))
+            return result;
         const bool bidirectional = settings.Integrator == Algorithm::BidirectionalPathTracing;
         const bool metropolis = settings.Integrator == Algorithm::MetropolisLightTransport;
         const bool photon = settings.Integrator == Algorithm::PhotonMapping;
@@ -3606,7 +3698,7 @@ struct MetalRayTracingRHI::Impl
         if (metropolis && (settings.Adaptive.Enabled || settings.MaxReflectionBounces > MetalMlt::MaximumReflections ||
             !settings.ShadowsEnabled || settings.ShadowStrength != 1))
             return Detail::MakeFailedResult("Metal MLT requires fixed samples, at most 32 reflections and full physical visibility.");
-        const auto buildBegin = std::chrono::steady_clock::now();
+        const std::chrono::steady_clock::time_point buildBegin = std::chrono::steady_clock::now();
         if (!EnsureScene(scene, owner, {settings.Acceleration, settings.BvhPolicy}, cancellation,
                          result.Error,
                          settings.Radiometry == RadiometryMode::Spectral ? &settings.Medium : nullptr))
@@ -3617,7 +3709,7 @@ struct MetalRayTracingRHI::Impl
             }
             return result;
         }
-        const auto buildEnd = std::chrono::steady_clock::now();
+        const std::chrono::steady_clock::time_point buildEnd = std::chrono::steady_clock::now();
         if (cancellation())
         {
             return Detail::MakeCancelledResult();
@@ -3670,7 +3762,7 @@ struct MetalRayTracingRHI::Impl
             std::tan(camera.VerticalFieldOfViewDegrees * Pi / 360.0f);
         constants.HalfWidth = constants.HalfHeight
             * static_cast<float>(FullImageWidth(settings))
-            / static_cast<float>(FullImageHeight(settings));
+            / static_cast<float>(FullImageHeight(settings)) * camera.PixelAspectRatio;
         constants.MaterialCount = MaterialCount;
         constants.LightCount = LightCount;
         constants.BackgroundTop = ToVec3(scene.BackgroundTop);
@@ -3688,14 +3780,19 @@ struct MetalRayTracingRHI::Impl
         constants.TextureCount = TextureCount;
         constants.TextureTexelCount = TextureTexelCount;
 
-        const auto renderBegin = std::chrono::steady_clock::now();
+        const std::chrono::steady_clock::time_point renderBegin = std::chrono::steady_clock::now();
         if (vcm)
         {
             bool success = RenderVcm(scene, constants, settings, cancellation, result);
             result.Statistics.BuildMilliseconds = std::chrono::duration<double, std::milli>(buildEnd - buildBegin).count();
             result.Statistics.RenderMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - renderBegin).count();
             result.Status = cancellation() ? RenderStatus::Cancelled : success ? RenderStatus::Completed : RenderStatus::Failed;
-            if (!success) { result.Film = {}; result.Output = {}; result.Statistics.CompletedPixels = 0; }
+            if (!success)
+            {
+                result.Film = {};
+                result.Output = {};
+                result.Statistics.CompletedPixels = 0;
+            }
             return result;
         }
         constexpr std::uint32_t PilotPhase = 1u;
@@ -3706,27 +3803,32 @@ struct MetalRayTracingRHI::Impl
                         size_t(pixelCount) * sizeof(uint32_t));
         if (bidirectional && !RenderBidirectional(scene, constants, cancellation, result))
         {
-            if (cancellation()) result.Status = RenderStatus::Cancelled;
+            if (cancellation())
+                result.Status = RenderStatus::Cancelled;
             return result;
         }
         if (metropolis && !RenderMetropolis(scene, constants, settings.Metropolis, cancellation, result))
         {
-            if (cancellation()) result.Status = RenderStatus::Cancelled;
+            if (cancellation())
+                result.Status = RenderStatus::Cancelled;
             return result;
         }
         if (photon && !RenderPhotons(scene, constants, settings.Photons, cancellation, result))
         {
-            if (cancellation()) result.Status = RenderStatus::Cancelled;
+            if (cancellation())
+                result.Status = RenderStatus::Cancelled;
             return result;
         }
         if (progressive && !RenderProgressivePhotons(scene, constants, settings.ProgressivePhotons, cancellation, result))
         {
-            if (cancellation()) result.Status = RenderStatus::Cancelled;
+            if (cancellation())
+                result.Status = RenderStatus::Cancelled;
             return result;
         }
         if (pointGi && !RenderPointGi(scene, constants, settings.PointGi, cancellation, result))
         {
-            if (cancellation()) result.Status = RenderStatus::Cancelled;
+            if (cancellation())
+                result.Status = RenderStatus::Cancelled;
             return result;
         }
         for (std::uint32_t phase = 0u; !bidirectional && !metropolis && !photon && !progressive && !pointGi && phase < phaseCount; ++phase)
@@ -3773,7 +3875,8 @@ struct MetalRayTracingRHI::Impl
                     }
                     result.Statistics.PrimaryRays += statistics.PrimaryRays.Value();
                     passPrimaryRays += statistics.PrimaryRays.Value();
-                    if (pilot) result.Statistics.PilotRays += statistics.PrimaryRays.Value();
+                    if (pilot)
+                        result.Statistics.PilotRays += statistics.PrimaryRays.Value();
                     result.Statistics.ShadowRays += statistics.ShadowRays.Value();
                     result.Statistics.ReflectionRays +=
                         statistics.ReflectionRays.Value();
@@ -3781,7 +3884,8 @@ struct MetalRayTracingRHI::Impl
                         statistics.PrimitiveTests.Value();
                 }
                 // Fixed targets cannot become active again after an empty pass.
-                if (!pilot && passPrimaryRays == 0) break;
+                if (!pilot && passPrimaryRays == 0)
+                    break;
             }
         }
 
@@ -3799,10 +3903,10 @@ struct MetalRayTracingRHI::Impl
         }
 
         const void* output = Output.Handle.contents;
-        const auto* completedSamples =
+        const std::uint32_t* completedSamples =
             static_cast<const std::uint32_t*>(SampleCounts.Handle.contents);
-        const auto* filmMoments = static_cast<const Vec4*>(Accumulation.Handle.contents);
-        const auto* sampleTargets = static_cast<const std::uint32_t*>(SampleTargets.Handle.contents);
+        const Vec4* filmMoments = static_cast<const Vec4*>(Accumulation.Handle.contents);
+        const std::uint32_t* sampleTargets = static_cast<const std::uint32_t*>(SampleTargets.Handle.contents);
         if (output == nullptr || completedSamples == nullptr || filmMoments == nullptr || sampleTargets == nullptr)
         {
             result.Error = "Metal frame readback buffers are not CPU-visible.";
@@ -3842,7 +3946,7 @@ struct MetalRayTracingRHI::Impl
             result.Film.Pixels[pixel] = {Float3(value.X, value.Y, value.Z), value.W, completedSamples[pixel]};
             ++result.Statistics.CompletedPixels;
         }
-        const auto renderEnd = std::chrono::steady_clock::now();
+        const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
         result.Statistics.BuildMilliseconds =
             std::chrono::duration<double, std::milli>(
                 buildEnd - buildBegin).count();
@@ -3950,12 +4054,14 @@ RayQueryResult MetalRayTracingRHI::QueryRays(const Scene& scene, const std::vect
 {
     RayQueryResult result;
     // Use the same queue as renders so packed scene and GPU resources are serial.
-    auto job = m_Impl->MetalQueue.Submit([&](const CancellationToken& queued)
+    RenderJob job = m_Impl->MetalQueue.Submit([&](const CancellationToken& queued)
     {
-        const auto probe = Detail::CombineCancellation(queued, cancellation);
-        if (probe()) return Detail::MakeCancelledResult();
-        const auto availability = m_Impl->GetAvailability();
-        if (!availability.Available) return Detail::MakeFailedResult("Metal is unavailable: " + availability.Error);
+        const Detail::CancellationProbe probe = Detail::CombineCancellation(queued, cancellation);
+        if (probe())
+            return Detail::MakeCancelledResult();
+        const Impl::AvailabilitySnapshot availability = m_Impl->GetAvailability();
+        if (!availability.Available)
+            return Detail::MakeFailedResult("Metal is unavailable: " + availability.Error);
         @autoreleasepool
         {
             result = m_Impl->QueryNative(scene, rays, acceleration, probe);
@@ -3965,7 +4071,7 @@ RayQueryResult MetalRayTracingRHI::QueryRays(const Scene& scene, const std::vect
             return completion;
         }
     });
-    const auto completion = job.GetResult();
+    const RenderResult completion = job.GetResult();
     result.Status = completion.Status;
     result.Error = completion.Error;
     return result;
@@ -3976,20 +4082,22 @@ MicropolygonResult MetalRayTracingRHI::PrepareMicropolygons(const Scene& scene, 
                                                             const CancellationToken& cancellation) const
 {
     MicropolygonResult result;
-    const auto task =
+    const RenderResult task =
         m_Impl->MetalQueue
             .Submit([&](const CancellationToken& queued) {
-                const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                const Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                 if (stopped())
                     return Detail::MakeCancelledResult();
-                const auto availability = m_Impl->GetAvailability();
+                const Impl::AvailabilitySnapshot availability = m_Impl->GetAvailability();
                 if (!availability.Available)
                     return Detail::MakeFailedResult("Metal is unavailable: " + availability.Error);
                 @autoreleasepool
                 {
                     result = Detail::PrepareMicropolygons(scene, camera, settings, stopped,
-                                                          [&](const auto& controls, const auto& patches,
-                                                              const auto& ranges, auto& words, auto& error) {
+                                                          [&](const MicropolygonData::Controls& controls,
+                                                              const std::vector<MicropolygonData::Patch>& patches,
+                                                              const std::vector<MicropolygonData::Range>& ranges,
+                                                              std::vector<uint32_t>& words, std::string& error) {
                                                               return m_Impl->MicropolygonPassNative(
                                                                   controls, patches, ranges, words, stopped,
                                                                   error);
@@ -4012,22 +4120,23 @@ TemporalResult MetalRayTracingRHI::ReconstructTemporal(const TemporalFrame& fram
                                                        const CancellationToken& cancellation) const
 {
     TemporalResult result;
-    const auto task =
+    const RenderResult task =
         m_Impl->MetalQueue
             .Submit([&](const CancellationToken& queued) {
-                const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                const Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                 if (stopped())
                     return Detail::MakeCancelledResult();
-                const auto availability = m_Impl->GetAvailability();
+                const Impl::AvailabilitySnapshot availability = m_Impl->GetAvailability();
                 if (!availability.Available)
                     return Detail::MakeFailedResult("Metal is unavailable: " + availability.Error);
                 @autoreleasepool
                 {
                     result = Detail::ReconstructTemporal(
                         BackendType::Metal, frame, history, options, stopped,
-                        [&](const auto& controls, const auto& current, const auto& guides,
-                            const auto& previous, const auto& oldGuides, auto& output, auto& display,
-                            auto& error) {
+                        [&](const TemporalData::Controls& controls, const std::vector<TemporalPixel>& current,
+                            const std::vector<GeometryGuide>& guides, const std::vector<TemporalPixel>& previous,
+                            const std::vector<GeometryGuide>& oldGuides, std::vector<TemporalPixel>& output,
+                            Image& display, std::string& error) {
                             return m_Impl->ReconstructTemporalNative(controls, current, guides, previous,
                                                                      oldGuides, stopped, output, display,
                                                                      error);
@@ -4057,21 +4166,21 @@ GeometryGuideResult MetalRayTracingRHI::CaptureGeometryGuides(const Scene& scene
     GeometryGuideResult result;
     if (settings.Micropolygons.Enabled)
     {
-        auto diced = PrepareMicropolygons(scene, camera, settings, cancellation);
+        MicropolygonResult diced = PrepareMicropolygons(scene, camera, settings, cancellation);
         if (diced.Status != RenderStatus::Completed)
             return {diced.Status, {}, diced.Error};
-        auto prepared = settings;
+        RenderSettings prepared = settings;
         prepared.Micropolygons.Enabled = false;
         prepared.DicingPlan.reset();
         return CaptureGeometryGuides(*diced.Geometry, camera, prepared, cancellation);
     }
-    const auto task =
+    const RenderResult task =
         m_Impl->MetalQueue
             .Submit([&](const CancellationToken& queued) {
-                const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                const Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                 if (stopped())
                     return Detail::MakeCancelledResult();
-                const auto availability = m_Impl->GetAvailability();
+                const Impl::AvailabilitySnapshot availability = m_Impl->GetAvailability();
                 if (!availability.Available)
                     return Detail::MakeFailedResult("Metal is unavailable: " + availability.Error);
                 @autoreleasepool

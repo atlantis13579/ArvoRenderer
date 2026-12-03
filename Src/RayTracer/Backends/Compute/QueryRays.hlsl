@@ -15,10 +15,10 @@ struct QueryHit
 StructuredBuffer<RayData> QueryInputs : register(t8);
 RWStructuredBuffer<QueryHit> QueryOutputs : register(u5);
 
-[numthreads(256, 1, 1)]
-void QueryRaysKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
+[numthreads(256, 1, 1)] void QueryRaysKernel(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    if (dispatchThreadId.x >= PixelCount) return;
+    if (dispatchThreadId.x >= PixelCount)
+        return;
     const uint index = PixelBegin + dispatchThreadId.x;
     const RayData ray = QueryInputs[index];
     HitData hit = (HitData)0;

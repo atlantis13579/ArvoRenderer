@@ -1,3 +1,4 @@
+float4 SurfaceDataTexture(SurfaceTextureView scene, uint index, float2 uv);
 // World-space Metal BSDF adapter. Geometric sidedness determines the adjacent
 // media and ray offset; the shading frame determines the sampled lobe.
 // A clipped shading-normal event keeps its null probability, without resampling.
@@ -23,11 +24,17 @@ struct SurfaceSample
     float Pdf, ReversePdf, RelativeIndex;
     uint Event;
 };
-SurfaceBsdf MakeSurfaceBsdf(PackedMaterial material, HitData hit, float3 view, float3 color, uint flags,
+SurfaceBsdf MakeSurfaceBsdf(SurfaceTextureView scene, PackedMaterial material, HitData hit, float3 view, float3 color, uint flags,
                            uint mode = TransportRadiance)
 {
     SurfaceBsdf surface;
     surface.Material = material;
+    if (hit.HasTexCoord && material.RoughnessTextureIndex < scene.TextureCount)
+    {
+        const float value = SurfaceDataTexture(scene, material.RoughnessTextureIndex, hit.TexCoord).x;
+        const float slope = material.Optical.x * clamp(value, 0.0f, 1.0f);
+        surface.Material.Optical.x = slope > 0 ? max(0.001f, slope) : 0;
+    }
     surface.GeometricNormal = hit.FrontFace != 0u ? hit.GeometricNormal : -hit.GeometricNormal;
     surface.Normal = hit.Normal;
     view = normalize(view);
@@ -54,7 +61,8 @@ float3 SurfaceWorld(SurfaceBsdf surface, float3 direction)
 }
 bool SurfaceDelta(SurfaceBsdf surface)
 {
-    if (surface.Material.Model == MaterialConductor) return surface.Material.Optical.x == 0;
+    if (surface.Material.Model == MaterialConductor)
+        return surface.Material.Optical.x == 0;
     return surface.Material.Model == MaterialDielectric &&
         (surface.Material.Optical.x == 0 || surface.IncidentIndex == surface.TransmittedIndex);
 }
@@ -82,14 +90,16 @@ float SurfaceAdjointCorrection(SurfaceBsdf surface, float3 incoming)
     // Keep energy correction separate from the forward/reverse sampling laws.
     // The local dielectric supplies eta scaling; this factor supplies only the
     // shading/geometric cosine ratio. Delta samples retain probability masses.
-    if (surface.Mode == TransportRadiance) return 1;
+    if (surface.Mode == TransportRadiance)
+        return 1;
     const float denominator = surface.ViewGeometryCosine * abs(dot(surface.Normal, incoming));
     return denominator > 0 ? abs(surface.View.z * dot(surface.GeometricNormal, incoming)) / denominator : 0;
 }
 SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 incoming)
 {
     const float3 local = SurfaceLocal(surface, incoming);
-    if (surface.View.z <= 0 || !SurfaceDirectionValid(surface, incoming, local.z)) return {};
+    if (surface.View.z <= 0 || !SurfaceDirectionValid(surface, incoming, local.z))
+        return {};
     const float2 alpha = float2(surface.Material.Optical.x);
     if (surface.Material.Model == MaterialDiffuse)
     {
@@ -97,7 +107,8 @@ SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 incoming)
         return {surface.Reflectance * (evaluated.Value * SurfaceAdjointCorrection(surface, incoming)),
                 evaluated.Pdf, evaluated.ReversePdf};
     }
-    if (SurfaceDelta(surface)) return {};
+    if (SurfaceDelta(surface))
+        return {};
     if (surface.Material.Model == MaterialConductor && local.z > 0)
     {
         const float3 fresnel = SurfaceMetalFresnel(surface, dot(surface.View, normalize(surface.View + local)));
@@ -118,7 +129,8 @@ SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 incoming)
 }
 SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVariate)
 {
-    if (surface.View.z <= 0) return {};
+    if (surface.View.z <= 0)
+        return {};
     const float2 alpha = float2(surface.Material.Optical.x);
     const bool uniformProposal = !surface.Importance && !SurfaceDelta(surface) && surface.Material.Model != MaterialDiffuse;
     BsdfSample event{};
@@ -136,7 +148,8 @@ SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVari
         const float cosine = glass ? 1 - 2 * variates.x : 1 - variates.x;
         // Resolve the exact local horizon before world-frame roundoff; its
         // inverse shading cosine is undefined in adjoint transport.
-        if (cosine == 0) return {};
+        if (cosine == 0)
+            return {};
         const float radial = sqrt(max(0.0f, 1 - cosine * cosine));
         const float azimuth = 2 * Pi * variates.y;
         event.Direction = float3(radial * cos(azimuth), radial * sin(azimuth), cosine);
@@ -170,9 +183,11 @@ SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVari
         // half-vector from world directions can cancel the refractive difference.
         value = float3(event.Value);
     }
-    if (event.Event == 0u || event.Pdf <= 0) return {};
+    if (event.Event == 0u || event.Pdf <= 0)
+        return {};
     const float3 world = SurfaceWorld(surface, event.Direction);
-    if (!SurfaceDirectionValid(surface, world, event.Direction.z)) return {};
+    if (!SurfaceDirectionValid(surface, world, event.Direction.z))
+        return {};
     const float correction = uniformProposal ? 1 : SurfaceAdjointCorrection(surface, world);
     return {world, value * (abs(event.Direction.z) / event.Pdf * correction),
             event.Pdf, event.ReversePdf, event.RelativeIndex, event.Event};

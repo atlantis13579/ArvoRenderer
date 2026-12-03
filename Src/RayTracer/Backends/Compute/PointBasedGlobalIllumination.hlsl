@@ -30,6 +30,7 @@ static const uint GiNumericalError = 1, GiIndexError = 2, GiConfigurationError =
 #include "Types.hlsl"
 #include "MaterialTypes.hlsl"
 #include "EmitterData.hlsl"
+#include "EmitterTextures.hlsl"
 struct GiSurface
 {
     float3 Position; uint Material;
@@ -46,7 +47,7 @@ struct GiBounds
     double3 Maximum; uint Escape, Padding;
 };
 struct GiRadiance { double3 Front, Back; };
-struct GiTexture { uint Offset, Width, Height, Reserved; };
+struct GiTexture { uint OffsetTexels, Width, Height, Format; };
 struct GiStatistics { uint2 Primary, Shadow, Reflection, Tests; };
 ByteAddressBuffer Nodes : register(t0);
 StructuredBuffer<uint> PrimitiveRefs : register(t1);
@@ -107,7 +108,11 @@ float Random01(uint seed)
     static const float MantissaRange = 16777216.0f;
     return float(Hash(seed) & MantissaMask) / MantissaRange;
 }
-void IncrementCounter(inout uint2 value) { if (++value.x == 0) ++value.y; }
+void IncrementCounter(inout uint2 value)
+{
+    if (++value.x == 0)
+        ++value.y;
+}
 #include "Sequence.hlsl"
 #include "Bounds.hlsl"
 #include "Triangle.hlsl"
@@ -138,45 +143,46 @@ bool GiConfiguration(uint population, uint samples)
         GiCount <= GiWorkBatch && GiBegin <= population && GiCount <= population - GiBegin &&
         GiSamples > 0 && GiSamples <= GiSampleBatch && GiFirstSample < samples &&
         GiSamples <= samples - GiFirstSample && GiSourceCount <= MaximumUniformEmitterCount;
-    if (!valid) GiFail(GiConfigurationError);
+    if (!valid)
+        GiFail(GiConfigurationError);
     return valid;
 }
 float3 GiSky(float3 direction)
 {
-    return lerp(BackgroundBottom, BackgroundTop, saturate((direction.y + 1) / 2));
-}
-float GiDecode(uint byte)
-{
-    static const float ByteMaximum = 255, SrgbThreshold = 0.04045f, SrgbDivisor = 12.92f;
-    static const float SrgbOffset = 0.055f, SrgbScale = 1.055f, SrgbPower = 2.4f;
-    float value = float(byte) / ByteMaximum;
-    return value <= SrgbThreshold ? value / SrgbDivisor : pow((value + SrgbOffset) / SrgbScale, SrgbPower);
+    return EnvironmentRadiance(BackgroundBottom, BackgroundTop, direction);
 }
 float3 GiTexel(GiTexture texture, int2 position)
 {
     int2 size = int2(texture.Width, texture.Height);
     uint2 wrapped = uint2((position % size + size) % size);
-    uint pixel = TextureTexels[texture.Offset + wrapped.y * texture.Width + wrapped.x];
-    static const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(GiDecode(pixel & ByteMask), GiDecode((pixel >> GreenShift) & ByteMask),
-                  GiDecode((pixel >> BlueShift) & ByteMask));
+    return TextureReadReflectance(TextureTexels, texture.OffsetTexels +
+        (wrapped.y * texture.Width + wrapped.x) * TextureWordStride(texture.Format), texture.Format);
 }
 double3 GiReflectance(GiSurface surface)
 {
-    if (surface.Material >= MaterialCount) { GiFail(GiIndexError); return 0; }
+    if (surface.Material >= MaterialCount)
+    {
+        GiFail(GiIndexError);
+        return 0;
+    }
     PackedMaterial material = Materials[surface.Material];
-    if (material.SampledEmitter != 0) return 0;
-    if (material.Optical.w > 0 && material.Model == MaterialDielectric) return 0;
+    if (material.SampledEmitter != 0)
+        return 0;
+    if (material.Optical.w > 0 && material.Model == MaterialDielectric)
+        return 0;
     if (material.Model != MaterialDiffuse &&
         (material.Model != MaterialLegacy || material.AlbedoReflectivity.w != 0 || any(material.Specular.xyz != 0)))
-    { GiFail(GiConfigurationError); return 0; }
+    {
+        GiFail(GiConfigurationError);
+        return 0;
+    }
     float3 color = surface.Color;
     uint textureIndex = material.DiffuseTextureIndex;
     if (surface.HasTexCoord != 0 && textureIndex < TextureCount && all(isfinite(surface.TexCoord)))
     {
         GiTexture texture = Textures[textureIndex];
-        if (texture.Width > 0 && texture.Height > 0 && texture.Offset <= TextureTexelCount &&
-            texture.Height <= (TextureTexelCount - texture.Offset) / texture.Width)
+        if (texture.Width > 0 && texture.Height > 0 && texture.OffsetTexels <= TextureTexelCount &&
+            texture.Height <= ((TextureTexelCount - texture.OffsetTexels) / TextureWordStride(texture.Format)) / texture.Width)
         {
             float2 coordinate = frac(float2(surface.TexCoord.x, 1 - surface.TexCoord.y)) *
                                 float2(texture.Width, texture.Height) - 0.5f;
@@ -187,7 +193,11 @@ double3 GiReflectance(GiSurface surface)
         }
     }
     double3 reflectance = double3(material.AlbedoReflectivity.xyz) * double3(color);
-    if (!GiFinite(reflectance)) { GiFail(GiNumericalError); return 0; }
+    if (!GiFinite(reflectance))
+    {
+        GiFail(GiNumericalError);
+        return 0;
+    }
     return clamp(reflectance, 0.0L, 1.0L);
 }
 RayData GiRay(GiSurface surface, bool front, float3 direction)
@@ -203,17 +213,22 @@ uint GiRectangle(RayData ray, double maximum, out bool front, out double distanc
     [loop] for (uint i = 0; i < GiSourceCount; ++i)
     {
         PackedEmitter source = Emitters[i];
-        if (source.Kind != PackedEmitterRectangle) continue;
+        if (source.Kind != PackedEmitterRectangle)
+            continue;
         IncrementCounter(tests);
         double denominator = GiDot(double3(source.Direction), double3(ray.Direction));
-        if (denominator == 0) continue;
+        if (denominator == 0)
+            continue;
         double candidate = GiDot(double3(source.Origin) - double3(ray.Origin), double3(source.Direction)) / denominator;
-        if (candidate < ray.MinimumDistance || candidate > distance || candidate > ray.MaximumDistance) continue;
+        if (candidate < ray.MinimumDistance || candidate > distance || candidate > ray.MaximumDistance)
+            continue;
         double3 offset = double3(ray.Origin) + double3(ray.Direction) * candidate - double3(source.Origin);
         LightEmissionFrame basis = EmissionFrame(normalize(source.Direction));
         if (abs(GiDot(offset, double3(basis.Tangent))) > double(source.Width) / 2 ||
-            abs(GiDot(offset, double3(basis.Bitangent))) > double(source.Height) / 2) continue;
-        if (candidate == distance && nearest != GiInvalid) continue;
+            abs(GiDot(offset, double3(basis.Bitangent))) > double(source.Height) / 2)
+            continue;
+        if (candidate == distance && nearest != GiInvalid)
+            continue;
         nearest = i; distance = candidate; front = denominator < 0;
     }
     return nearest;
@@ -225,12 +240,16 @@ bool GiBox(GiBounds box, RayData ray, double closest)
     {
         double origin = ray.Origin[axis], direction = ray.Direction[axis];
         if (direction == 0)
-        { if (origin < box.Minimum[axis] || origin > box.Maximum[axis]) return false; }
+        {
+            if (origin < box.Minimum[axis] || origin > box.Maximum[axis])
+                return false;
+        }
         else
         {
             double a = (box.Minimum[axis] - origin) / direction, b = (box.Maximum[axis] - origin) / direction;
             near = max(near, min(a, b)); far = min(far, max(a, b));
-            if (near > far) return false;
+            if (near > far)
+                return false;
         }
     }
     return true;
@@ -243,24 +262,45 @@ uint GiDisk(RayData ray, uint ignored, out bool front, out double distance, inou
     {
         GiBounds node = Hierarchy[nodeIndex];
         if (node.Escape <= nodeIndex || node.Escape > GiBoundsCount || node.Begin > GiSurfaceCount ||
-            node.Count > GiSurfaceCount - node.Begin) { GiFail(GiIndexError); return GiInvalid; }
-        if (!GiBox(node, ray, distance)) { nodeIndex = node.Escape; continue; }
-        if (node.Count == 0) { ++nodeIndex; continue; }
+            node.Count > GiSurfaceCount - node.Begin)
+        {
+            GiFail(GiIndexError);
+            return GiInvalid;
+        }
+        if (!GiBox(node, ray, distance))
+        {
+            nodeIndex = node.Escape;
+            continue;
+        }
+        if (node.Count == 0)
+        {
+            ++nodeIndex;
+            continue;
+        }
         [loop] for (uint entry = 0; entry < node.Count; ++entry)
         {
             uint identity = SurfaceIndices[node.Begin + entry];
-            if (identity >= GiSurfaceCount) { GiFail(GiIndexError); return GiInvalid; }
-            if (identity == ignored) continue;
+            if (identity >= GiSurfaceCount)
+            {
+                GiFail(GiIndexError);
+                return GiInvalid;
+            }
+            if (identity == ignored)
+                continue;
             IncrementCounter(tests);
             GiSurface disk = Surfaces[identity];
             double3 normal = double3(disk.Geometry);
             double denominator = GiDot(normal, double3(ray.Direction));
-            if (denominator == 0) continue;
+            if (denominator == 0)
+                continue;
             double candidate = GiDot(double3(disk.Position) - double3(ray.Origin), normal) / denominator;
-            if (candidate < ray.MinimumDistance || candidate > distance) continue;
+            if (candidate < ray.MinimumDistance || candidate > distance)
+                continue;
             double3 delta = double3(ray.Origin) + double3(ray.Direction) * candidate - double3(disk.Position);
-            if (GiDot(delta, delta) > disk.Radius * disk.Radius) continue;
-            if (candidate == distance && nearest != GiInvalid && identity > nearest) continue;
+            if (GiDot(delta, delta) > disk.Radius * disk.Radius)
+                continue;
+            if (candidate == distance && nearest != GiInvalid && identity > nearest)
+                continue;
             nearest = identity; distance = candidate; front = denominator < 0;
         }
         nodeIndex = node.Escape;
@@ -269,8 +309,9 @@ uint GiDisk(RayData ray, uint ignored, out bool front, out double distance, inou
 }
 double3 GiDirect(GiSurface receiver, bool front, SampleContext random, inout GiStatistics counters)
 {
-    EmitterSelection selection = SelectEmitter(GiSourceCount, Sample2D(random, GiSourceDimension).x);
-    if (selection.Index == InvalidSelectedEmitter) return 0;
+    EmitterSelection selection = SelectEmitter(Emitters, GiSourceCount, Sample2D(random, GiSourceDimension).x);
+    if (selection.Index == InvalidSelectedEmitter)
+        return 0;
     PackedEmitter source = Emitters[selection.Index];
     float3 normal = front ? receiver.Normal : -receiver.Normal;
     float3 geometry = front ? receiver.Geometry : -receiver.Geometry;
@@ -280,18 +321,38 @@ double3 GiDirect(GiSurface receiver, bool front, SampleContext random, inout GiS
     double pdf = selection.Probability, distance = MaximumRayDistance, areaPdf = 0;
     bool finiteSource = false, oneSided = false;
     if (source.Kind == PackedEmitterDirectional)
-    { direction = normalize(source.Direction); value = double3(source.Strength); }
+    {
+        direction = normalize(source.Direction);
+        value = double3(source.Strength);
+    }
     else if (source.Kind == PackedEmitterEnvironment)
     {
-        direction = SampleDiffuseDirection(normal, variates);
-        pdf *= double(DiffusePdf(dot(normal, direction)));
-        value = double3(lerp(source.BackgroundBottom, source.BackgroundTop, saturate((direction.y + 1) / 2)));
+        float environmentPdf = 0;
+        if (HasEnvironmentMap())
+        {
+            direction = SampleEnvironmentMap(variates, environmentPdf);
+        }
+        else
+        {
+            direction = SampleDiffuseDirection(normal, variates);
+            environmentPdf = DiffusePdf(dot(normal, direction));
+        }
+        pdf *= double(environmentPdf);
+        value = double3(EnvironmentRadiance(source.BackgroundBottom, source.BackgroundTop, direction));
     }
     else if (source.Kind == PackedEmitterPoint)
-    { endpoint = source.Origin; finiteSource = true; value = double3(source.Strength); }
+    {
+        endpoint = source.Origin;
+        finiteSource = true;
+        value = double3(source.Strength);
+    }
     else if (source.Kind == PackedEmitterRectangle)
     {
-        if (!(source.Width > 0 && source.Height > 0)) { GiFail(GiConfigurationError); return 0; }
+        if (!(source.Width > 0 && source.Height > 0))
+        {
+            GiFail(GiConfigurationError);
+            return 0;
+        }
         LightEmissionFrame basis = EmissionFrame(normalize(source.Direction));
         endpoint = source.Origin + basis.Tangent * ((variates.x - 0.5f) * source.Width) +
                 basis.Bitangent * ((variates.y - 0.5f) * source.Height);
@@ -305,35 +366,46 @@ double3 GiDirect(GiSurface receiver, bool front, SampleContext random, inout GiS
         surface.Origin = source.Origin; surface.AxisX = source.AxisX; surface.AxisY = source.AxisY;
         surface.AxisZ = source.AxisZ; surface.Radiance = source.Strength;
         SurfaceEmissionSample sample = SampleSurfaceEmission(surface, variates, float2(0.25f, 0.5f));
-        if ((sample.Flags & SurfaceEmitterValid) == 0) return 0;
+        if ((sample.Flags & SurfaceEmitterValid) == 0)
+            return 0;
         endpoint = sample.Origin; sourceNormal = sample.Normal; areaPdf = sample.PositionPdf;
-        finiteSource = true; value = double3(sample.Value);
+        finiteSource = true; value = double3(sample.Value * EmitterTextureScale(source, variates)) * EmitterOpacity(source, variates);
     }
-    else { GiFail(GiConfigurationError); return 0; }
+    else
+    {
+        GiFail(GiConfigurationError);
+        return 0;
+    }
     if (finiteSource)
     {
         float3 offset = endpoint - receiver.Position;
         float lengthToSource = length(offset);
-        if (!(lengthToSource > RayEpsilon)) return 0;
+        if (!(lengthToSource > RayEpsilon))
+            return 0;
         direction = offset / lengthToSource; distance = lengthToSource;
         double distanceSquared = GiDot(double3(offset), double3(offset));
-        if (source.Kind == PackedEmitterPoint) value /= distanceSquared;
+        if (source.Kind == PackedEmitterPoint)
+            value /= distanceSquared;
         else
         {
             double cosine = GiDot(double3(sourceNormal), -double3(direction));
-            if (!oneSided) cosine = abs(cosine);
-            if (!(cosine > 0 && areaPdf > 0)) return 0;
+            if (!oneSided)
+                cosine = abs(cosine);
+            if (!(cosine > 0 && areaPdf > 0))
+                return 0;
             pdf *= areaPdf * distanceSquared / cosine;
         }
     }
     double cosine = dot(normal, direction);
-    if (!(pdf > 0 && cosine > 0 && dot(geometry, direction) > 0)) return 0;
+    if (!(pdf > 0 && cosine > 0 && dot(geometry, direction) > 0))
+        return 0;
     RayData shadow = GiRay(receiver, front, direction);
     if (finiteSource)
     {
         float3 offset = endpoint - shadow.Origin;
         float lengthToSource = length(offset);
-        if (!(lengthToSource > 2 * RayEpsilon)) return 0;
+        if (!(lengthToSource > 2 * RayEpsilon))
+            return 0;
         shadow.Direction = offset / lengthToSource;
         shadow.MaximumDistance = lengthToSource - RayEpsilon;
     }
@@ -352,16 +424,22 @@ double3 GiGather(GiSurface receiver, uint ignored, bool front, SampleContext ran
     float3 geometry = front ? receiver.Geometry : -receiver.Geometry;
     float3 direction = SampleDiffuseDirection(normal, Sample2D(random, GiGatherDimension));
     double cosine = dot(normal, direction), pdf = DiffusePdf(float(cosine));
-    if (!(pdf > 0 && dot(geometry, direction) > 0)) return 0;
+    if (!(pdf > 0 && dot(geometry, direction) > 0))
+        return 0;
     RayData ray = GiRay(receiver, front, direction);
     bool side; double distance;
     IncrementCounter(counters.Reflection);
     uint identity = GiDisk(ray, ignored, side, distance, counters.Tests);
-    if (identity == GiInvalid) return 0;
+    if (identity == GiInvalid)
+        return 0;
     bool rectangleSide; double rectangleDistance;
-    if (GiRectangle(ray, distance, rectangleSide, rectangleDistance, counters.Tests) != GiInvalid) return 0;
+    if (GiRectangle(ray, distance, rectangleSide, rectangleDistance, counters.Tests) != GiInvalid)
+        return 0;
     GiRadiance incoming;
-    if (camera) incoming = TotalRadiance[identity]; else incoming = PreviousOrder[identity];
+    if (camera)
+        incoming = TotalRadiance[identity];
+    else
+        incoming = PreviousOrder[identity];
     return (side ? incoming.Front : incoming.Back) * (cosine / pdf);
 }
 struct GiSubsurfaceExit
@@ -374,7 +452,11 @@ GiSubsurfaceExit GiSubsurfaceWalk(RayData ray, HitData entry, float3 entryPositi
                                   bool cameraInside, SampleContext random, inout GiStatistics counters)
 {
     GiSubsurfaceExit result = (GiSubsurfaceExit)0;
-    if (entry.MaterialIndex >= MaterialCount) { GiFail(GiIndexError); return result; }
+    if (entry.MaterialIndex >= MaterialCount)
+    {
+        GiFail(GiIndexError);
+        return result;
+    }
     const PackedMaterial material = Materials[entry.MaterialIndex];
     double3 throughput = 1;
     if (!cameraInside)
@@ -383,7 +465,8 @@ GiSubsurfaceExit GiSubsurfaceWalk(RayData ray, HitData entry, float3 entryPositi
                                                        entry.Color, TransportRadiance);
         const SurfaceSample launch = SampleSurface(boundary,
             Sample2D(random, GiInterfaceDimension), Sample2D(random, GiBranchDimension).x);
-        if ((launch.Event & ScatteringTransmission) == 0 || !(launch.Pdf > 0)) return result;
+        if ((launch.Event & ScatteringTransmission) == 0 || !(launch.Pdf > 0))
+            return result;
         throughput *= double3(launch.Weight);
         ray.Origin = SurfaceOffset(boundary, entryPosition, launch.Direction);
         ray.Direction = launch.Direction;
@@ -403,13 +486,15 @@ GiSubsurfaceExit GiSubsurfaceWalk(RayData ray, HitData entry, float3 entryPositi
             material.AlbedoReflectivity.xyz * material.ConductorExtinction.w,
             ray.Direction, hit.Distance, Sample2D(random, dimension ^ GiFlightDimension).x);
         throughput *= double3(flight.Weight);
-        if (!GiFinite(throughput) || !any(throughput > 0)) return result;
+        if (!GiFinite(throughput) || !any(throughput > 0))
+            return result;
         if (flight.Scattered != 0)
         {
             const SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                 material.ConductorIndex.w, Sample2D(random, dimension ^ GiPhaseDimension),
                 (TransportFlags & ImportanceBit) != 0);
-            if (!(phase.Pdf > 0)) return result;
+            if (!(phase.Pdf > 0))
+                return result;
             throughput *= double(phase.Weight);
             ray.Origin += ray.Direction * flight.Distance;
             ray.Direction = phase.Direction;
@@ -421,9 +506,11 @@ GiSubsurfaceExit GiSubsurfaceWalk(RayData ray, HitData entry, float3 entryPositi
         const SurfaceSample event = SampleSurface(boundary,
             Sample2D(random, dimension ^ GiInterfaceDimension),
             Sample2D(random, dimension ^ GiBranchDimension).x);
-        if (event.Event == 0 || !(event.Pdf > 0)) return result;
+        if (event.Event == 0 || !(event.Pdf > 0))
+            return result;
         throughput *= double3(event.Weight);
-        if (!GiFinite(throughput) || !any(throughput > 0)) return result;
+        if (!GiFinite(throughput) || !any(throughput > 0))
+            return result;
         if ((event.Event & ScatteringTransmission) == 0)
         {
             ray.Origin = SurfaceOffset(boundary, position, event.Direction);
@@ -465,7 +552,8 @@ double3 GiSubsurfaceBake(GiSurface receiver, SampleContext random, bool indirect
 {
     const GiSubsurfaceExit exit = GiSubsurfaceWalk(GiRay(receiver, true, -receiver.Geometry),
         GiSurfelHit(receiver), receiver.Position, false, random, counters);
-    if (exit.Reached == 0) return 0;
+    if (exit.Reached == 0)
+        return 0;
     const double3 incident = indirect ? GiGather(exit.Surface, GiInvalid, true, random, false, counters) :
                                         GiDirect(exit.Surface, true, random, counters);
     return exit.Throughput * incident / GiPi;
@@ -480,19 +568,27 @@ SampleContext GiBakeSample(uint identity, uint side, uint sample, uint count)
 void PointGiInitialize(uint3 thread : SV_DispatchThreadID)
 {
     uint pixel = GiBegin + thread.x;
-    if (thread.x >= GiCount || pixel >= Width * Height) return;
+    if (thread.x >= GiCount || pixel >= Width * Height)
+        return;
     Accumulation[pixel] = 0; SampleCounts[pixel] = 0; SampleTargets[pixel] = TotalSamples;
-    if (pixel == 0) GiErrors.Store(0, 0);
+    if (pixel == 0)
+        GiErrors.Store(0, 0);
 }
 [numthreads(GiThreads, 1, 1)]
 void PointGiBake(uint3 thread : SV_DispatchThreadID)
 {
-    if (thread.x >= GiCount) return;
+    if (thread.x >= GiCount)
+        return;
     GiStatistics counters = (GiStatistics)0;
     Statistics[thread.x] = counters;
     uint samples = GiOrder == 0 ? GiDirectSamples : GiGatherSamples;
-    if (!GiConfiguration(GiSurfaceCount, samples)) return;
-    if (GiOrder >= MaxReflectionBounces) { GiFail(GiConfigurationError); return; }
+    if (!GiConfiguration(GiSurfaceCount, samples))
+        return;
+    if (GiOrder >= MaxReflectionBounces)
+    {
+        GiFail(GiConfigurationError);
+        return;
+    }
     uint identity = GiBegin + thread.x;
     GiSurface receiver = Surfaces[identity]; double3 rho = GiReflectance(receiver);
     const bool subsurface = receiver.Material < MaterialCount &&
@@ -516,7 +612,10 @@ void PointGiBake(uint3 thread : SV_DispatchThreadID)
             }
         }
         double3 reflected = subsurface ? irradiance : rho * irradiance / GiPi;
-        if (side == 0) increment.Front = reflected; else increment.Back = reflected;
+        if (side == 0)
+            increment.Front = reflected;
+        else
+            increment.Back = reflected;
     }
     GiRadiance next = increment;
     if (GiFirstSample != 0)
@@ -532,7 +631,11 @@ void PointGiBake(uint3 thread : SV_DispatchThreadID)
     }
     if (!GiFinite(next.Front) || !GiFinite(next.Back) || !GiFinite(total.Front) || !GiFinite(total.Back))
         GiFail(GiNumericalError);
-    else { NextOrder[identity] = next; TotalRadiance[identity] = total; }
+    else
+    {
+        NextOrder[identity] = next;
+        TotalRadiance[identity] = total;
+    }
     Statistics[thread.x] = counters;
 }
 double3 GiCameraSample(uint x, uint y, uint sampleIndex, inout GiStatistics counters)
@@ -562,19 +665,27 @@ double3 GiCameraSample(uint x, uint y, uint sampleIndex, inout GiStatistics coun
         PackedEmitter source = Emitters[rectangle];
         return front ? double3(source.Strength) / (double(source.Width) * source.Height) : double3(0, 0, 0);
     }
-    if (!found) return double3(GiSky(ray.Direction));
-    if (hit.MaterialIndex >= MaterialCount) { GiFail(GiIndexError); return 0; }
+    if (!found)
+        return double3(GiSky(ray.Direction));
+    if (hit.MaterialIndex >= MaterialCount)
+    {
+        GiFail(GiIndexError);
+        return 0;
+    }
     GiSurface receiver = (GiSurface)0;
     receiver.Position = ray.Origin + ray.Direction * hit.Distance;
     receiver.Geometry = normalize(hit.GeometricNormal);
-    if (dot(receiver.Geometry, ray.Direction) > 0) receiver.Geometry = -receiver.Geometry;
+    if (dot(receiver.Geometry, ray.Direction) > 0)
+        receiver.Geometry = -receiver.Geometry;
     receiver.Normal = normalize(hit.Normal);
-    if (dot(receiver.Normal, receiver.Geometry) < 0) receiver.Normal = -receiver.Normal;
-    if (!(dot(receiver.Normal, -ray.Direction) > 0)) receiver.Normal = receiver.Geometry;
+    if (dot(receiver.Normal, receiver.Geometry) < 0)
+        receiver.Normal = -receiver.Normal;
+    if (!(dot(receiver.Normal, -ray.Direction) > 0))
+        receiver.Normal = receiver.Geometry;
     receiver.Material = hit.MaterialIndex; receiver.Primitive = hit.PrimitiveIndex;
     receiver.Color = hit.Color; receiver.TexCoord = hit.TexCoord; receiver.HasTexCoord = hit.HasTexCoord;
     const PackedMaterial material = Materials[hit.MaterialIndex];
-    double3 result = double3(material.Emission.xyz);
+    double3 result = double3(SurfaceEmissionValue(material, hit.TexCoord, hit.HasTexCoord));
     if (material.Model == MaterialDielectric && material.Optical.w > 0)
     {
         const GiSubsurfaceExit exit = GiSubsurfaceWalk(ray, hit, receiver.Position,
@@ -600,23 +711,40 @@ double3 GiCameraSample(uint x, uint y, uint sampleIndex, inout GiStatistics coun
     }
     return result;
 }
-[numthreads(GiThreads, 1, 1)]
-void PointGiCamera(uint3 thread : SV_DispatchThreadID)
+[numthreads(GiThreads, 1, 1)] void PointGiCamera(uint3 thread : SV_DispatchThreadID)
 {
-    if (thread.x >= GiCount) return;
-    GiStatistics counters = (GiStatistics)0; Statistics[thread.x] = counters;
-    if (!GiConfiguration(Width * Height, TotalSamples)) return;
+    if (thread.x >= GiCount)
+        return;
+    GiStatistics counters = (GiStatistics)0;
+    Statistics[thread.x] = counters;
+    if (!GiConfiguration(Width * Height, TotalSamples))
+        return;
     uint pixel = GiBegin + thread.x;
-    float4 moments = Accumulation[pixel]; uint count = SampleCounts[pixel];
-    if (count != GiFirstSample) { GiFail(GiConfigurationError); return; }
+    float4 moments = Accumulation[pixel];
+    uint count = SampleCounts[pixel];
+    if (count != GiFirstSample)
+    {
+        GiFail(GiConfigurationError);
+        return;
+    }
     uint x = TileX + pixel % Width, y = TileY + pixel / Width;
     [loop] for (uint sample = GiFirstSample; sample < GiFirstSample + GiSamples; ++sample)
     {
         double3 radiance = GiCameraSample(x, y, sample, counters);
         float3 value = float3(radiance);
-        if (!GiFinite(radiance) || !all(isfinite(value))) { GiFail(GiNumericalError); return; }
+        if (!GiFinite(radiance) || !all(isfinite(value)))
+        {
+            GiFail(GiNumericalError);
+            return;
+        }
         AccumulateFilmSample(moments, count, value);
-        if (!all(isfinite(moments))) { GiFail(GiNumericalError); return; }
+        if (!all(isfinite(moments)))
+        {
+            GiFail(GiNumericalError);
+            return;
+        }
     }
-    Accumulation[pixel] = moments; SampleCounts[pixel] = count; Statistics[thread.x] = counters;
+    Accumulation[pixel] = moments;
+    SampleCounts[pixel] = count;
+    Statistics[thread.x] = counters;
 }

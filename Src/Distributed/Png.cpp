@@ -24,7 +24,8 @@ namespace
 {
 void CheckCancellation(const std::function<bool()>& cancelled)
 {
-    if (cancelled && cancelled()) throw std::runtime_error("output save cancelled");
+    if (cancelled && cancelled())
+        throw std::runtime_error("output save cancelled");
 }
 
 class TemporaryFile
@@ -34,9 +35,9 @@ public:
     {
         static std::atomic<std::uint64_t> sequence{0};
 #ifdef _WIN32
-        const auto process = GetCurrentProcessId();
+        const DWORD process = GetCurrentProcessId();
 #else
-        const auto process = getpid();
+        const pid_t process = getpid();
 #endif
         for (unsigned attempt = 0; attempt < 128; ++attempt)
         {
@@ -47,13 +48,15 @@ public:
 #ifdef _WIN32
             Handle_ = CreateFileW(Path_.c_str(), GENERIC_WRITE, 0, nullptr,
                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (Handle_ != INVALID_HANDLE_VALUE) return;
-            const auto error = GetLastError();
+            if (Handle_ != INVALID_HANDLE_VALUE)
+                return;
+            const DWORD error = GetLastError();
             if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
                 throw std::system_error(static_cast<int>(error), std::system_category(), "Cannot create temporary output");
 #else
             Handle_ = open(Path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-            if (Handle_ >= 0) return;
+            if (Handle_ >= 0)
+                return;
             if (errno != EEXIST)
                 throw std::system_error(errno, std::generic_category(), "Cannot create temporary output");
 #endif
@@ -76,17 +79,18 @@ public:
 
     void Write(const void* data, std::size_t length)
     {
-        const auto* cursor = static_cast<const std::uint8_t*>(data);
+        const std::uint8_t* cursor = static_cast<const std::uint8_t*>(data);
         while (length)
         {
-            const auto count = std::min<std::size_t>(length, 1024U * 1024U * 1024U);
+            const std::size_t count = std::min<std::size_t>(length, 1024U * 1024U * 1024U);
 #ifdef _WIN32
             DWORD written = 0;
             if (!WriteFile(Handle_, cursor, static_cast<DWORD>(count), &written, nullptr) || written == 0)
                 throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Writing output failed");
 #else
-            const auto written = write(Handle_, cursor, count);
-            if (written < 0 && errno == EINTR) continue;
+            const ssize_t written = write(Handle_, cursor, count);
+            if (written < 0 && errno == EINTR)
+                continue;
             if (written <= 0)
                 throw std::system_error(errno, std::generic_category(), "Writing output failed");
 #endif
@@ -105,8 +109,9 @@ public:
         for (unsigned attempt = 0; ; ++attempt)
         {
             CheckCancellation(cancelled);
-            if (MoveFileExW(Path_.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
-            const auto error = GetLastError();
+            if (MoveFileExW(Path_.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                break;
+            const DWORD error = GetLastError();
             // Concurrent atomic replacements can briefly hold the destination entry.
             if (attempt == 39 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED))
                 throw std::system_error(static_cast<int>(error), std::system_category(), "Publishing output failed");
@@ -129,10 +134,12 @@ private:
     void CloseHandleOnly() noexcept
     {
 #ifdef _WIN32
-        if (Handle_ != INVALID_HANDLE_VALUE) CloseHandle(Handle_);
+        if (Handle_ != INVALID_HANDLE_VALUE)
+            CloseHandle(Handle_);
         Handle_ = INVALID_HANDLE_VALUE;
 #else
-        if (Handle_ >= 0) close(Handle_);
+        if (Handle_ >= 0)
+            close(Handle_);
         Handle_ = -1;
 #endif
     }
@@ -156,18 +163,20 @@ void BigEndian(std::vector<std::uint8_t>& bytes, std::uint32_t value)
 
 std::uint32_t Crc(const std::uint8_t* bytes, std::size_t count)
 {
-    static const auto table = [] {
+    static const std::array<std::uint32_t, 256> table = [] {
         std::array<std::uint32_t, 256> values{};
         for (std::uint32_t index = 0; index < values.size(); ++index)
         {
-            auto value = index;
-            for (int bit = 0; bit < 8; ++bit) value = (value >> 1) ^ ((value & 1) ? 0xedb88320U : 0U);
+            std::uint32_t value = index;
+            for (int bit = 0; bit < 8; ++bit)
+                value = (value >> 1) ^ ((value & 1) ? 0xedb88320U : 0U);
             values[index] = value;
         }
         return values;
     }();
     std::uint32_t value = 0xffffffffU;
-    for (std::size_t index = 0; index < count; ++index) value = table[(value ^ bytes[index]) & 255U] ^ (value >> 8);
+    for (std::size_t index = 0; index < count; ++index)
+        value = table[(value ^ bytes[index]) & 255U] ^ (value >> 8);
     return value ^ 0xffffffffU;
 }
 
@@ -192,8 +201,10 @@ void WritePng(const std::filesystem::path& path, std::uint32_t width,
         || pixelCount > std::numeric_limits<std::size_t>::max() / 4
         || pixelCount * 4 != rgba.size())
         throw std::runtime_error("Invalid PNG image dimensions");
-    if (path.empty()) throw std::runtime_error("PNG output path is empty");
-    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+    if (path.empty())
+        throw std::runtime_error("PNG output path is empty");
+    if (!path.parent_path().empty())
+        std::filesystem::create_directories(path.parent_path());
     TemporaryFile stream(path);
     const std::uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
     stream.Write(signature, sizeof(signature));
@@ -215,20 +226,21 @@ void WritePng(const std::filesystem::path& path, std::uint32_t width,
     std::vector<std::uint8_t> zlib{0x78, 0x01};
     std::uint32_t a = 1, b = 0;
     std::size_t processed = 0;
-    for (const auto value : filtered)
+    for (const unsigned char value : filtered)
     {
-        if ((processed++ & 65535U) == 0) CheckCancellation(cancelled);
+        if ((processed++ & 65535U) == 0)
+            CheckCancellation(cancelled);
         a = (a + value) % 65521;
         b = (b + a) % 65521;
     }
     for (std::size_t offset = 0; offset < filtered.size();)
     {
         CheckCancellation(cancelled);
-        const auto count = static_cast<std::uint16_t>(std::min<std::size_t>(65535, filtered.size() - offset));
+        const std::uint16_t count = static_cast<std::uint16_t>(std::min<std::size_t>(65535, filtered.size() - offset));
         zlib.push_back(offset + count == filtered.size() ? 1 : 0);
         zlib.push_back(static_cast<std::uint8_t>(count));
         zlib.push_back(static_cast<std::uint8_t>(count >> 8));
-        const auto inverse = static_cast<std::uint16_t>(~count);
+        const std::uint16_t inverse = static_cast<std::uint16_t>(~count);
         zlib.push_back(static_cast<std::uint8_t>(inverse));
         zlib.push_back(static_cast<std::uint8_t>(inverse >> 8));
         zlib.insert(zlib.end(), filtered.begin() + offset, filtered.begin() + offset + count);
@@ -242,15 +254,25 @@ void WritePng(const std::filesystem::path& path, std::uint32_t width,
 void WriteBinaryAtomic(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
                        const std::function<bool()>& cancelled)
 {
+    WriteStreamAtomic(path, [&](const BinarySink& sink) { sink(bytes.data(), bytes.size()); }, cancelled);
+}
+void WriteStreamAtomic(const std::filesystem::path& path,
+                       const std::function<void(const BinarySink&)>& write,
+                       const std::function<bool()>& cancelled)
+{
     CheckCancellation(cancelled);
-    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+    if (!path.parent_path().empty())
+        std::filesystem::create_directories(path.parent_path());
     TemporaryFile stream(path);
     constexpr size_t TransferBlockBytes = 64 * 1024;
-    for (size_t at = 0; at < bytes.size(); at += TransferBlockBytes)
-    {
-        CheckCancellation(cancelled);
-        stream.Write(bytes.data() + at, std::min(TransferBlockBytes, bytes.size() - at));
-    }
+    write([&](const void* data, size_t size) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t at = 0; at < size; at += TransferBlockBytes)
+        {
+            CheckCancellation(cancelled);
+            stream.Write(bytes + at, std::min(TransferBlockBytes, size - at));
+        }
+    });
     stream.Publish(path, cancelled);
 }
 } // namespace Arvo::Distributed

@@ -8,10 +8,10 @@ std::unique_ptr<SceneAccelerator> BuildAccelerator(const Scene &scene, Accelerat
 {
     if (!scene.Instances.empty())
         return std::make_unique<InstancedScene>(scene, options, std::move(cancellation));
-    return BuildGeometryAccelerator(scene, options, std::move(cancellation));
+    return BuildGeometryAccelerator(scene, scene, options, std::move(cancellation));
 }
 
-std::unique_ptr<SceneAccelerator> BuildGeometryAccelerator(const SceneGeometry &scene,
+std::unique_ptr<SceneAccelerator> BuildGeometryAccelerator(const SceneGeometry &scene, const Scene& appearance,
     AccelerationOptions options, CancellationProbe cancellation)
 {
     std::string error;
@@ -21,12 +21,12 @@ std::unique_ptr<SceneAccelerator> BuildGeometryAccelerator(const SceneGeometry &
     {
     case AccelerationType::Bvh:
         if (options.BvhPolicy == BvhBuildPolicy::SpatialSplits)
-            return std::make_unique<SpatialBvh>(scene, std::move(cancellation));
-        return std::make_unique<BVH>(scene, std::move(cancellation));
+            return std::make_unique<SpatialBvh>(scene, appearance, std::move(cancellation));
+        return std::make_unique<BVH>(scene, appearance, std::move(cancellation));
     case AccelerationType::KdTree:
-        return std::make_unique<KdTree>(scene, std::move(cancellation));
+        return std::make_unique<KdTree>(scene, appearance, std::move(cancellation));
     case AccelerationType::Bih:
-        return std::make_unique<Bih>(scene, std::move(cancellation));
+        return std::make_unique<Bih>(scene, appearance, std::move(cancellation));
     default:
         throw std::invalid_argument("The CPU accelerator has no implementation");
     }

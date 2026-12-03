@@ -1,5 +1,5 @@
 // Jensen (1996), "Global Illumination using Photon Maps". Independently authored
-// DXR photon transport for offline renders. Preview skips photon maps. This library
+// DXR photon transport for offline renders and bounded previews. This library
 // emits importance paths, links a spatial hash, then estimates camera radiance.
 // The receiver uses a normalized Epanechnikov disk; this fixed-radius estimator
 // has bias. Its camera moments cannot measure photon-map uncertainty, so adaptive
@@ -11,9 +11,10 @@ static const uint EmptyArrival = 0, DirectArrival = 1, CausticArrival = 2, Indir
 static const uint VolumeArrivalFlag = 0x80000000u, ArrivalClassMask = ~VolumeArrivalFlag;
 static const uint CausticsEnabled = 1, IndirectEnabled = 2;
 static const uint ClearStage = 0, EmissionStage = 1, IndexStage = 2, CameraStage = 3;
-static const uint ScalarBytes = 4, PhotonStride = 64, PositionByte = 0, LinkByte = 12;
+static const uint ScalarBytes = 4, PhotonStride = 80, PositionByte = 0, LinkByte = 12;
 static const uint IncomingByte = 16, DepthByte = 28, FluxByte = 32, ClassByte = 44;
 static const uint NormalByte = 48, ReservedByte = 60;
+static const uint CellByte = 64;
 static const double DensityPi = 3.1415926535897932384626433832795L;
 static const double LargestDouble = 1.7976931348623157e308L, SafeCellBound = 1073741824.0L;
 static const float NormalAgreement = 0.9f, PlaneThicknessRatio = 0.1f;
@@ -64,17 +65,20 @@ bool AcceptArrival(uint kind, uint lightDepth, uint cameraDepth, uint depthLimit
         return (enabled & CausticsEnabled) != 0;
     return kind == IndirectArrival && (enabled & IndirectEnabled) != 0;
 }
-double DensityWeight(double distanceSquared, double radius, uint emittedCount, float normalAgreement,
+double DensityWeight(double distanceSquared, double radius, double inverseRadiusSquared,
+                     double normalization, float normalAgreement,
                      double normalSeparation, float shadingProjection, float geometryProjection)
 {
-    if (!(radius > 0) || emittedCount == 0 || !(geometryProjection > 0) ||
+    if (!(geometryProjection > 0) ||
         normalAgreement < NormalAgreement || normalSeparation > double(PlaneThicknessRatio) * radius)
         return 0;
-    double radial = distanceSquared / radius / radius;
+    double radial = distanceSquared * inverseRadiusSquared;
     if (!(radial >= 0 && radial < 1))
         return 0;
-    return (2 * (1 - radial) / DensityPi / radius / radius / double(emittedCount)) *
-           double(shadingProjection) / double(geometryProjection);
+    const double correction = geometryProjection > 1.0e-6f
+        ? double(shadingProjection / geometryProjection)
+        : double(shadingProjection) / double(geometryProjection);
+    return (1 - radial) * normalization * correction;
 }
 uint PhotonAddress(uint index)
 {
@@ -106,12 +110,13 @@ static const uint SourceDimensions = 5, ScatterDimensions = 4, LobeOffset = 2, R
 #include "EmitterData.hlsl"
 struct ImageRecord
 {
-    uint OffsetTexels, Width, Height, Reserved;
+    uint OffsetTexels, Width, Height, Format;
 };
 struct IncidentRecord
 {
     float3 Position, Incoming, Flux, Normal;
     uint Next, Depth, Kind, MaterialIndex;
+    int3 Cell;
 };
 struct TransportCounts
 {
@@ -127,6 +132,7 @@ struct Arrival
 StructuredBuffer<MaterialData> Materials : register(t3);
 StructuredBuffer<ImageRecord> Textures : register(t5);
 StructuredBuffer<uint> TextureTexels : register(t6);
+#include "SurfaceTextures.hlsl"
 StructuredBuffer<PackedEmitter> Emitters : register(t13);
 RWStructuredBuffer<uint> OutputPixels : register(u0);
 RWStructuredBuffer<uint> Statistics : register(u1);
@@ -230,6 +236,7 @@ IncidentRecord LoadIncident(uint index)
     record.Kind = PhotonRecords.Load(address + ClassByte);
     record.Normal = asfloat(PhotonRecords.Load3(address + NormalByte));
     record.MaterialIndex = PhotonRecords.Load(address + ReservedByte);
+    record.Cell = asint(PhotonRecords.Load3(address + CellByte));
     return record;
 }
 bool IncidentCell(float3 position, out int3 cell)
@@ -257,10 +264,8 @@ float3 ImageTexel(ImageRecord image, int2 pixel)
 {
     int2 extent = int2(image.Width, image.Height);
     pixel = (pixel % extent + extent) % extent;
-    uint value = TextureTexels[image.OffsetTexels + pixel.y * image.Width + pixel.x];
-    static const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(DecodeColor(value & ByteMask), DecodeColor((value >> GreenShift) & ByteMask),
-                  DecodeColor((value >> BlueShift) & ByteMask));
+    return TextureReadReflectance(TextureTexels, image.OffsetTexels +
+        (pixel.y * image.Width + pixel.x) * TextureWordStride(image.Format), image.Format);
 }
 float3 MaterialColor(Payload hit)
 {
@@ -269,7 +274,7 @@ float3 MaterialColor(Payload hit)
         return hit.Color;
     ImageRecord image = Textures[textureIndex];
     if (!image.Width || !image.Height || image.OffsetTexels > TextureTexelCount ||
-        image.Height > (TextureTexelCount - image.OffsetTexels) / image.Width)
+        image.Height > ((TextureTexelCount - image.OffsetTexels) / TextureWordStride(image.Format)) / image.Width)
         return hit.Color;
     float2 coordinate =
         frac(float2(hit.TexCoord.x, 1 - hit.TexCoord.y)) * float2(image.Width, image.Height) - 0.5f;
@@ -283,7 +288,7 @@ float3 MaterialColor(Payload hit)
 float3 EmittedRadiance(PackedEmitter light, float3 outward)
 {
     if (light.Kind == PackedEmitterEnvironment)
-        return lerp(light.BackgroundBottom, light.BackgroundTop, (1 - outward.y) / 2);
+        return EnvironmentRadiance(light.BackgroundBottom, light.BackgroundTop, -outward);
     if (light.Kind == PackedEmitterRectangle)
         return dot(light.Direction, outward) > 0 ? light.Strength / (light.Width * light.Height) : 0;
     return light.Strength;
@@ -387,7 +392,8 @@ void EmissionWalk(uint path)
             break;
         }
         if (depth == 0 && arrival.Surface && !(arrival.Hit.Flags & SurfaceFrontFaceFlag) &&
-            Materials[arrival.Hit.MaterialIndex].Optical.w > 0)
+            (Materials[arrival.Hit.MaterialIndex].Optical.w > 0 ||
+             any(Materials[arrival.Hit.MaterialIndex].InteriorAbsorption.xyz > 0)))
             interiorMaterial = arrival.Hit.MaterialIndex;
         if (interiorMaterial != InvalidPhoton)
         {
@@ -396,9 +402,20 @@ void EmissionWalk(uint path)
                 Emitters[arrival.Emitter].Kind == PackedEmitterRectangle;
             float boundary = arrival.Surface || finiteSource
                 ? length(arrival.Position - origin) : MaximumRayDistance;
-            SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                direction, boundary, LightRandom(path, dimension + LobeOffset));
+            SubsurfaceFlight flight;
+            if (interior.Optical.w > 0)
+            {
+                flight = SubsurfaceFreeFlight(interior.Optical.w,
+                    interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                    direction, boundary, LightRandom(path, dimension + LobeOffset));
+            }
+            else
+            {
+                flight.Weight = 1.0.xxx;
+                flight.Distance = boundary;
+                flight.Scattered = 0;
+            }
+            flux *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
             if (flight.Scattered)
             {
                 IncidentRecord photon = (IncidentRecord)0;
@@ -411,16 +428,17 @@ void EmissionWalk(uint path)
                 photon.MaterialIndex = interiorMaterial;
                 StoreIncident(base + depth, photon);
             }
-            flux *= flight.Weight;
             if (!ValidSpectrum(flux))
             {
                 FailPhoton();
                 break;
             }
-            if (!any(flux > 0)) break;
+            if (!any(flux > 0))
+                break;
             if (flight.Scattered)
             {
-                if (depth == MaxReflectionBounces) break;
+                if (depth == MaxReflectionBounces)
+                    break;
                 SubsurfaceDirection phase = SubsurfaceSampleDirection(direction,
                     interior.ConductorIndex.w, LightPair(path, dimension),
                     (TransportFlags & ImportanceBit) != 0);
@@ -433,7 +451,8 @@ void EmissionWalk(uint path)
                 if ((TransportFlags & RouletteBit) && depth + 1 >= RouletteStartDepth)
                 {
                     float survival = RouletteProbability(flux);
-                    if (LightRandom(path, dimension + RouletteOffset) >= survival) break;
+                    if (LightRandom(path, dimension + RouletteOffset) >= survival)
+                        break;
                     flux /= survival;
                 }
                 deltaHistory = false;
@@ -442,7 +461,8 @@ void EmissionWalk(uint path)
                 continue;
             }
         }
-        if (!arrival.Surface) break;
+        if (!arrival.Surface)
+            break;
         MaterialData material = Materials[arrival.Hit.MaterialIndex];
         bool legacy = material.Model == MaterialLegacy;
         float mirror = legacy ? saturate(material.AlbedoReflectivity.w) : 0;
@@ -491,7 +511,8 @@ void EmissionWalk(uint path)
         }
         direction = event.Direction;
         origin = SurfaceOffset(surface, arrival.Position, direction);
-        if (material.Optical.w > 0 && (event.Event & ScatteringTransmission) != 0)
+        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
+            (event.Event & ScatteringTransmission) != 0)
             interiorMaterial = (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0
                 ? arrival.Hit.MaterialIndex : InvalidPhoton;
     }
@@ -500,11 +521,24 @@ void EmissionWalk(uint path)
 void InsertIncident(uint index)
 {
     uint address = PhotonAddress(index);
-    if (PhotonRecords.Load(address + ClassByte) == EmptyArrival)
+    const uint classification = PhotonRecords.Load(address + ClassByte);
+    const uint kind = classification & ArrivalClassMask;
+    const bool volume = (classification & VolumeArrivalFlag) != 0;
+    // Do not put populations that no receiver can use in the hash chains.
+    // Direct volume arrivals remain necessary even when surface NEE is enabled.
+    if (kind == EmptyArrival ||
+        (kind == DirectArrival && !volume && (TransportFlags & NeeBit)) ||
+        (kind == CausticArrival && !(EnabledClasses & CausticsEnabled)) ||
+        (kind == IndirectArrival && !(EnabledClasses & IndirectEnabled)))
+    {
         return;
+    }
     int3 cell;
     if (!IncidentCell(asfloat(PhotonRecords.Load3(address + PositionByte)), cell))
         return;
+    // Store exact integer cell coordinates once. Camera gathers visit the same
+    // record many times and must not repeat three binary64 cell divisions.
+    PhotonRecords.Store3(address + CellByte, asuint(cell));
     uint previous;
     BucketHeads.InterlockedExchange(ScalarBytes * SpatialBucket(cell.x, cell.y, cell.z, BucketCount), index,
                                     previous);
@@ -517,6 +551,10 @@ float3 SurfaceDensity(Arrival arrival, SurfaceBsdf surface, uint cameraDepth)
     int3 query;
     if (!IncidentCell(arrival.Position, query))
         return 0;
+    // Radius and emitted population are constant across every gathered photon.
+    const double inverseRadius = 1.0 / MergeRadius;
+    const double inverseRadiusSquared = inverseRadius * inverseRadius;
+    const double normalization = (2.0 / DensityPi) * inverseRadiusSquared / double(EmittedPaths);
     double3 value = 0;
     for (int z = -1; z <= 1; ++z)
         for (int y = -1; y <= 1; ++y)
@@ -544,8 +582,7 @@ float3 SurfaceDensity(Arrival arrival, SurfaceBsdf surface, uint cameraDepth)
                             ? dot(photon.Incoming, arrival.Hit.GeometricNormal) <= 0
                             : dot(photon.Incoming, arrival.Hit.GeometricNormal) >= 0))
                         continue;
-                    int3 cell;
-                    if (!IncidentCell(photon.Position, cell) || any(cell != neighbor))
+                    if (any(photon.Cell != neighbor))
                         continue;
                     // Exact cell matching prevents duplicate energy when neighbor buckets
                     // collide. Surface proximity filters limit leakage at finite radius.
@@ -555,7 +592,7 @@ float3 SurfaceDensity(Arrival arrival, SurfaceBsdf surface, uint cameraDepth)
                     double plane = abs(offset.x * double(normal.x) + offset.y * double(normal.y) +
                                        offset.z * double(normal.z));
                     double weight = DensityWeight(
-                        squared, MergeRadius, EmittedPaths, dot(normal, photon.Normal), plane,
+                        squared, MergeRadius, inverseRadiusSquared, normalization, dot(normal, photon.Normal), plane,
                         abs(dot(surface.Normal, photon.Incoming)), abs(dot(normal, photon.Incoming)));
                     if (!(weight > 0))
                         continue;
@@ -570,9 +607,11 @@ float3 SurfaceDensity(Arrival arrival, SurfaceBsdf surface, uint cameraDepth)
 float3 VolumeDensity(float3 position, float3 cameraDirection, uint materialIndex, uint cameraDepth,
                      inout TransportCounts counts)
 {
-    if (!(MergeRadius > 0)) return 0;
+    if (!(MergeRadius > 0))
+        return 0;
     int3 query;
-    if (!IncidentCell(position, query)) return 0;
+    if (!IncidentCell(position, query))
+        return 0;
     const double squaredRadius = MergeRadius * MergeRadius;
     // Collision-photon density carries extinction. The camera free-flight
     // event already applies scattering albedo, so divide by sigma_t here.
@@ -601,14 +640,17 @@ float3 VolumeDensity(float3 position, float3 cameraDirection, uint materialIndex
                         photon.Depth > MaxReflectionBounces - cameraDepth)
                         continue;
                     uint kind = photon.Kind & ArrivalClassMask;
-                    if (kind == CausticArrival && !(EnabledClasses & CausticsEnabled)) continue;
-                    if (kind == IndirectArrival && !(EnabledClasses & IndirectEnabled)) continue;
-                    int3 cell;
-                    if (!IncidentCell(photon.Position, cell) || any(cell != neighbor)) continue;
+                    if (kind == CausticArrival && !(EnabledClasses & CausticsEnabled))
+                        continue;
+                    if (kind == IndirectArrival && !(EnabledClasses & IndirectEnabled))
+                        continue;
+                    if (any(photon.Cell != neighbor))
+                        continue;
                     double3 difference = double3(photon.Position) - double3(position);
                     double squared = difference.x * difference.x + difference.y * difference.y +
                                      difference.z * difference.z;
-                    if (squared > squaredRadius) continue;
+                    if (squared > squaredRadius)
+                        continue;
                     float distance = length(photon.Position - position);
                     if (distance > 2 * RayEpsilon)
                     {
@@ -616,7 +658,8 @@ float3 VolumeDensity(float3 position, float3 cameraDirection, uint materialIndex
                         Payload blocker = CastRay(position,
                             (photon.Position - position) / distance,
                             RayEpsilon, distance - RayEpsilon);
-                        if (blocker.Flags & SurfaceHitFlag) continue;
+                        if (blocker.Flags & SurfaceHitFlag)
+                            continue;
                     }
                     double phase = SubsurfacePhase(dot(photon.Incoming, cameraDirection),
                         Materials[materialIndex].ConductorIndex.w);
@@ -636,6 +679,23 @@ float3 SampledDirect(Arrival arrival, SurfaceBsdf surface, SampleContext random,
     EmissionSample sample = endpoint.Emission;
     if (!(sample.Flags & EmissionValid))
         return 0;
+    // A nearby large rectangle has high variance under area sampling alone.
+    // Mix area and cosine proposals for diffuse receivers. This remains one
+    // direct-light sample with the full mixture PDF, including null directions.
+    const bool cosineMixture = surface.Material.Model == MaterialDiffuse &&
+        Emitters[endpoint.EmitterIndex].Kind == PackedEmitterRectangle && (TransportFlags & ImportanceBit);
+    if (cosineMixture && Sample2D(random, domain ^ DirectionStream).x < 0.5f)
+    {
+        const SurfaceSample proposal = SampleSurface(surface,
+            Sample2D(random, domain ^ 0x4d495854u), 0);
+        float distance = MaximumRayDistance;
+        if (!proposal.Event || !RectangleHit(Emitters[endpoint.EmitterIndex], arrival.Position,
+                                            proposal.Direction, MaximumRayDistance, distance))
+        {
+            return 0;
+        }
+        sample.Origin = arrival.Position + distance * proposal.Direction;
+    }
     bool infinite = (sample.Flags & EmissionInfinite) != 0,
          deltaPosition = (sample.Flags & EmissionDeltaPosition) != 0;
     float3 incoming = -sample.Direction;
@@ -654,14 +714,20 @@ float3 SampledDirect(Arrival arrival, SurfaceBsdf surface, SampleContext random,
         ((arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0
             ? dot(incoming, arrival.Hit.GeometricNormal) < 0
             : dot(incoming, arrival.Hit.GeometricNormal) > 0);
-    if (transmitted && !deltaPosition && !(sample.Flags & EmissionDeltaDirection)) return 0;
+    if (transmitted && !deltaPosition && !(sample.Flags & EmissionDeltaDirection))
+        return 0;
     double density =
         double(endpoint.SelectionProbability) * double(infinite ? sample.DirectionPdf : sample.PositionPdf);
     if (!(density > 0))
         return 0;
     SurfaceEvaluation scatter = EvaluateSurface(surface, incoming);
+    if (cosineMixture)
+    {
+        density = 0.5 * density + 0.5 * double(endpoint.SelectionProbability) *
+            double(scatter.Pdf) * geometry;
+    }
     float3 result =
-        float3(double3(scatter.Value) * double3(EmittedRadiance(Emitters[endpoint.EmitterIndex], -incoming)) *
+        float3(double3(scatter.Value) * double3((IsSurfaceEmitter(Emitters[endpoint.EmitterIndex]) ? sample.Value : EmittedRadiance(Emitters[endpoint.EmitterIndex], -incoming))) *
                (double(abs(dot(surface.Normal, incoming))) * geometry / density));
     if (transmitted && (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0 && deltaPosition)
         result *= exp(-length(sample.Origin - arrival.Position) / surface.Material.Optical.w);
@@ -720,7 +786,8 @@ float3 SensorEstimate(float3 origin, float3 direction, SampleContext random, ino
             break;
         }
         if (depth == 0 && arrival.Surface && !(arrival.Hit.Flags & SurfaceFrontFaceFlag) &&
-            Materials[arrival.Hit.MaterialIndex].Optical.w > 0)
+            (Materials[arrival.Hit.MaterialIndex].Optical.w > 0 ||
+             any(Materials[arrival.Hit.MaterialIndex].InteriorAbsorption.xyz > 0)))
             interiorMaterial = arrival.Hit.MaterialIndex;
         if (interiorMaterial != InvalidPhoton)
         {
@@ -729,26 +796,38 @@ float3 SensorEstimate(float3 origin, float3 direction, SampleContext random, ino
                 Emitters[arrival.Emitter].Kind == PackedEmitterRectangle;
             float boundary = arrival.Surface || finiteSource
                 ? length(arrival.Position - origin) : MaximumRayDistance;
-            SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                direction, boundary, Sample2D(random, domain ^ LobeStream).x);
-            throughput *= flight.Weight;
+            SubsurfaceFlight flight;
+            if (interior.Optical.w > 0)
+            {
+                flight = SubsurfaceFreeFlight(interior.Optical.w,
+                    interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                    direction, boundary, Sample2D(random, domain ^ LobeStream).x);
+            }
+            else
+            {
+                flight.Weight = 1.0.xxx;
+                flight.Distance = boundary;
+                flight.Scattered = 0;
+            }
+            throughput *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
             if (!ValidSpectrum(throughput))
             {
                 FailPhoton();
                 break;
             }
-            if (!any(throughput > 0)) break;
+            if (!any(throughput > 0))
+                break;
             if (flight.Scattered)
             {
-                if (depth > MaxReflectionBounces) break;
+                if (depth > MaxReflectionBounces)
+                    break;
                 float3 position = origin + flight.Distance * direction;
                 result += throughput * VolumeDensity(position, direction, interiorMaterial, depth, counts);
                 break;
             }
         }
         if (arrival.Emitter != InvalidPhoton)
-            result += throughput * EmittedRadiance(Emitters[arrival.Emitter], -direction);
+            result += throughput * (IsSurfaceEmitter(Emitters[arrival.Emitter]) ? EmitterHitValue(Emitters[arrival.Emitter], arrival.Hit.TexCoord, arrival.Hit.Flags & SurfaceTexCoordFlag) : EmittedRadiance(Emitters[arrival.Emitter], -direction));
         if (!arrival.Surface || depth > MaxReflectionBounces)
             break;
         MaterialData material = Materials[arrival.Hit.MaterialIndex];
@@ -757,7 +836,8 @@ float3 SensorEstimate(float3 origin, float3 direction, SampleContext random, ino
         if (legacy)
             material.Model = MaterialDiffuse;
         SurfaceBsdf surface = MakeSurfaceBsdf(material, arrival.Hit, -direction, MaterialColor(arrival.Hit));
-        bool subsurfaceTransmission = material.Optical.w > 0 && !SurfaceDelta(surface);
+        bool subsurfaceTransmission =
+            (material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) && !SurfaceDelta(surface);
         if (!SurfaceDelta(surface) && mirror < 1)
         {
             float3 illumination = SurfaceDensity(arrival, surface, depth);
@@ -797,7 +877,8 @@ float3 SensorEstimate(float3 origin, float3 direction, SampleContext random, ino
         }
         direction = event.Direction;
         origin = SurfaceOffset(surface, arrival.Position, direction);
-        if (material.Optical.w > 0 && (event.Event & ScatteringTransmission) != 0)
+        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
+            (event.Event & ScatteringTransmission) != 0)
             interiorMaterial = (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0
                 ? arrival.Hit.MaterialIndex : InvalidPhoton;
     }

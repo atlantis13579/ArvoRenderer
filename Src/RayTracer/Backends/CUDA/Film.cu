@@ -1,5 +1,7 @@
 // Native CUDA film resolve: linear accumulation is encoded only once.
 #include <cuda_runtime.h>
+#include "TextureTexels.cuh"
+#include "EnvironmentMap.cuh"
 #include <cfloat>
 #include "InstanceLayout.h"
 
@@ -77,7 +79,7 @@ namespace
         unsigned int OffsetTexels;
         unsigned int Width;
         unsigned int Height;
-        unsigned int Padding;
+        unsigned int Format;
     };
 
     struct __align__(16) PackedLight
@@ -149,9 +151,12 @@ namespace
         float FocusDistance;
         unsigned int SamplingSeed;
         unsigned int SamplingPadding[3];
+        const PackedMaterial* SurfaceMaterials;
+        const PackedTexture* SurfaceTextureDescriptors;
+        const unsigned* SurfaceTextureTexels;
     };
 
-    static_assert(sizeof(FrameConstants) == 272 && offsetof(FrameConstants, InstanceRecords) == 224
+    static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224
         && offsetof(FrameConstants, InstanceError) == 240, "CUDA instance constant ABI mismatch.");
 
     struct __align__(16) GroupStatistics
@@ -184,7 +189,7 @@ namespace
     };
 
     static_assert(sizeof(PackedTriangle) == 192, "CUDA triangle ABI mismatch.");
-    static_assert(sizeof(PackedMaterial) == 128, "CUDA material ABI mismatch.");
+    static_assert(sizeof(PackedMaterial) == 176, "CUDA material ABI mismatch.");
     static_assert(sizeof(PackedTexture) == 16, "CUDA texture ABI mismatch.");
 
     __device__ float LinearToSRGB(float color)
@@ -204,7 +209,8 @@ extern "C" __global__ void ResolvePixelsKernel(
 {
     const FrameConstants constants = *constantsPointer;
     const unsigned int localIndex = blockIdx.x * blockDim.x + threadIdx.x;
-    if (localIndex >= constants.PixelCount) return;
+    if (localIndex >= constants.PixelCount)
+        return;
     const unsigned int pixelIndex = constants.PixelBegin + localIndex;
     const unsigned int sampleCount = sampleCounts[pixelIndex];
     Vec3 color = {0.0f, 0.0f, 0.0f};

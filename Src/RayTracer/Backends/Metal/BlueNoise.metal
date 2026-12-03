@@ -31,13 +31,19 @@ uint BluePermuteDigit(uint digit, uint rank)
     const uint first = rank % 4u;
     rank /= 4u;
     uint second = rank % 3u;
-    if (second >= first) ++second;
+    if (second >= first)
+        ++second;
     uint third = rank / 3u;
-    if (third >= min(first, second)) ++third;
-    if (third >= max(first, second)) ++third;
-    if (digit == 0u) return first;
-    if (digit == 1u) return second;
-    if (digit == 2u) return third;
+    if (third >= min(first, second))
+        ++third;
+    if (third >= max(first, second))
+        ++third;
+    if (digit == 0u)
+        return first;
+    if (digit == 1u)
+        return second;
+    if (digit == 2u)
+        return third;
     return BlueDigitSum - first - second - third;
 }
 
@@ -48,7 +54,11 @@ uint BluePermuteDigit(uint digit, uint rank)
 float2 BlueNoiseSample(SampleContext context, uint dimension)
 {
     uint sampleBits = 0u, blockSize = 1u;
-    while (blockSize < context.SampleCount) { blockSize <<= 1u; ++sampleBits; }
+    while (blockSize < context.SampleCount)
+    {
+        blockSize <<= 1u;
+        ++sampleBits;
+    }
     ulong morton = 0u;
     for (uint bit = 0u; bit < BlueCoordinateBits; ++bit)
     {
@@ -77,7 +87,8 @@ float2 BlueNoiseSample(SampleContext context, uint dimension)
     uint second = 0u, direction = BlueLeadingBit;
     for (ulong bits = ordered; bits != 0u; bits >>= 1u)
     {
-        if ((bits & 1u) != 0u) second ^= direction;
+        if ((bits & 1u) != 0u)
+            second ^= direction;
         direction ^= direction >> 1u;
     }
     return float2(float(BlueScramble(BlueReverseBits(uint(ordered)), seed) >> BlueDiscardedBits),

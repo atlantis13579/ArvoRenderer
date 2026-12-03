@@ -2,6 +2,7 @@
 // then recover its original t; affine instance rays must not be renormalized.
 bool IntersectTriangle(
     PackedTriangle primitive,
+    SurfaceTextureView scene,
     RayData ray,
     thread HitData& hit)
 {
@@ -49,6 +50,21 @@ bool IntersectTriangle(
             normal = normalize(smoothNormal);
         }
     }
+    const float2 uv = primitive.TexCoord01.xy * barycentric0 + primitive.TexCoord01.zw * barycentric1 +
+                      primitive.TexCoord2.xy * barycentric2;
+    if (!SurfaceCovered(scene, primitive.MaterialIndex, uv, ray.Origin, ray.Direction, distance))
+    {
+        return false;
+    }
+    const float2 duv1 = primitive.TexCoord01.zw - primitive.TexCoord01.xy;
+    const float2 duv2 = primitive.TexCoord2.xy - primitive.TexCoord01.xy;
+    const float determinantUV = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(determinantUV) > 1.0e-20f)
+    {
+        normal = SurfaceMappedNormal(scene, primitive.MaterialIndex, uv, normal,
+            (edge1 * duv2.y - edge2 * duv1.y) / determinantUV,
+            (edge2 * duv1.x - edge1 * duv2.x) / determinantUV);
+    }
     if (dot(normal, ray.Direction) > 0.0f)
     {
         normal = -normal;
@@ -61,9 +77,7 @@ bool IntersectTriangle(
         + primitive.Color1.xyz * barycentric1
         + primitive.Color2.xyz * barycentric2;
     hit.MaterialIndex = primitive.MaterialIndex;
-    hit.TexCoord = primitive.TexCoord01.xy * barycentric0
-        + primitive.TexCoord01.zw * barycentric1
-        + primitive.TexCoord2.xy * barycentric2;
+    hit.TexCoord = uv;
     hit.HasTexCoord = 1u;
 #if defined(ARVO_SPECTRAL_TRANSPORT)
     hit.VertexSpectrumBase = primitive.Padding0;

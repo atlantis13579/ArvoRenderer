@@ -193,13 +193,20 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                                         const NativeMicropolygonPass& native)
 {
     MicropolygonResult result;
-    const auto cancel = [&] {
-        result.Status = RenderStatus::Cancelled;
-        result.Error.clear();
-        result.Geometry.reset();
-        result.Plan.reset();
-        result.InstanceSources.clear();
+    struct CancelCallable
+    {
+        MicropolygonResult& result;
+
+        void operator()() const
+        {
+            result.Status = RenderStatus::Cancelled;
+            result.Error.clear();
+            result.Geometry.reset();
+            result.Plan.reset();
+            result.InstanceSources.clear();
+        }
     };
+    const CancelCallable cancel{result};
     if (Stopped(cancelled))
     {
         cancel();
@@ -218,7 +225,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
     }
     try
     {
-        const auto& options = settings.Micropolygons;
+        const Arvo::RayTracing::MicropolygonOptions& options = settings.Micropolygons;
         const bool displace = options.DisplacementMaterial != NoMaterial && options.Amplitude != 0;
         if (displace && options.DisplacementMaterial >= scene.Materials.size())
             throw std::invalid_argument("Displacement material does not belong to the scene");
@@ -227,14 +234,14 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         std::vector<Group> groups;
         groups.push_back({&scene, {}, Affine(Identity), true, 0});
         size_t population = scene.Triangles.size();
-        for (const auto& instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
         {
             if (instance.GeometryIndex >= scene.Geometries.size() ||
                 !scene.Geometries[instance.GeometryIndex])
                 throw std::invalid_argument("Dicing instance references missing geometry");
             if (!ValidateRigidMotion(instance.Motion, result.Error))
                 return result;
-            const auto* geometry = scene.Geometries[instance.GeometryIndex].get();
+            const Arvo::RayTracing::SceneGeometry* geometry = scene.Geometries[instance.GeometryIndex].get();
             population += geometry->Triangles.size();
             groups.push_back({geometry, instance, Affine(instance.ObjectToWorld), false,
                               instance.Motion.Enabled ? uint32_t(groups.size()) : 0});
@@ -251,13 +258,13 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         bool selected = false;
         for (uint32_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex)
         {
-            const auto& group = groups[groupIndex];
+            const Arvo::RayTracing::Group& group = groups[groupIndex];
             if (displace)
-                for (const auto& sphere : group.Source->Spheres)
+                for (const Arvo::RayTracing::Sphere& sphere : group.Source->Spheres)
                     if (sphere.MaterialIndex == options.DisplacementMaterial)
                         throw std::invalid_argument("Displacement currently requires triangle meshes; "
                                                     "analytic sphere patches are not implemented");
-            for (const auto& triangle : group.Source->Triangles)
+            for (const Arvo::RayTracing::Triangle& triangle : group.Source->Triangles)
             {
                 if (Stopped(cancelled))
                 {
@@ -276,7 +283,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 uint32_t ids[3]{};
                 for (uint32_t corner = 0; corner < 3; ++corner)
                 {
-                    auto p = Affine::Point(group.Transform.Forward, positions[corner]);
+                    Arvo::RayTracing::Float3 p = Affine::Point(group.Transform.Forward, positions[corner]);
                     if (!Finite(p) || !Finite(normals[corner]) || !Finite(colors[corner]) ||
                         !std::isfinite(texcoords[corner].X) || !std::isfinite(texcoords[corner].Y))
                         throw std::invalid_argument("Nonfinite micropolygon input attributes");
@@ -314,14 +321,14 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 cancel();
                 return result;
             }
-            const auto ids = patches[index].CornerIds;
+            const Arvo::RayTracing::MicropolygonData::UInt4 ids = patches[index].CornerIds;
             const uint32_t vertices[]{ids.X, ids.Y, ids.Z};
             for (uint32_t edge = 0; edge < 3; ++edge)
             {
-                auto a = vertices[edge], b = vertices[(edge + 1) % 3];
+                uint32_t a = vertices[edge], b = vertices[(edge + 1) % 3];
                 if (a > b)
                     std::swap(a, b);
-                const auto inserted = edges.emplace(std::make_pair(a, b), index);
+                const std::pair<std::map<std::pair<uint32_t, uint32_t>, uint32_t>::iterator, bool> inserted = edges.emplace(std::make_pair(a, b), index);
                 if (!inserted.second)
                     connectivity.Join(index, inserted.first->second);
             }
@@ -331,7 +338,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
             patches[index].Metadata.Z =
                 componentIds.emplace(connectivity.Find(index), uint32_t(componentIds.size())).first->second;
         std::vector<bool> displaced(componentIds.size(), false);
-        for (const auto& patch : patches)
+        for (const Arvo::RayTracing::MicropolygonData::Patch& patch : patches)
             if (displace && patch.Metadata.X == options.DisplacementMaterial)
             {
                 displaced[patch.Metadata.Z] = true;
@@ -339,13 +346,13 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
             }
         if (displace && !selected)
             throw std::invalid_argument("Displacement material has no triangle geometry");
-        for (auto& patch : patches)
+        for (Arvo::RayTracing::MicropolygonData::Patch& patch : patches)
             if (displaced[patch.Metadata.Z])
             {
                 if (scene.Materials[patch.Metadata.X].SampledEmitter)
                     throw std::invalid_argument("A displaced component intersects an analytic emitter proxy; "
                                                 "edit the light geometry instead");
-                for (const auto& vertex : patch.Corners)
+                for (const Arvo::RayTracing::MicropolygonData::Vertex& vertex : patch.Corners)
                     if (!std::isfinite(vertex.Position.X / options.Wavelength) ||
                         !std::isfinite(vertex.Position.Y + std::abs(options.Amplitude)) ||
                         !std::isfinite(vertex.Position.Y - std::abs(options.Amplitude)))
@@ -354,9 +361,9 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 patch.Metadata.Y |= M::Displace;
             }
         M::Controls controls;
-        const auto forward = Normalize(camera.Target - camera.Position);
-        const auto right = Normalize(Cross(forward, camera.Up));
-        const auto up = Cross(right, forward);
+        const Arvo::RayTracing::Float3 forward = Normalize(camera.Target - camera.Position);
+        const Arvo::RayTracing::Float3 right = Normalize(Cross(forward, camera.Up));
+        const Arvo::RayTracing::Float3 up = Cross(right, forward);
         const float halfHeight = std::tan(camera.VerticalFieldOfViewDegrees * Pi / 360);
         controls.CameraPositionTarget = Pack(camera.Position);
         controls.CameraPositionTarget.W = options.TargetEdgePixels;
@@ -364,7 +371,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         controls.CameraForwardHalfHeight.W = halfHeight;
         controls.CameraRightHalfWidth = Pack(right);
         controls.CameraRightHalfWidth.W =
-            halfHeight * float(FullImageWidth(settings)) / FullImageHeight(settings);
+            halfHeight * float(FullImageWidth(settings)) / FullImageHeight(settings) * camera.PixelAspectRatio;
         controls.CameraUpAmplitude = Pack(up);
         controls.CameraUpAmplitude.W = options.Amplitude;
         controls.Wave = {options.Wavelength, options.PhaseCycles - std::floor(options.PhaseCycles), 0, 0};
@@ -380,11 +387,11 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         fingerprint.Vector(controls.Wave);
         fingerprint.Vector(controls.Populations);
         fingerprint.Vector(controls.Extent);
-        for (const auto& patch : patches)
+        for (const Arvo::RayTracing::MicropolygonData::Patch& patch : patches)
         {
             fingerprint.Vector(patch.Metadata);
             fingerprint.Vector(patch.CornerIds);
-            for (const auto& vertex : patch.Corners)
+            for (const Arvo::RayTracing::MicropolygonData::Vertex& vertex : patch.Corners)
             {
                 fingerprint.Vector(vertex.Position);
                 fingerprint.Vector(vertex.Normal);
@@ -392,7 +399,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 fingerprint.Vector(vertex.TexCoord);
             }
         }
-        auto plan = std::make_shared<MicropolygonPlan>();
+        std::shared_ptr<MicropolygonPlan> plan = std::make_shared<MicropolygonPlan>();
         plan->Fingerprint = fingerprint.Get();
         if (settings.DicingPlan)
         {
@@ -420,7 +427,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         }
         if (plan->Components.size() != componentIds.size())
             throw std::runtime_error("Incomplete native dicing plan");
-        for (auto word : plan->Components)
+        for (unsigned int word : plan->Components)
         {
             if ((word & ~(M::LevelMask | M::LevelClamped)) || (word & M::LevelMask) > options.MaximumLevel ||
                 ((word & M::LevelClamped) && (word & M::LevelMask) != options.MaximumLevel))
@@ -430,9 +437,9 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         std::vector<M::Range> ranges;
         ranges.reserve(patches.size());
         uint64_t total = 0;
-        for (const auto& patch : patches)
+        for (const Arvo::RayTracing::MicropolygonData::Patch& patch : patches)
         {
-            const auto word = plan->Components[patch.Metadata.Z];
+            const unsigned int word = plan->Components[patch.Metadata.Z];
             const uint32_t segments = 1u << (word & M::LevelMask);
             const uint64_t next = total + uint64_t(segments) * segments;
             if (next > options.TriangleBudget)
@@ -458,7 +465,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         }
         if (words.size() != total * M::OutputTriangleWords)
             throw std::runtime_error("Incomplete native micropolygon geometry");
-        auto prepared = std::make_shared<Scene>(scene);
+        std::shared_ptr<Scene> prepared = std::make_shared<Scene>(scene);
         prepared->Triangles.clear();
         prepared->Geometries.clear();
         prepared->Instances.clear();
@@ -473,10 +480,10 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
             outputGroups[group]->Triangles.reserve(groupPopulations[group]);
         for (size_t patchIndex = 0; patchIndex < patches.size(); ++patchIndex)
         {
-            const auto& patch = patches[patchIndex];
-            const auto& group = groups[patch.Metadata.W];
-            auto& destination = group.Root ? prepared->Triangles : outputGroups[patch.Metadata.W]->Triangles;
-            const auto range = ranges[patchIndex];
+            const Arvo::RayTracing::MicropolygonData::Patch& patch = patches[patchIndex];
+            const Arvo::RayTracing::Group& group = groups[patch.Metadata.W];
+            std::vector<Triangle>& destination = group.Root ? prepared->Triangles : outputGroups[patch.Metadata.W]->Triangles;
+            const Arvo::RayTracing::MicropolygonData::Range range = ranges[patchIndex];
             for (uint32_t index = range.First; index < range.End; ++index)
             {
                 if (Stopped(cancelled))
@@ -486,7 +493,7 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 }
                 M::OutputTriangle emitted;
                 std::memcpy(&emitted, words.data() + size_t(index) * M::OutputTriangleWords, sizeof(emitted));
-                for (auto& vertex : emitted.Corners)
+                for (Arvo::RayTracing::MicropolygonData::Vertex& vertex : emitted.Corners)
                 {
                     if (!Finite(Unpack(vertex.Position)) || !Finite(Unpack(vertex.Normal)) ||
                         !Finite(Unpack(vertex.Color)) || !std::isfinite(vertex.TexCoord.X) ||
@@ -506,9 +513,9 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 }
                 if (group.Instance.Motion.Enabled && group.Transform.Mirrored)
                     std::swap(emitted.Corners[1], emitted.Corners[2]);
-                const auto& a = emitted.Corners[0];
-                const auto& b = emitted.Corners[1];
-                const auto& c = emitted.Corners[2];
+                const Arvo::RayTracing::MicropolygonData::Vertex& a = emitted.Corners[0];
+                const Arvo::RayTracing::MicropolygonData::Vertex& b = emitted.Corners[1];
+                const Arvo::RayTracing::MicropolygonData::Vertex& c = emitted.Corners[2];
                 Triangle triangle;
                 triangle.Position0 = Unpack(a.Position);
                 triangle.Position1 = Unpack(b.Position);
@@ -529,10 +536,10 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         }
         for (uint32_t groupIndex = 1; groupIndex < groups.size(); ++groupIndex)
         {
-            const auto& group = groups[groupIndex];
+            const Arvo::RayTracing::Group& group = groups[groupIndex];
             if (!outputGroups[groupIndex]->Triangles.empty())
             {
-                auto instance = group.Instance;
+                Arvo::RayTracing::GeometryInstance instance = group.Instance;
                 instance.GeometryIndex = uint32_t(prepared->Geometries.size());
                 if (!instance.Motion.Enabled)
                     instance.ObjectToWorld = Identity;
@@ -542,9 +549,9 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
             }
             if (!group.Source->Spheres.empty())
             {
-                auto spheres = std::make_shared<SceneGeometry>();
+                std::shared_ptr<SceneGeometry> spheres = std::make_shared<SceneGeometry>();
                 spheres->Spheres = group.Source->Spheres;
-                auto instance = group.Instance;
+                Arvo::RayTracing::GeometryInstance instance = group.Instance;
                 instance.GeometryIndex = uint32_t(prepared->Geometries.size());
                 prepared->Geometries.push_back(std::move(spheres));
                 prepared->Instances.push_back(instance);

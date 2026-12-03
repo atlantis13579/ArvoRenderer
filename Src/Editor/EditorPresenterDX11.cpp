@@ -175,7 +175,8 @@ struct EditorPresenterDX11::Impl
         SafeRelease(SwapChain);
         // Flush deferred destruction before another API creates a swapchain
         // for this window; ClearState above releases all context-held views.
-        if (Context != nullptr) Context->Flush();
+        if (Context != nullptr)
+            Context->Flush();
         SafeRelease(Context);
         SafeRelease(Device);
         Window = nullptr;

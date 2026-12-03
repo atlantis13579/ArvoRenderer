@@ -10,10 +10,10 @@ __device__ MotionCameraRay SampleCameraMotion(float3 origin, float3 direction, f
 {
     if (!exposure.Enabled && !exposure.SceneEnabled)
         return {origin, direction, 0};
-    const auto time = SampleShutter({exposure.Open, exposure.Close}, variate);
+    const MotionTimeSample time = SampleShutter({exposure.Open, exposure.Close}, variate);
     if (!exposure.Enabled)
         return {origin, direction, time.Time};
-    const auto pose = InterpolateMotion(exposure.Motion, time.Time);
+    const MotionPose pose = InterpolateMotion(exposure.Motion, time.Time);
     const float3 relative = make_float3(origin.x - pivot.x, origin.y - pivot.y, origin.z - pivot.z);
     const float3 moved = TransformMotionPoint(pose, relative);
     // Preserve the lens offset and ray interval under the same rigid pose.

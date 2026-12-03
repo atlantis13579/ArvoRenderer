@@ -50,10 +50,11 @@ namespace Arvo::RayTracing::CudaKd
                 root.Maximum.fill(std::numeric_limits<float>::lowest());
                 for (std::size_t index = 0; index < Primitives.size(); ++index)
                 {
-                    if (index % CancellationStride == 0 && Cancelled()) return false;
+                    if (index % CancellationStride == 0 && Cancelled())
+                        return false;
                     for (std::uint32_t axis = 0; axis < LeafAxis; ++axis)
                     {
-                        const auto& primitive = Primitives[index];
+                        const Arvo::RayTracing::CudaKd::Primitive& primitive = Primitives[index];
                         if (!std::isfinite(primitive.Minimum[axis]) || !std::isfinite(primitive.Maximum[axis]))
                         {
                             InvalidBounds = true;
@@ -75,8 +76,9 @@ namespace Arvo::RayTracing::CudaKd
 
             bool Subdivide(Node cell, const std::vector<std::uint32_t>& indices, std::uint32_t depth)
             {
-                if (Cancelled()) return false;
-                const auto nodeIndex = static_cast<std::uint32_t>(Nodes.size());
+                if (Cancelled())
+                    return false;
+                const std::uint32_t nodeIndex = static_cast<std::uint32_t>(Nodes.size());
                 Nodes.push_back(cell);
                 const double parentArea = Area(cell);
                 double bestCost = IntersectionCost * indices.size();
@@ -93,18 +95,22 @@ namespace Arvo::RayTracing::CudaKd
                             const double fraction = static_cast<double>(candidate) / PlaneIntervalCount;
                             const float plane = static_cast<float>(
                                 (1.0 - fraction) * cell.Minimum[axis] + fraction * cell.Maximum[axis]);
-                            if (!(plane > cell.Minimum[axis] && plane < cell.Maximum[axis])) continue;
+                            if (!(plane > cell.Minimum[axis] && plane < cell.Maximum[axis]))
+                                continue;
                             std::size_t belowCount = 0, aboveCount = 0;
                             for (std::size_t offset = 0; offset < indices.size(); ++offset)
                             {
-                                if (offset % CancellationStride == 0 && Cancelled()) return false;
+                                if (offset % CancellationStride == 0 && Cancelled())
+                                    return false;
                                 const Primitive& primitive = Primitives[indices[offset]];
                                 belowCount += primitive.Minimum[axis] <= plane;
                                 aboveCount += primitive.Maximum[axis] >= plane;
                             }
-                            if (belowCount == indices.size() && aboveCount == indices.size()) continue;
+                            if (belowCount == indices.size() && aboveCount == indices.size())
+                                continue;
                             const std::size_t duplication = belowCount + aboveCount - indices.size();
-                            if (duplication > ReferenceLimit - ReferenceSlots) continue;
+                            if (duplication > ReferenceLimit - ReferenceSlots)
+                                continue;
                             Node below = cell, above = cell;
                             below.Maximum[axis] = plane;
                             above.Minimum[axis] = plane;
@@ -127,7 +133,8 @@ namespace Arvo::RayTracing::CudaKd
                     Nodes[nodeIndex].ReferenceCount = static_cast<std::uint32_t>(indices.size());
                     for (std::size_t offset = 0; offset < indices.size(); ++offset)
                     {
-                        if (offset % CancellationStride == 0 && Cancelled()) return false;
+                        if (offset % CancellationStride == 0 && Cancelled())
+                            return false;
                         References.push_back(Primitives[indices[offset]].Reference);
                     }
                     return true;
@@ -139,17 +146,21 @@ namespace Arvo::RayTracing::CudaKd
                 above.reserve(bestAbove);
                 for (std::size_t offset = 0; offset < indices.size(); ++offset)
                 {
-                    if (offset % CancellationStride == 0 && Cancelled()) return false;
-                    const auto index = indices[offset];
-                    if (Primitives[index].Minimum[bestAxis] <= bestPlane) below.push_back(index);
-                    if (Primitives[index].Maximum[bestAxis] >= bestPlane) above.push_back(index);
+                    if (offset % CancellationStride == 0 && Cancelled())
+                        return false;
+                    const unsigned int index = indices[offset];
+                    if (Primitives[index].Minimum[bestAxis] <= bestPlane)
+                        below.push_back(index);
+                    if (Primitives[index].Maximum[bestAxis] >= bestPlane)
+                        above.push_back(index);
                 }
                 Nodes[nodeIndex].SplitAxis = bestAxis;
                 Nodes[nodeIndex].SplitPosition = bestPlane;
                 Node belowCell = cell, aboveCell = cell;
                 belowCell.Maximum[bestAxis] = bestPlane;
                 aboveCell.Minimum[bestAxis] = bestPlane;
-                if (!Subdivide(belowCell, below, depth + 1)) return false;
+                if (!Subdivide(belowCell, below, depth + 1))
+                    return false;
                 Nodes[nodeIndex].AboveChild = static_cast<std::uint32_t>(Nodes.size());
                 return Subdivide(aboveCell, above, depth + 1);
             }
@@ -171,9 +182,11 @@ namespace Arvo::RayTracing::CudaKd
     {
         nodes.clear();
         references.clear();
-        if (primitives.empty()) return true;
+        if (primitives.empty())
+            return true;
         Builder builder(primitives, nodes, references, cancellation);
-        if (builder.Run()) return true;
+        if (builder.Run())
+            return true;
         nodes.clear();
         references.clear();
         error = builder.InvalidBounds ? "CUDA kd-tree requires finite primitive bounds."

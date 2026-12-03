@@ -1,4 +1,5 @@
 #include "EmitterData.hlsl"
+#include "EmitterTextures.hlsl"
 // The root program supplies this backend's LightSelection, LightEmission and
 // SurfaceEmission leaves. Source PMF is discrete; conditional PDFs keep their
 // own measures. Only Weight is divided by source PMF, exactly once. A null
@@ -46,7 +47,7 @@ EmitterEndpoint SampleEmitterEndpoint(StructuredBuffer<PackedEmitter> sources, u
     endpoint.EmitterIndex = InvalidSelectedEmitter;
     endpoint.Primitive = InvalidSelectedEmitter;
     endpoint.SelectionProbability = 0;
-    EmitterSelection selection = SelectEmitter(count, sourceU);
+    EmitterSelection selection = SelectEmitter(sources, count, sourceU);
     if (!(selection.Probability > 0))
         return endpoint;
     PackedEmitter record = sources[selection.Index];
@@ -60,11 +61,13 @@ EmitterEndpoint SampleEmitterEndpoint(StructuredBuffer<PackedEmitter> sources, u
         endpoint.Emission.Origin = sample.Origin;
         endpoint.Emission.Direction = sample.Direction;
         endpoint.Emission.Normal = sample.Normal;
-        endpoint.Emission.Value = sample.Value;
-        endpoint.Emission.Weight = sample.Weight;
+        const float coverage = EmitterOpacity(record, positionU);
+        const float3 scale = EmitterTextureScale(record, positionU) * coverage;
+        endpoint.Emission.Value = sample.Value * scale;
+        endpoint.Emission.Weight = sample.Weight * scale;
         endpoint.Emission.PositionPdf = sample.PositionPdf;
         endpoint.Emission.DirectionPdf = sample.DirectionPdf;
-        endpoint.Emission.Flags = sample.Flags;
+        endpoint.Emission.Flags = coverage > 0 ? sample.Flags : 0;
     }
     else
         endpoint.Emission =
@@ -79,7 +82,7 @@ EmitterEndpointDensity EmitterEndpointPdf(StructuredBuffer<PackedEmitter> source
                                           float3 direction)
 {
     EmitterEndpointDensity result;
-    result.SelectionProbability = EmitterProbability(count, index);
+    result.SelectionProbability = EmitterProbability(sources, count, index);
     result.Position = 0;
     result.Direction = 0;
     result.Flags = 0;

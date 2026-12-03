@@ -52,8 +52,10 @@ namespace RayTracing
         const CancellationToken& cancellation) const
     {
         RayQueryResult result;
-        if (cancellation.IsCancellationRequested()) result.Status = RenderStatus::Cancelled;
-        else result.Error = "Metal compute ray tracing is available only on Apple platforms.";
+        if (cancellation.IsCancellationRequested())
+            result.Status = RenderStatus::Cancelled;
+        else
+            result.Error = "Metal compute ray tracing is available only on Apple platforms.";
         return result;
     }
 

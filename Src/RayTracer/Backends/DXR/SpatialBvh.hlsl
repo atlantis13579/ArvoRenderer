@@ -33,7 +33,8 @@ bool SpatialBoxInterval(SpatialNode node, float3 origin, float3 direction, float
     {
         if (direction[axis] == 0.0)
         {
-            if (origin[axis] < node.Minimum[axis] || origin[axis] > node.Maximum[axis]) return false;
+            if (origin[axis] < node.Minimum[axis] || origin[axis] > node.Maximum[axis])
+                return false;
         }
         else
         {
@@ -41,7 +42,8 @@ bool SpatialBoxInterval(SpatialNode node, float3 origin, float3 direction, float
             float last = (node.Maximum[axis] - origin[axis]) / direction[axis];
             entry = max(entry, min(first, last));
             exit = min(exit, max(first, last));
-            if (entry > exit) return false;
+            if (entry > exit)
+                return false;
         }
     }
     return true;
@@ -50,7 +52,8 @@ Payload CastSpatialBvhRay(float3 origin, float3 direction, float minimumDistance
                           InstanceGeometry geometry)
 {
     Payload closest = MissPayload(maximumDistance);
-    if (geometry.NodeCount == 0 || minimumDistance >= maximumDistance) return closest;
+    if (geometry.NodeCount == 0 || minimumDistance >= maximumDistance)
+        return closest;
     uint nodeIndex = 0;
     while (nodeIndex < geometry.NodeCount)
     {

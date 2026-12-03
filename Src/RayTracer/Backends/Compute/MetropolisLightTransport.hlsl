@@ -96,7 +96,7 @@ static const double MltDoubleMaximum = 1.7976931348623157e308L;
 #include "EmitterData.hlsl"
 struct TextureRecord
 {
-    uint OffsetTexels, Width, Height, Reserved;
+    uint OffsetTexels, Width, Height, Format;
 };
 struct MltPath
 {
@@ -232,21 +232,12 @@ RayData MltRay(float3 origin, float3 direction, float maximum = MaximumRayDistan
     ray.MaximumDistance = maximum;
     return ray;
 }
-float MltLinear(uint channel)
-{
-    static const float ByteMaximum = 255, Threshold = 0.04045f, LinearScale = 12.92f;
-    static const float Offset = 0.055f, Scale = 1.055f, Exponent = 2.4f;
-    float encoded = channel / ByteMaximum;
-    return encoded <= Threshold ? encoded / LinearScale : pow((encoded + Offset) / Scale, Exponent);
-}
 float3 MltTexel(TextureRecord image, int2 coordinate)
 {
     int2 size = int2(image.Width, image.Height);
     coordinate = (coordinate % size + size) % size;
-    uint packed = TextureTexels[image.OffsetTexels + coordinate.y * image.Width + coordinate.x];
-    static const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(MltLinear(packed & ByteMask), MltLinear((packed >> GreenShift) & ByteMask),
-                  MltLinear((packed >> BlueShift) & ByteMask));
+    return TextureReadReflectance(TextureTexels, image.OffsetTexels +
+        (coordinate.y * image.Width + coordinate.x) * TextureWordStride(image.Format), image.Format);
 }
 float3 MltColor(HitData hit)
 {
@@ -255,7 +246,7 @@ float3 MltColor(HitData hit)
         return hit.Color;
     TextureRecord image = Textures[imageIndex];
     if (!image.Width || !image.Height || image.OffsetTexels > TextureTexelCount ||
-        image.Height > (TextureTexelCount - image.OffsetTexels) / image.Width)
+        image.Height > ((TextureTexelCount - image.OffsetTexels) / TextureWordStride(image.Format)) / image.Width)
         return hit.Color;
     float2 texel =
         frac(float2(hit.TexCoord.x, 1 - hit.TexCoord.y)) * float2(image.Width, image.Height) - 0.5f;
@@ -277,7 +268,7 @@ uint MltFindSource(uint primitive, bool sky)
 float3 MltEmission(PackedEmitter source, float3 outward)
 {
     if (source.Kind == PackedEmitterEnvironment)
-        return lerp(source.BackgroundBottom, source.BackgroundTop, (1 - outward.y) / 2);
+        return EnvironmentRadiance(source.BackgroundBottom, source.BackgroundTop, -outward);
     if (source.Kind == PackedEmitterRectangle)
         return dot(source.Direction, outward) > 0 ? source.Strength / (source.Width * source.Height) : 0;
     return source.Strength;
@@ -383,12 +374,13 @@ float3 MltDirect(inout MltPrimary primary, uint dimension, SurfaceBsdf surface, 
         return 0;
     float angularPdf = infinite || delta ? density : geometry > 0 ? density / geometry : 0;
     float weight = delta ? 1 : MltMis(angularPdf, evaluation.Pdf * continuousFraction);
-    float3 value = evaluation.Value * MltEmission(Emitters[endpoint.EmitterIndex], -direction) *
+    float3 value = evaluation.Value * (IsSurfaceEmitter(Emitters[endpoint.EmitterIndex]) ? sample.Value : MltEmission(Emitters[endpoint.EmitterIndex], -direction)) *
                    (continuousFraction * abs(dot(surface.Normal, direction)) * geometry * weight / density);
     float connectionMeanFreePath = surface.Material.Optical.w > 0
         ? (dot(surface.GeometricNormal, direction) < 0 ? surface.Material.Optical.w : 0)
         : currentInterior;
-    if (connectionMeanFreePath > 0) value *= exp(-distance / connectionMeanFreePath);
+    if (connectionMeanFreePath > 0)
+        value *= exp(-distance / connectionMeanFreePath);
     if (!all(isfinite(value)) || !any(value > 0))
         return value;
     float3 origin = SurfaceOffset(surface, position, direction);
@@ -411,37 +403,43 @@ float3 MltInteriorDirect(inout MltPrimary primary, uint dimension, float3 positi
         MltSample(primary, dimension + LightChoice), MltPair(primary, dimension + LightPosition),
         MltPair(primary, dimension + LightDirection));
     EmissionSample sample = endpoint.Emission;
-    if (!(sample.Flags & EmissionValid)) return 0;
+    if (!(sample.Flags & EmissionValid))
+        return 0;
     bool infinite = (sample.Flags & EmissionInfinite) != 0;
     bool deltaPosition = (sample.Flags & EmissionDeltaPosition) != 0;
     bool delta = (sample.Flags & (EmissionDeltaPosition | EmissionDeltaDirection)) != 0;
-    if (!delta && !(TransportFlags & NeeBit)) return 0;
+    if (!delta && !(TransportFlags & NeeBit))
+        return 0;
     float3 direction = -sample.Direction;
     float distance = MaximumRayDistance, geometry = 1;
     if (!infinite)
     {
         float3 segment = sample.Origin - position;
         float squared = dot(segment, segment);
-        if (!(squared > 0) || !isfinite(squared)) return 0;
+        if (!(squared > 0) || !isfinite(squared))
+            return 0;
         distance = sqrt(squared);
         direction = segment / distance;
         geometry = (deltaPosition ? 1 : abs(dot(sample.Normal, direction))) / squared;
     }
     float density = endpoint.SelectionProbability * (infinite ? sample.DirectionPdf : sample.PositionPdf);
-    if (!(density > 0) || !(geometry > 0)) return 0;
+    if (!(density > 0) || !(geometry > 0))
+        return 0;
     float sampledPdf = delta ? density : infinite ? density : density / geometry;
     float phase = SubsurfacePhase(dot(incoming, direction), interior.ConductorIndex.w);
     float phasePdf = (TransportFlags & ImportanceBit) != 0 ? phase : 1 / (4 * Pi);
     float mis = delta ? 1 : MltMis(sampledPdf, phasePdf);
-    float3 value = MltEmission(Emitters[endpoint.EmitterIndex], -direction)
+    float3 value = (IsSurfaceEmitter(Emitters[endpoint.EmitterIndex]) ? sample.Value : MltEmission(Emitters[endpoint.EmitterIndex], -direction))
         * (phase * geometry * mis / density * exp(-distance / interior.Optical.w));
-    if (!all(isfinite(value)) || !any(value > 0)) return value;
+    if (!all(isfinite(value)) || !any(value > 0))
+        return value;
     if (!infinite)
     {
         float3 target = deltaPosition ? sample.Origin : MltOffset(sample.Origin, sample.Normal, -direction);
         float3 segment = target - position;
         distance = length(segment);
-        if (!(distance > RayEpsilon)) return 0;
+        if (!(distance > RayEpsilon))
+            return 0;
         direction = segment / distance;
         distance -= RayEpsilon;
     }
@@ -506,27 +504,40 @@ MltPath MltEvaluate(inout MltPrimary primary, inout MltStatistics statistics)
                 interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
                 ray.Direction, endpoint, MltSample(primary, dimension + InteriorFreeFlight));
             beta *= flight.Weight;
-            if (!all(isfinite(beta))) { MltFail(); return result; }
-            if (!any(beta > 0)) break;
+            if (!all(isfinite(beta)))
+            {
+                MltFail();
+                return result;
+            }
+            if (!any(beta > 0))
+                break;
             if (flight.Scattered != 0)
             {
-                if (depth > MaxReflectionBounces) break;
+                if (depth > MaxReflectionBounces)
+                    break;
                 float3 position = ray.Origin + ray.Direction * flight.Distance;
                 result.Radiance += beta * MltInteriorDirect(primary, dimension, position,
                     ray.Direction, interior, statistics);
                 SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                     interior.ConductorIndex.w, MltPair(primary, dimension + InteriorPhaseDirection),
                     (TransportFlags & ImportanceBit) != 0);
-                if (!(phase.Pdf > 0)) break;
+                if (!(phase.Pdf > 0))
+                    break;
                 beta *= phase.Weight;
-                if (!all(isfinite(beta))) { MltFail(); return result; }
-                if (!any(beta > 0)) break;
+                if (!all(isfinite(beta)))
+                {
+                    MltFail();
+                    return result;
+                }
+                if (!any(beta > 0))
+                    break;
                 if ((TransportFlags & RouletteBit) && depth + 1 >= RouletteStartDepth)
                 {
                     static const float MinimumSurvival = 0.05f, MaximumSurvival = 0.95f;
                     float survival = clamp(max(beta.x, max(beta.y, beta.z)) * etaScale,
                         MinimumSurvival, MaximumSurvival);
-                    if (MltSample(primary, dimension + RouletteChoice) >= survival) break;
+                    if (MltSample(primary, dimension + RouletteChoice) >= survival)
+                        break;
                     beta /= survival;
                 }
                 previous = position;
@@ -546,7 +557,7 @@ MltPath MltEvaluate(inout MltPrimary primary, inout MltStatistics statistics)
                 rectangle != InvalidPrimitiveIndex ? Emitters[source].Direction : hit.GeometricNormal;
             float weight = MltEmissionMis(source, normal, -ray.Direction, previous, position, sky,
                                           previousDelta, previousPdf);
-            result.Radiance += beta * MltEmission(Emitters[source], -ray.Direction) * weight;
+            result.Radiance += beta * (IsSurfaceEmitter(Emitters[source]) ? EmitterHitValue(Emitters[source], hit.TexCoord, hit.HasTexCoord) : MltEmission(Emitters[source], -ray.Direction)) * weight;
         }
         if (sky || rectangle != InvalidPrimitiveIndex || depth > MaxReflectionBounces)
             break;

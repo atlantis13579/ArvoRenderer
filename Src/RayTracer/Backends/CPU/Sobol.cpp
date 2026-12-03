@@ -37,7 +37,8 @@ uint32_t Scramble(uint32_t value, uint32_t seed)
 uint32_t Permute(uint32_t index, uint32_t count, uint32_t seed)
 {
     uint32_t mask = 1u;
-    while (mask < count) mask <<= 1u;
+    while (mask < count)
+        mask <<= 1u;
     --mask;
     // Each masked odd multiply and triangular XOR is bijective. Cycle walking
     // restricts the permutation to [0,count), including non-power-of-two counts.
@@ -64,7 +65,8 @@ Float2 SobolSample(const SampleContext& context, uint32_t dimension)
     uint32_t second = 0, direction = LeadingBit;
     for (uint32_t bits = index; bits; bits >>= 1u)
     {
-        if (bits & 1u) second ^= direction;
+        if (bits & 1u)
+            second ^= direction;
         direction ^= direction >> 1u;
     }
     return {static_cast<float>(Scramble(ReverseBits(index), seed) >> DiscardedBits) / MantissaRange,

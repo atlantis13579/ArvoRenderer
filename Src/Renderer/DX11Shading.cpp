@@ -45,10 +45,16 @@ cbuffer PhysicalConstants : register(b1)
     float4 PhysicalEnvironmentTop;
     float4 PhysicalEnvironmentBottom;
     float4 PhysicalSubsurface;
+    float4 PhysicalAbsorptionThickness;
 };
 bool RasterSubsurfaceEnabled()
 {
     return (uint)PhysicalScattering.x == RasterDielectric && PhysicalSubsurface.x > 0;
+}
+bool RasterDielectricTransmission()
+{
+    return (uint)PhysicalScattering.x == RasterDielectric && !RasterSubsurfaceEnabled() &&
+           RenderParameters.w > 0.5f;
 }
 
 cbuffer MediumConstants : register(b2)
@@ -74,6 +80,7 @@ Texture2D<float> ShadowMap : register(t{{SHADOWMAP_BINDING}});
 Texture2D<float4> DiffuseMap : register(t{{DIFFUSEMAP_BINDING}});
 Texture2D<float4> NormalMap : register(t{{NORMALMAP_BINDING}});
 Texture2D<float4> OpacityMap : register(t{{OPACITYMAP_BINDING}});
+Texture2D<float4> RefractionBackground : register(t4);
 SamplerState SurfaceSampler : register(s{{SURFACESAMPLER_BINDING}});
 
 float3 SRGBToLinear(float3 color)
@@ -371,13 +378,16 @@ float RasterMediumVisibility(uint index, float3 position)
         return 1;
     const float4 lightPosition = mul(LightViewProjection, float4(position, 1));
     const float ProjectionTolerance = 1.0e-7f;
-    if (abs(lightPosition.w) <= ProjectionTolerance) return 1;
+    if (abs(lightPosition.w) <= ProjectionTolerance)
+        return 1;
     const float3 projected = lightPosition.xyz / lightPosition.w;
     const float2 uv = float2(projected.x * 0.5f + 0.5f, 0.5f - projected.y * 0.5f);
-    if (any(uv < 0) || any(uv > 1) || projected.z < 0 || projected.z > 1) return 1;
+    if (any(uv < 0) || any(uv > 1) || projected.z < 0 || projected.z > 1)
+        return 1;
     uint width, height;
     ShadowMap.GetDimensions(width, height);
-    if (width == 0 || height == 0) return 1;
+    if (width == 0 || height == 0)
+        return 1;
     const float2 texel = uv * float2(width, height) - 0.5f;
     const int2 base = int2(floor(texel));
     const float2 blend = frac(texel);
@@ -390,7 +400,8 @@ float RasterMediumVisibility(uint index, float3 position)
         {
             const int2 pixel = clamp(base + int2(x, y), int2(0, 0), int2(width - 1, height - 1));
             const float weight = (x == 0 ? 1 - blend.x : blend.x) * (y == 0 ? 1 - blend.y : blend.y);
-            if (projected.z - ReceiverBias > ShadowMap.Load(int3(pixel, 0))) occlusion += weight;
+            if (projected.z - ReceiverBias > ShadowMap.Load(int3(pixel, 0)))
+                occlusion += weight;
         }
     return 1 - {{SHADOW_STRENGTH}}f * occlusion;
 }
@@ -398,6 +409,7 @@ float RasterMediumVisibility(uint index, float3 position)
 RasterMaterial ResolveRasterMaterial(float3 surfaceBase, bool isFrontFace)
 {
     RasterMaterial material;
+    material.SubsurfaceThickness = PhysicalAbsorptionThickness.w;
     material.Model = (uint)PhysicalScattering.x;
     material.Slope = PhysicalScattering.y;
     material.IncidentIndex = isFrontFace ? PhysicalScattering.z : PhysicalScattering.w;
@@ -415,7 +427,8 @@ float3 DeltaRectangleRadiance(float3 origin, float3 direction, LightConstants li
 {
     const float weight = RasterRectangleRadianceWeight(origin, direction, light.PositionType.xyz,
         emissionDirection, tangent, bitangent, light.AreaSizePadding.xy);
-    if (weight <= 0) return float3(0, 0, 0);
+    if (weight <= 0)
+        return float3(0, 0, 0);
     const float distance = dot(light.PositionType.xyz - origin, emissionDirection) / dot(direction, emissionDirection);
     return max(light.ColorCastShadows.rgb, 0) * max(light.DirectionIntensity.w, 0) * weight *
         RasterMediumTransmission(CurrentRasterMedium(), origin, direction, distance);
@@ -440,11 +453,16 @@ void AccumulateLightSample(
     if (material.Model != RasterLegacy)
     {
         specularLight += radiance * visibility * abs(dot(normal, direction)) *
-                         RasterEvaluateBsdf(material, normal, viewDirection, direction, RasterSubsurfaceEnabled());
+                         RasterEvaluateBsdf(material, normal, viewDirection, direction,
+                             RasterSubsurfaceEnabled() || RasterDielectricTransmission());
         if (RasterSubsurfaceEnabled())
-            specularLight += radiance * visibility * max(dot(normal, direction), 0) *
+        {
+            // Thickness attenuation represents self-occlusion for backlighting.
+            const float scatterVisibility = lerp(visibility, 1, saturate(-dot(normal, direction)));
+            specularLight += radiance * scatterVisibility *
                 RasterSubsurfaceBsdf(material, normal, viewDirection, direction,
-                    PhysicalSubsurface.y, PhysicalSubsurface.z);
+                    PhysicalSubsurface.x, PhysicalSubsurface.y, PhysicalSubsurface.z);
+        }
         return;
     }
     float normalToLight = max(dot(normal, direction), 0.0f);
@@ -461,6 +479,45 @@ void AccumulateLightSample(
         max(dot(normal, halfVector), 0.0f),
         max(MaterialParameters.x, 1.0f));
     specularLight += visibleRadiance * specularAmount;
+}
+
+float RectangleDiffuseIrradiance(float3 position, float3 normal, LightConstants light,
+                                 float3 tangent, float3 bitangent)
+{
+    const float3 center = light.PositionType.xyz - position;
+    const float3 x = tangent * (0.5f * light.AreaSizePadding.x);
+    const float3 y = bitangent * (0.5f * light.AreaSizePadding.y);
+    float3 corners[4] = {center - x - y, center + x - y, center + x + y, center - x + y};
+    float3 clipped[6];
+    uint count = 0;
+    // Clip the spherical polygon to the receiver's upper hemisphere before
+    // integrating its cosine-weighted solid angle along the boundary arcs.
+    for (uint edge = 0; edge < 4; ++edge)
+    {
+        const float3 a = corners[edge], b = corners[(edge + 1) % 4];
+        const float da = dot(normal, a), db = dot(normal, b);
+        if (da >= 0)
+        {
+            clipped[count++] = a;
+        }
+        if ((da >= 0) != (db >= 0))
+        {
+            clipped[count++] = lerp(a, b, da / (da - db));
+        }
+    }
+    float3 integral = 0;
+    for (uint arc = 0; arc < count; ++arc)
+    {
+        const float3 a = NormalizeSafe(clipped[arc], normal);
+        const float3 b = NormalizeSafe(clipped[(arc + 1) % count], normal);
+        const float3 axis = cross(a, b);
+        const float sine = length(axis);
+        if (sine > 1.0e-6f)
+        {
+            integral += axis * (atan2(sine, dot(a, b)) / sine);
+        }
+    }
+    return min(RasterPi, 0.5f * abs(dot(normal, integral)));
 }
 
 void AccumulateSceneLight(
@@ -536,6 +593,20 @@ void AccumulateSceneLight(
     float3 bitangent = NormalizeSafe(
         cross(emissionDirection, tangent),
         float3(0.0f, 0.0f, 1.0f));
+    if (material.Model == RasterDiffuse && MediumMinimumEnabled.w == 0)
+    {
+        // The exact unoccluded rectangle integral avoids the dark bands that a
+        // fixed 4x4 point grid creates near a large ceiling emitter.
+        if (dot(emissionDirection, input.WorldPosition - light.PositionType.xyz) > 0)
+        {
+            const float irradiance = RectangleDiffuseIrradiance(input.WorldPosition, normal,
+                light, tangent, bitangent);
+            const float area = light.AreaSizePadding.x * light.AreaSizePadding.y;
+            specularLight += material.Reflectance * radiance *
+                (visibility * irradiance / (RasterPi * max(area, 1.0e-12f)));
+        }
+        return;
+    }
     bool matched = material.Model == RasterDielectric && material.IncidentIndex == material.TransmittedIndex;
     if ((material.Model == RasterConductor || material.Model == RasterDielectric) &&
         (material.Slope == 0 || matched))
@@ -545,14 +616,15 @@ void AccumulateSceneLight(
         float3 fresnel = RasterFresnel(material, viewCosine);
         specularLight += fresnel * visibility * DeltaRectangleRadiance(input.WorldPosition, reflected,
             light, emissionDirection, tangent, bitangent);
-        if (material.Model == RasterDielectric && !RasterSubsurfaceEnabled())
+        if (material.Model == RasterDielectric && !RasterSubsurfaceEnabled() && !RasterDielectricTransmission())
         {
             float ratio = material.IncidentIndex / material.TransmittedIndex;
             float3 transmitted = RasterRefract(viewDirection, normal, ratio);
             specularLight += (1 - fresnel) * (ratio * ratio * visibility) *
                 DeltaRectangleRadiance(input.WorldPosition, transmitted, light, emissionDirection, tangent, bitangent);
         }
-        if (!RasterSubsurfaceEnabled()) return;
+        if (!RasterSubsurfaceEnabled())
+            return;
     }
     static const int AreaLightStrata = 4;
     static const float AreaLightSampleWeight = 1.0f / (AreaLightStrata * AreaLightStrata);
@@ -589,25 +661,40 @@ void AccumulateSceneLight(
     }
 }
 
-float4 {{FRAGMENT_ENTRY}}(
+)"
+R"(
+struct ColorOutput
+{
+    float4 Color : SV_Target0;
+    float4 Transmission : SV_Target1;
+};
+ColorOutput SurfaceOutput(float3 color, float alpha, float3 transmission)
+{
+    ColorOutput output;
+    output.Color = float4(color, alpha);
+    output.Transmission = float4(transmission, 1 - alpha);
+    return output;
+}
+
+ColorOutput {{FRAGMENT_ENTRY}}(
     VSOutput input,
-    bool isFrontFace : SV_IsFrontFace) : SV_TARGET
+    bool isFrontFace : SV_IsFrontFace)
 {
     if (MediumAbsorptionBackground.w > 0.5f)
     {
         const float3 direction = normalize(input.WorldPosition - CameraLightCount.xyz);
         const float3 sky = RasterIntegrateMedium(CurrentRasterMedium(), CameraLightCount.xyz, direction,
             RasterMediumRayLimit, RasterMediumSky(direction), min((uint)CameraLightCount.w, {{MAX_LIGHTS}}u));
-        return float4(PrepareDisplayLinear(sky), 1);
+        return SurfaceOutput(PrepareDisplayLinear(sky), 1, 0.0.xxx);
     }
     float4 diffuseSample = SampleDiffuse(input.TexCoord);
     float alpha = SurfaceAlpha(input, diffuseSample);
     ApplyAlphaClip(alpha);
     if (RenderParameters.y > 0.5f)
     {
-        return float4(
+        return SurfaceOutput(
             SRGBToLinear(saturate(PipelineColor.rgb)),
-            alpha);
+            alpha, (1 - alpha).xxx);
     }
 
     float3 surfaceBase =
@@ -616,9 +703,23 @@ float4 {{FRAGMENT_ENTRY}}(
         max(diffuseSample.rgb, 0.0f);
     float3 normal = ResolveSurfaceNormal(input, isFrontFace);
     RasterMaterial material = ResolveRasterMaterial(surfaceBase, isFrontFace);
+    if (RasterSubsurfaceEnabled())
+    {
+        const float positionChange = length(ddx(input.WorldPosition)) + length(ddy(input.WorldPosition));
+        const float normalChange = length(ddx(normal)) + length(ddy(normal));
+        const float diameter = 2 * positionChange / max(normalChange, 0.001f);
+        material.SubsurfaceThickness = max(0.001f, min(PhysicalAbsorptionThickness.w, diameter));
+    }
     float3 viewDirection = NormalizeSafe(
         CameraLightCount.xyz - input.WorldPosition,
         normal);
+    const bool transmitting = RasterDielectricTransmission();
+    // The sorted shell pass represents both interfaces once. Drawing the back
+    // surface again would double absorption and depend on triangle index order.
+    if (transmitting && !isFrontFace)
+    {
+        discard;
+    }
     float3 diffuseLight = 0.0f;
     float3 specularLight = 0.0f;
     uint lightCount = min((uint)(CameraLightCount.w + 0.5f), {{MAX_LIGHTS}}u);
@@ -649,18 +750,58 @@ float4 {{FRAGMENT_ENTRY}}(
         color = specularLight + max(MaterialEmissiveColor.rgb, 0) +
                 RasterEnvironmentLighting(material, normal, viewDirection,
                     max(PhysicalEnvironmentTop.rgb, 0), max(PhysicalEnvironmentBottom.rgb, 0),
-                    CurrentRasterMedium(), input.WorldPosition, RasterSubsurfaceEnabled());
+                    CurrentRasterMedium(), input.WorldPosition,
+                    RasterSubsurfaceEnabled() || transmitting);
     if (RasterSubsurfaceEnabled())
         color += RasterSubsurfaceEnvironment(material, normal, viewDirection,
             max(PhysicalEnvironmentTop.rgb, 0), max(PhysicalEnvironmentBottom.rgb, 0),
-            CurrentRasterMedium(), input.WorldPosition, PhysicalSubsurface.y, PhysicalSubsurface.z);
+            CurrentRasterMedium(), input.WorldPosition, PhysicalSubsurface.x, PhysicalSubsurface.y, PhysicalSubsurface.z);
     color = RasterIntegrateMedium(CurrentRasterMedium(), CameraLightCount.xyz, -viewDirection,
         length(input.WorldPosition - CameraLightCount.xyz), color, lightCount);
-    return float4(PrepareDisplayLinear(color), alpha);
+    if (transmitting)
+    {
+        const float cosine = saturate(dot(normal, viewDirection));
+        const float fresnel = RasterDielectricFresnel(cosine, material.IncidentIndex, material.TransmittedIndex);
+        const float ratio = material.IncidentIndex / material.TransmittedIndex;
+        const float transmittedCosine = sqrt(max(0.01f, 1 - ratio * ratio * (1 - cosine * cosine)));
+        const float distance = PhysicalAbsorptionThickness.w / transmittedCosine;
+        const float3 beam = (1 - fresnel) * exp(-max(PhysicalAbsorptionThickness.xyz, 0) * distance);
+        // Project a bounded shell thickness along Snell's refracted direction.
+        // Rough glass samples a linear-light mip footprint, avoiding stochastic
+        // noise. This screen-space approximation has no offscreen information.
+        const float3 refracted = RasterRefract(viewDirection, normal, ratio);
+        const float4 projected = mul(ViewProjection,
+            float4(input.WorldPosition + refracted * distance, 1));
+        uint width, height, levels;
+        RefractionBackground.GetDimensions(0, width, height, levels);
+        const float2 extent = float2(width, height);
+        const float2 straightUv = input.Position.xy / extent;
+        float2 uv = projected.w > 0
+            ? projected.xy / projected.w * float2(0.5f, -0.5f) + 0.5f : straightUv;
+        if (any(uv < 0) || any(uv > 1))
+        {
+            uv = straightUv;
+        }
+        const float footprint = material.Slope * distance * height /
+            max(length(input.WorldPosition - CameraLightCount.xyz), 0.001f);
+        const float level = clamp(log2(max(1.0f, footprint)), 0.0f, float(levels - 1));
+        const float2 margin = min(0.5f, exp2(level) * 0.5f / extent);
+        const float3 background = RefractionBackground.SampleLevel(SurfaceSampler,
+            clamp(uv, margin, 1 - margin), level).rgb;
+        return SurfaceOutput((PrepareDisplayLinear(color) + beam * background) * alpha,
+            alpha, (1 - alpha).xxx);
+    }
+    return SurfaceOutput(PrepareDisplayLinear(color), alpha, (1 - alpha).xxx);
 }
 
 void {{SHADOW_ENTRY}}(VSOutput input)
 {
+    if (RasterDielectricTransmission())
+    {
+        // A single opaque depth map cannot represent refracted shadow paths.
+        // Keep the pool and objects beneath glass illuminated in this preview.
+        discard;
+    }
     float4 diffuseSample = SampleDiffuse(input.TexCoord);
     ApplyShadowAlpha(SurfaceAlpha(input, diffuseSample), input.Position.xy);
 }
@@ -686,20 +827,22 @@ float4 {{OUTLINE_ENTRY}}(VSOutput input) : SV_TARGET
 
 DX11PhysicalConstants BuildDX11PhysicalConstants(const PipelineState& pipeline)
 {
-    const auto& material = pipeline.Scattering;
-    const auto& lighting = pipeline.Lighting;
+    const Arvo::RayTracing::MaterialScattering& material = pipeline.Scattering;
+    const Arvo::Renderer::LightingState& lighting = pipeline.Lighting;
     return {
         {float(material.Model), material.MicrofacetSlope, material.ExteriorIndex, material.InteriorIndex},
         {material.ConductorIndex.X, material.ConductorIndex.Y, material.ConductorIndex.Z, 0},
         {material.ConductorExtinction.X, material.ConductorExtinction.Y, material.ConductorExtinction.Z, 0},
         {lighting.EnvironmentTop.X, lighting.EnvironmentTop.Y, lighting.EnvironmentTop.Z, 0},
         {lighting.EnvironmentBottom.X, lighting.EnvironmentBottom.Y, lighting.EnvironmentBottom.Z, 0},
-        {material.SubsurfaceMeanFreePath, material.SubsurfaceAlbedoScale, material.SubsurfaceAnisotropy, 0}};
+        {material.SubsurfaceMeanFreePath, material.SubsurfaceAlbedoScale, material.SubsurfaceAnisotropy, 0},
+        {material.InteriorAbsorption.X, material.InteriorAbsorption.Y, material.InteriorAbsorption.Z,
+         pipeline.TransmissionThickness}};
 }
 
 DX11MediumConstants BuildDX11MediumConstants(const PipelineState& pipeline)
 {
-    const auto& medium = pipeline.Medium;
+    const Arvo::RayTracing::MediumOptions& medium = pipeline.Medium;
     return {{medium.Minimum.X, medium.Minimum.Y, medium.Minimum.Z, medium.Enabled ? 1.0f : 0.0f},
             {medium.Maximum.X, medium.Maximum.Y, medium.Maximum.Z, medium.Anisotropy},
             {medium.Absorption.X, medium.Absorption.Y, medium.Absorption.Z, pipeline.MediumBackground ? 1.0f : 0.0f},

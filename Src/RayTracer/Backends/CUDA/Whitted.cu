@@ -2,6 +2,8 @@
 // Independent CUDA direct quadrature and deterministic specular branching.
 // Legacy Blinn-Phong materials preserve the current Cornell/Sponza appearance.
 #include <cuda_runtime.h>
+#include "TextureTexels.cuh"
+#include "EnvironmentMap.cuh"
 #include <math_constants.h>
 #include <cfloat>
 #include "InstanceLayout.h"
@@ -109,7 +111,7 @@ namespace
         unsigned int OffsetTexels;
         unsigned int Width;
         unsigned int Height;
-        unsigned int Padding;
+        unsigned int Format;
     };
 
     struct __align__(16) PackedLight
@@ -181,9 +183,12 @@ namespace
         float FocusDistance;
         unsigned int SamplingSeed;
         unsigned int SamplingPadding[3];
+        const PackedMaterial* SurfaceMaterials;
+        const PackedTexture* SurfaceTextureDescriptors;
+        const unsigned* SurfaceTextureTexels;
     };
 
-    static_assert(sizeof(FrameConstants) == 272 && offsetof(FrameConstants, InstanceRecords) == 224
+    static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224
         && offsetof(FrameConstants, InstanceError) == 240, "CUDA instance constant ABI mismatch.");
 
     struct __align__(16) GroupStatistics
@@ -217,7 +222,7 @@ namespace
     };
 
     static_assert(sizeof(PackedTriangle) == 192, "CUDA triangle ABI mismatch.");
-    static_assert(sizeof(PackedMaterial) == 128, "CUDA material ABI mismatch.");
+    static_assert(sizeof(PackedMaterial) == 176, "CUDA material ABI mismatch.");
     static_assert(sizeof(PackedTexture) == 16, "CUDA texture ABI mismatch.");
 
     __device__ Vec3 ToVec3(const Vec4& value)
@@ -245,12 +250,6 @@ namespace
         return {left.X * right.X, left.Y * right.Y, left.Z * right.Z};
     }
 
-    __device__ float SRGBToLinear(float value)
-    {
-        return value <= 0.04045f
-            ? value / 12.92f
-            : powf((value + 0.055f) / 1.055f, 2.4f);
-    }
 
     __device__ unsigned int WrapIndex(long long value, unsigned int size)
     {
@@ -260,13 +259,10 @@ namespace
             wrapped < 0 ? wrapped + signedSize : wrapped);
     }
 
-    __device__ Vec3 DecodeDiffuseTexel(unsigned int packed)
+    __device__ Vec3 ReadDiffuseTexel(const unsigned* words, unsigned address, unsigned format)
     {
-        constexpr float InverseByte = 1.0f / 255.0f;
-        return {
-            SRGBToLinear(static_cast<float>(packed & 0xffu) * InverseByte),
-            SRGBToLinear(static_cast<float>((packed >> 8u) & 0xffu) * InverseByte),
-            SRGBToLinear(static_cast<float>((packed >> 16u) & 0xffu) * InverseByte)};
+        const float3 linear = ArvoCudaTexture::ReadReflectance(words, address, format);
+        return {linear.x, linear.y, linear.z};
     }
 
     __device__ Vec3 SampleDiffuseTexture(
@@ -288,7 +284,7 @@ namespace
         if (descriptor.Width == 0u || descriptor.Height == 0u
             || descriptor.OffsetTexels >= constants.TextureTexelCount
             || texelCount > static_cast<unsigned long long>(
-                constants.TextureTexelCount - descriptor.OffsetTexels))
+                (constants.TextureTexelCount - descriptor.OffsetTexels) / ArvoCudaTexture::WordStride(descriptor.Format)))
         {
             return {1.0f, 1.0f, 1.0f};
         }
@@ -308,12 +304,13 @@ namespace
         const unsigned int ix1 = WrapIndex(x0 + 1, descriptor.Width);
         const unsigned int iy0 = WrapIndex(y0, descriptor.Height);
         const unsigned int iy1 = WrapIndex(y0 + 1, descriptor.Height);
-        const unsigned int row0 = descriptor.OffsetTexels + iy0 * descriptor.Width;
-        const unsigned int row1 = descriptor.OffsetTexels + iy1 * descriptor.Width;
-        const Vec3 color00 = DecodeDiffuseTexel(textureTexels[row0 + ix0]);
-        const Vec3 color10 = DecodeDiffuseTexel(textureTexels[row0 + ix1]);
-        const Vec3 color01 = DecodeDiffuseTexel(textureTexels[row1 + ix0]);
-        const Vec3 color11 = DecodeDiffuseTexel(textureTexels[row1 + ix1]);
+        const unsigned int stride = ArvoCudaTexture::WordStride(descriptor.Format);
+        const unsigned int row0 = descriptor.OffsetTexels + iy0 * descriptor.Width * stride;
+        const unsigned int row1 = descriptor.OffsetTexels + iy1 * descriptor.Width * stride;
+        const Vec3 color00 = ReadDiffuseTexel(textureTexels, row0 + ix0 * stride, descriptor.Format);
+        const Vec3 color10 = ReadDiffuseTexel(textureTexels, row0 + ix1 * stride, descriptor.Format);
+        const Vec3 color01 = ReadDiffuseTexel(textureTexels, row1 + ix0 * stride, descriptor.Format);
+        const Vec3 color11 = ReadDiffuseTexel(textureTexels, row1 + ix1 * stride, descriptor.Format);
         const Vec3 top = Add(
             Multiply(color00, 1.0f - blendX),
             Multiply(color10, blendX));
@@ -341,7 +338,8 @@ namespace
     __device__ Vec3 Normalize(const Vec3& value)
     {
         const float lengthSquared = Dot(value, value);
-        if (lengthSquared <= 1.0e-20f) return {0.0f, 0.0f, 0.0f};
+        if (lengthSquared <= 1.0e-20f)
+            return {0.0f, 0.0f, 0.0f};
         return Multiply(value, rsqrtf(lengthSquared));
     }
 
@@ -375,6 +373,7 @@ namespace
 #include "Adaptive.cu"
 #include "ThinLens.cu"
 
+#include "SurfaceTextures.cu"
 #include "Triangle.cu"
 #include "Sphere.cu"
 #include "Bvh.cu"
@@ -383,6 +382,7 @@ namespace
 #include "Dispatch.cu"
 #include "SurfaceScattering.cu"
 
+    constexpr unsigned BounceSeedMultiplier = 0x9e3779b9u;
     constexpr unsigned SpecularBranchCount = 2, AreaStrataPerAxis = 2;
     static_assert(AreaStrataPerAxis * AreaStrataPerAxis == AreaLightSamples);
     struct WhittedEvents
@@ -395,6 +395,7 @@ namespace
         Vec3 Throughput;
         unsigned Depth;
         bool IncludeRegisteredEmission;
+        unsigned InteriorMaterial;
     };
     struct WhittedGeometry
     {
@@ -405,29 +406,35 @@ namespace
         const FrameConstants* Frame;
     };
 
+#include "EnvironmentLighting.cu"
+
     // Enumerate the two ends of the discrete Fresnel CDF. Multiplying Weight
     // by Pdf recovers each branch's f*abs(cos), without random lobe selection.
     // TIR, equal indices and ideal conductors have only one distinct event.
     __device__ WhittedEvents WhittedDeltaEvents(const PhysicalSurface& surface)
     {
-        if (!PhysicalDelta(surface)) return {};
+        if (!PhysicalDelta(surface))
+            return {};
         WhittedEvents events{{SamplePhysical(surface, make_float2(0, 0), 0, true),
                               SamplePhysical(surface, make_float2(0, 0), nextafterf(1, 0), true)}};
-        if (events.Values[0].Event == events.Values[1].Event) events.Values[1] = {};
+        if (events.Values[0].Event == events.Values[1].Event)
+            events.Values[1] = {};
         return events;
     }
     __device__ float WhittedVisibility(const WhittedGeometry& geometry, const PhysicalSurface& surface,
         Vec3 position, Vec3 direction, const Vec3* endpoint, bool shadows,
         unsigned long long& shadowRays, unsigned long long& primitiveTests)
     {
-        if (!shadows || geometry.Frame->ShadowStrength <= 0) return 1;
+        if (!shadows || geometry.Frame->ShadowStrength <= 0)
+            return 1;
         Ray segment{PhysicalRayOrigin(surface, position, direction), direction, RayEpsilon, MaximumRayDistance};
         if (endpoint)
         {
             const Vec3 offset = Subtract(*endpoint, segment.Origin);
             const float distance = sqrtf(Dot(offset, offset));
             segment.MaximumDistance = distance - RayEpsilon;
-            if (segment.MaximumDistance <= segment.MinimumDistance) return 1;
+            if (segment.MaximumDistance <= segment.MinimumDistance)
+                return 1;
             segment.Direction = Multiply(offset, 1 / distance);
         }
         Hit blocker{};
@@ -437,15 +444,30 @@ namespace
             geometry.Spheres, *geometry.Frame, segment, true, blocker, primitiveTests);
         return blocked ? 1 - fminf(1, fmaxf(0, geometry.Frame->ShadowStrength)) : 1;
     }
+    __device__ Vec3 WhittedBeam(const PhysicalSurface& surface, Vec3 currentAbsorption,
+                               Vec3 direction, float distance)
+    {
+        const Vec3 boundary = ToVec3(surface.Material.InteriorAbsorption);
+        const bool absorbing = boundary.X > 0 || boundary.Y > 0 || boundary.Z > 0;
+        const Vec3 coefficient = absorbing ?
+            (Dot(surface.Geometry, direction) < 0 ? boundary : Vec3{}) : currentAbsorption;
+        return {expf(-distance * coefficient.X), expf(-distance * coefficient.Y),
+                expf(-distance * coefficient.Z)};
+    }
     __device__ Vec3 WhittedFiniteContribution(const WhittedGeometry& geometry,
         const PhysicalSurface& surface, Vec3 position, Vec3 direction, Vec3 radiance,
         const Vec3* endpoint, bool shadows, float weight,
-        unsigned long long& shadowRays, unsigned long long& primitiveTests)
+        unsigned long long& shadowRays, unsigned long long& primitiveTests,
+        Vec3 currentAbsorption)
     {
         const PhysicalEvaluation evaluation = EvaluatePhysical(surface, direction, true);
-        if (evaluation.Value.X == 0 && evaluation.Value.Y == 0 && evaluation.Value.Z == 0) return {};
+        if (evaluation.Value.X == 0 && evaluation.Value.Y == 0 && evaluation.Value.Z == 0)
+            return {};
         const float visibility = WhittedVisibility(geometry, surface, position, direction, endpoint,
             shadows, shadowRays, primitiveTests);
+        const float distance = endpoint ? sqrtf(Dot(Subtract(*endpoint, position),
+            Subtract(*endpoint, position))) : MaximumRayDistance;
+        radiance = Multiply(radiance, WhittedBeam(surface, currentAbsorption, direction, distance));
         return Multiply(Multiply(evaluation.Value, radiance),
             weight * fabsf(Dot(surface.Normal, direction)) * visibility);
     }
@@ -454,13 +476,15 @@ namespace
     // is borrowed from PathTracing or DistributedRayTracing.
     __device__ Vec3 WhittedPhysicalLighting(const WhittedGeometry& geometry, const PackedLight* lights,
         const PhysicalSurface& surface, const WhittedEvents& events, Vec3 position,
-        unsigned long long& shadowRays, unsigned long long& primitiveTests)
+        unsigned long long& shadowRays, unsigned long long& primitiveTests,
+        const SampleContext& samples, unsigned depth, Vec3 currentAbsorption)
     {
         Vec3 result{};
         for (unsigned index = 0; index < geometry.Frame->LightCount; ++index)
         {
             const PackedLight& light = lights[index];
-            if (light.Intensity <= 0) continue;
+            if (light.Intensity <= 0)
+                continue;
             if (light.Type == DirectionalLightType || light.Type == PointLightType)
             {
                 Vec3 direction = light.Direction;
@@ -470,17 +494,20 @@ namespace
                 {
                     const Vec3 delta = Subtract(light.Position, position);
                     const float distanceSquared = Dot(delta, delta);
-                    if (distanceSquared <= RayEpsilon * RayEpsilon) continue;
+                    if (distanceSquared <= RayEpsilon * RayEpsilon)
+                        continue;
                     direction = Multiply(delta, rsqrtf(distanceSquared));
                     weight /= distanceSquared;
                     endpoint = &light.Position;
                 }
                 result = Add(result, WhittedFiniteContribution(geometry, surface, position, direction,
-                    light.Color, endpoint, light.CastShadows != 0, weight, shadowRays, primitiveTests));
+                    light.Color, endpoint, light.CastShadows != 0, weight, shadowRays, primitiveTests,
+                    currentAbsorption));
                 continue;
             }
             const float area = light.Width * light.Height;
-            if (light.Type != RectAreaLightType || area <= 0) continue;
+            if (light.Type != RectAreaLightType || area <= 0)
+                continue;
             const Vec3 normal = light.Direction;
             const Vec3 helper = fabsf(normal.Y) < BasisParallelThreshold ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
             const Vec3 tangent = Normalize(Cross(helper, normal));
@@ -491,18 +518,24 @@ namespace
                 for (unsigned eventIndex = 0; eventIndex < SpecularBranchCount; ++eventIndex)
                 {
                     const PhysicalSample& event = events.Values[eventIndex];
-                    if (event.Event == 0 || event.Pdf <= 0) continue;
+                    if (event.Event == 0 || event.Pdf <= 0)
+                        continue;
                     const float emitterCosine = -Dot(normal, event.Direction);
-                    if (emitterCosine <= 0) continue;
+                    if (emitterCosine <= 0)
+                        continue;
                     const float distance = Dot(Subtract(position, light.Position), normal) / emitterCosine;
-                    if (distance <= RayEpsilon) continue;
+                    if (distance <= RayEpsilon)
+                        continue;
                     const Vec3 endpoint = Add(position, Multiply(event.Direction, distance));
                     const Vec3 offset = Subtract(endpoint, light.Position);
                     if (fabsf(Dot(offset, tangent)) > light.Width * 0.5f ||
-                        fabsf(Dot(offset, bitangent)) > light.Height * 0.5f) continue;
+                        fabsf(Dot(offset, bitangent)) > light.Height * 0.5f)
+                        continue;
                     const float visibility = WhittedVisibility(geometry, surface, position, event.Direction,
                         &endpoint, light.CastShadows != 0, shadowRays, primitiveTests);
-                    result = Add(result, Multiply(Multiply(event.Weight, emitted), event.Pdf * visibility));
+                    result = Add(result, Multiply(Multiply(Multiply(event.Weight, emitted),
+                        WhittedBeam(surface, currentAbsorption, event.Direction, distance)),
+                        event.Pdf * visibility));
                 }
                 continue;
             }
@@ -514,13 +547,48 @@ namespace
                     Add(Multiply(tangent, u * light.Width), Multiply(bitangent, v * light.Height)));
                 const Vec3 offset = Subtract(endpoint, position);
                 const float distanceSquared = Dot(offset, offset);
-                if (distanceSquared <= RayEpsilon * RayEpsilon) continue;
+                if (distanceSquared <= RayEpsilon * RayEpsilon)
+                    continue;
                 const Vec3 direction = Multiply(offset, rsqrtf(distanceSquared));
                 const float emitterCosine = -Dot(normal, direction);
-                if (emitterCosine <= 0) continue;
+                if (emitterCosine <= 0)
+                    continue;
                 const float weight = area * emitterCosine / (AreaLightSamples * distanceSquared);
                 result = Add(result, WhittedFiniteContribution(geometry, surface, position, direction,
-                    emitted, &endpoint, light.CastShadows != 0, weight, shadowRays, primitiveTests));
+                    emitted, &endpoint, light.CastShadows != 0, weight, shadowRays, primitiveTests,
+                    currentAbsorption));
+            }
+        }
+        const ArvoCudaEnvironment::View environment = ArvoCudaEnvironment::Read(*geometry.Frame);
+        if (ArvoCudaEnvironment::Has(environment))
+        {
+            if (PhysicalDelta(surface))
+            {
+                for (unsigned index = 0; index < SpecularBranchCount; ++index)
+                {
+                    const PhysicalSample& event = events.Values[index];
+                    if (event.Event != 0 && event.Pdf > 0)
+                    {
+                        const float visible = WhittedVisibility(geometry, surface, position, event.Direction,
+                            nullptr, true, shadowRays, primitiveTests);
+                        result = Add(result, Multiply(Multiply(Multiply(event.Weight,
+                            DirectEnvironmentRadiance(geometry, event.Direction)),
+                            WhittedBeam(surface, currentAbsorption, event.Direction, MaximumRayDistance)),
+                            event.Pdf * visible));
+                    }
+                }
+            }
+            else
+            {
+                float pdf = 0;
+                const Vec3 direction = EnvironmentVector(ArvoCudaEnvironment::Sample(environment,
+                    Sample2D(samples, (depth + 1u) * BounceSeedMultiplier ^ 0x454e564cu), pdf));
+                if (pdf > 0)
+                {
+                    result = Add(result, WhittedFiniteContribution(geometry, surface, position, direction,
+                        DirectEnvironmentRadiance(geometry, direction), nullptr, true, 1 / pdf,
+                        shadowRays, primitiveTests, currentAbsorption));
+                }
             }
         }
         return result;
@@ -528,10 +596,11 @@ namespace
 
     __device__ Vec3 Background(const FrameConstants& constants, const Vec3& direction)
     {
-        const float blend = fminf(1.0f, fmaxf(0.0f, direction.Y * 0.5f + 0.5f));
-        return Add(
-            Multiply(constants.BackgroundBottom, 1.0f - blend),
-            Multiply(constants.BackgroundTop, blend));
+        const float3 value = ArvoCudaEnvironment::Evaluate(ArvoCudaEnvironment::Read(constants),
+            make_float3(constants.BackgroundBottom.X, constants.BackgroundBottom.Y, constants.BackgroundBottom.Z),
+            make_float3(constants.BackgroundTop.X, constants.BackgroundTop.Y, constants.BackgroundTop.Z),
+            make_float3(direction.X, direction.Y, direction.Z));
+        return {value.x, value.y, value.z};
     }
 
     __device__ void AccumulateLightSample(
@@ -710,7 +779,8 @@ extern "C" __global__ void TracePixelsKernel(
         for (unsigned int sampleOffset = 0; sampleOffset < constants.SampleCount; ++sampleOffset)
         {
             const unsigned int sample = constants.SampleBegin + sampleOffset;
-            if (sample >= target) break;
+            if (sample >= target)
+                break;
             ++primaryRays;
             const SampleContext samples = AdaptiveSampleContext(x + constants.TileX, y + constants.TileY, sample, target, constants);
             float jitterX = 0.5f;
@@ -739,13 +809,14 @@ extern "C" __global__ void TracePixelsKernel(
             // level. Capacity is depth+1; traced branch count can be exponential.
             WhittedBranch pending[Arvo::RayTracing::CudaLimits::WhittedBranchCapacity];
             unsigned pendingCount = 1;
-            pending[0] = {ray, {1, 1, 1}, 0, true};
+            pending[0] = {ray, {1, 1, 1}, 0, true, InvalidPrimitiveIndex};
             while (pendingCount != 0)
             {
                 const WhittedBranch branch = pending[--pendingCount];
                 ray = branch.RayValue;
-                const Vec3 throughput = branch.Throughput;
+                Vec3 throughput = branch.Throughput;
                 const unsigned bounce = branch.Depth;
+                unsigned interiorMaterial = branch.InteriorMaterial;
                 Hit hit;
                 hit.Distance = ray.MaximumDistance;
                 hit.Normal = {0.0f, 0.0f, 0.0f};
@@ -754,15 +825,29 @@ extern "C" __global__ void TracePixelsKernel(
                 hit.TexCoordX = 0.0f;
                 hit.TexCoordY = 0.0f;
                 hit.HasTexCoord = 0u;
-                if (!IntersectScene(
+                const bool found = IntersectScene(
                     nodes, primitiveRefs, triangles, spheres, constants,
-                    ray, false, hit, primitiveTests))
+                    ray, false, hit, primitiveTests);
+                if (bounce == 0 && found && !hit.FrontFace &&
+                    (materials[hit.MaterialIndex].InteriorAbsorption.X > 0 ||
+                     materials[hit.MaterialIndex].InteriorAbsorption.Y > 0 ||
+                     materials[hit.MaterialIndex].InteriorAbsorption.Z > 0))
+                    interiorMaterial = hit.MaterialIndex;
+                const Vec3 absorption = interiorMaterial == InvalidPrimitiveIndex ? Vec3{} :
+                    ToVec3(materials[interiorMaterial].InteriorAbsorption);
+                const float distance = found ? hit.Distance : ray.MaximumDistance;
+                throughput = Multiply(throughput, Vec3{expf(-absorption.X * distance),
+                    expf(-absorption.Y * distance), expf(-absorption.Z * distance)});
+                if (!found)
                 {
-                    radiance = Add(radiance, Multiply(throughput, Background(constants, ray.Direction)));
+                    if (branch.IncludeRegisteredEmission || !ArvoCudaEnvironment::Has(ArvoCudaEnvironment::Read(constants)))
+                    {
+                        radiance = Add(radiance, Multiply(throughput, Background(constants, ray.Direction)));
+                    }
                     continue;
                 }
-                const PackedMaterial material = materials[
-                    hit.MaterialIndex < constants.MaterialCount ? hit.MaterialIndex : 0];
+                const PackedMaterial material = ApplyEmissionTexture(constants, materials[
+                    hit.MaterialIndex < constants.MaterialCount ? hit.MaterialIndex : 0], make_float2(hit.TexCoordX, hit.TexCoordY), hit.HasTexCoord);
                 Vec3 textureColor = {1.0f, 1.0f, 1.0f};
                 if (hit.HasTexCoord != 0u)
                 {
@@ -783,24 +868,32 @@ extern "C" __global__ void TracePixelsKernel(
                 const Vec3 viewDirection = Normalize(Multiply(ray.Direction, -1.0f));
                 if (material.Model != LegacyMaterial)
                 {
-                    const PhysicalSurface bsdf = MakePhysicalSurface(material, hit, viewDirection, surface);
+                    const PhysicalSurface bsdf = MakePhysicalSurface(constants, material, hit, viewDirection, surface);
                     const WhittedEvents events = WhittedDeltaEvents(bsdf);
                     const WhittedGeometry geometry{nodes, primitiveRefs, triangles, spheres, &constants};
                     const Vec3 emission = branch.IncludeRegisteredEmission || material.SampledEmitter == 0
                         ? ToVec3(material.Emission) : Vec3{};
                     const Vec3 directPhysical = WhittedPhysicalLighting(geometry, lights, bsdf, events,
-                        position, shadowRays, primitiveTests);
+                        position, shadowRays, primitiveTests, samples, bounce, absorption);
                     radiance = Add(radiance, Multiply(throughput, Add(emission, directPhysical)));
-                    if (bounce == constants.MaxReflectionBounces) continue;
+                    if (bounce == constants.MaxReflectionBounces)
+                        continue;
                     for (unsigned eventIndex = 0; eventIndex < SpecularBranchCount; ++eventIndex)
                     {
                         const PhysicalSample& event = events.Values[eventIndex];
-                        if (event.Event == 0 || event.Pdf <= 0) continue;
+                        if (event.Event == 0 || event.Pdf <= 0)
+                            continue;
                         const Vec3 branchWeight = Multiply(Multiply(throughput, event.Weight), event.Pdf);
-                        if (branchWeight.X == 0 && branchWeight.Y == 0 && branchWeight.Z == 0) continue;
+                        if (branchWeight.X == 0 && branchWeight.Y == 0 && branchWeight.Z == 0)
+                            continue;
                         const Ray continuation{PhysicalRayOrigin(bsdf, position, event.Direction),
                             event.Direction, RayEpsilon, MaximumRayDistance};
-                        pending[pendingCount++] = {continuation, branchWeight, bounce + 1, false};
+                        const bool absorbing = material.InteriorAbsorption.X > 0 ||
+                            material.InteriorAbsorption.Y > 0 || material.InteriorAbsorption.Z > 0;
+                        const unsigned nextInterior =
+                            (event.Event & ArvoCuda::ScatteringTransmission) != 0 && absorbing ?
+                            (hit.FrontFace ? hit.MaterialIndex : InvalidPrimitiveIndex) : interiorMaterial;
+                        pending[pendingCount++] = {continuation, branchWeight, bounce + 1, false, nextInterior};
                         ++reflectionRays;
                     }
                     continue;
@@ -944,10 +1037,14 @@ extern "C" __global__ void TracePixelsKernel(
                 }
                 if (!branch.IncludeRegisteredEmission && material.SampledEmitter != 0)
                     direct = Subtract(direct, ToVec3(material.Emission));
+                direct = Add(direct, LegacyEnvironmentLighting(WhittedGeometry{nodes, primitiveRefs, triangles, spheres, &constants}, position, hit.Normal, viewDirection,
+                    diffuse, ToVec3(material.Specular), material.AmbientShininess.W, false,
+                    samples, bounce, shadowRays, primitiveTests));
                 const float reflectivity = fminf(1.0f, fmaxf(0.0f, material.AlbedoReflectivity.W));
 
                 radiance = Add(radiance, Multiply(Multiply(throughput, direct), 1.0f - reflectivity));
-                if (reflectivity <= 0.0f || bounce == constants.MaxReflectionBounces) continue;
+                if (reflectivity <= 0.0f || bounce == constants.MaxReflectionBounces)
+                    continue;
                 const Vec3 reflectedDirection =
                     Normalize(Reflect(ray.Direction, hit.Normal));
                 const Vec3 reflectionNormal =
@@ -957,7 +1054,8 @@ extern "C" __global__ void TracePixelsKernel(
                 ray.Origin =
                     Add(position, Multiply(reflectionNormal, RayEpsilon));
                 ray.Direction = reflectedDirection;
-                pending[pendingCount++] = {ray, Multiply(throughput, reflectivity), bounce + 1, true};
+                pending[pendingCount++] = {ray, Multiply(throughput, reflectivity), bounce + 1, true,
+                                           interiorMaterial};
                 ++reflectionRays;
             }
             AccumulateFilmSample(moments, completedSamples, radiance);

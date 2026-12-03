@@ -35,7 +35,8 @@ bool CameraValidRaster(float2 uv)
 }
 float2 CameraPixelRaster(uint column, uint row, uint columns, uint rows, float2 subpixel)
 {
-    if (column >= columns || row >= rows || !CameraValidRaster(subpixel)) return float2(-1);
+    if (column >= columns || row >= rows || !CameraValidRaster(subpixel))
+        return float2(-1);
     const float FloatFractionRange = 16777216.0f;
     const float UpperRasterBound = 1 - 1 / FloatFractionRange;
     float u = (float(column) + subpixel.x) / float(columns);

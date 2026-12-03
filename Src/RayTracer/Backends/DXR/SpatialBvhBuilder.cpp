@@ -98,13 +98,15 @@ class Construction
     bool Poll() { return ++Operations % CancellationPeriod == 0 && Stop(); }
     bool WriteTraversal(uint32_t source)
     {
-        if (Poll()) return false;
+        if (Poll())
+            return false;
         const Branch& branch = Branches[source];
         const uint32_t index = uint32_t(Tree.Nodes.size());
         Tree.Nodes.push_back({branch.Minimum, branch.First, branch.Maximum, branch.Count});
         if (branch.Count == 0)
         {
-            if (!WriteTraversal(branch.First) || !WriteTraversal(branch.First + 1)) return false;
+            if (!WriteTraversal(branch.First) || !WriteTraversal(branch.First + 1))
+                return false;
             Tree.Nodes[index].FirstOrEscape = uint32_t(Tree.Nodes.size());
         }
         return true;

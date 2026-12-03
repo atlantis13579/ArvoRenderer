@@ -1,3 +1,4 @@
+float4 SurfaceDataTexture(uint index, float2 uv);
 // Compute-owned world/local BSDF adapter. Optical constants are independent of
 // diffuse textures. Geometry selects media and clips impossible shading-normal
 // events; rejected directions retain their null probability mass.
@@ -36,6 +37,11 @@ SurfaceBsdf MakeSurfaceBsdf(PackedMaterial material, HitData hit, float3 view, f
 {
     SurfaceBsdf surface = (SurfaceBsdf)0;
     surface.Material = material;
+    if (hit.HasTexCoord != 0 && material.RoughnessTextureIndex < TextureCount)
+    {
+        const float slope = material.Optical.x * saturate(SurfaceDataTexture(material.RoughnessTextureIndex, hit.TexCoord).x);
+        surface.Material.Optical.x = slope > 0 ? max(0.001f, slope) : 0;
+    }
     surface.Normal = hit.Normal;
     surface.GeometricNormal = hit.GeometricNormal;
     surface.FrontFace = hit.FrontFace;
@@ -71,7 +77,8 @@ float SurfaceAdjointCorrection(SurfaceBsdf surface, float3 direction)
 {
     // Veach (1997), chapter 5: the adjoint corrects shading-normal asymmetry.
     // It multiplies f in importance mode, never either proposal density.
-    if (surface.Mode == TransportRadiance) return 1;
+    if (surface.Mode == TransportRadiance)
+        return 1;
     const float denominator = surface.ViewGeometryCosine * abs(dot(surface.Normal, direction));
     return denominator > 0 ? abs(surface.View.z * dot(surface.GeometricNormal, direction)) / denominator : 0;
 }
@@ -79,7 +86,8 @@ SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 direction)
 {
     SurfaceEvaluation result = (SurfaceEvaluation)0;
     const float3 light = SurfaceLocal(surface, direction);
-    if (surface.View.z <= 0 || !SurfaceHemisphere(surface, direction, light.z < 0)) return result;
+    if (surface.View.z <= 0 || !SurfaceHemisphere(surface, direction, light.z < 0))
+        return result;
     const bool importance = (TransportFlags & ImportanceBit) != 0u;
     const float2 alpha = surface.Material.Optical.xx;
     if (surface.Material.Model == MaterialDiffuse)
@@ -115,7 +123,8 @@ SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 direction)
 SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVariate)
 {
     SurfaceSample result = (SurfaceSample)0;
-    if (surface.View.z <= 0) return result;
+    if (surface.View.z <= 0)
+        return result;
     const bool importance = (TransportFlags & ImportanceBit) != 0u;
     const bool delta = SurfaceDelta(surface);
     if (!importance && !delta && surface.Material.Model != MaterialDiffuse)
@@ -124,12 +133,14 @@ SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVari
         // remains 1/(4*pi) even where the glass BSDF evaluates to zero.
         const float z = surface.Material.Model == MaterialDielectric ? 1 - 2 * variates.x : variates.x;
         // Keep the exact local horizon null before frame roundoff and the adjoint.
-        if (z == 0) return result;
+        if (z == 0)
+            return result;
         const float radius = sqrt(max(0.0f, 1 - z * z));
         const float angle = 2 * Pi * variates.y;
         result.Direction = SurfaceWorld(surface, float3(radius * cos(angle), radius * sin(angle), z));
         const SurfaceEvaluation evaluation = EvaluateSurface(surface, result.Direction);
-        if (evaluation.Pdf <= 0) return (SurfaceSample)0;
+        if (evaluation.Pdf <= 0)
+            return (SurfaceSample)0;
         result.Pdf = evaluation.Pdf;
         result.ReversePdf = evaluation.ReversePdf;
         result.Weight = evaluation.Value * (abs(dot(surface.Normal, result.Direction)) / evaluation.Pdf);
@@ -173,9 +184,11 @@ SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVari
                                   surface.Mode, variates, lobeVariate);
         values = sample.Value.xxx;
     }
-    if (sample.Event == 0u || sample.Pdf <= 0) return result;
+    if (sample.Event == 0u || sample.Pdf <= 0)
+        return result;
     const float3 direction = SurfaceWorld(surface, sample.Direction);
-    if (!SurfaceHemisphere(surface, direction, (sample.Event & ScatteringTransmission) != 0u)) return result;
+    if (!SurfaceHemisphere(surface, direction, (sample.Event & ScatteringTransmission) != 0u))
+        return result;
     result.Direction = direction;
     result.Weight = values * (abs(sample.Direction.z) / sample.Pdf * SurfaceAdjointCorrection(surface, direction));
     result.Pdf = sample.Pdf;

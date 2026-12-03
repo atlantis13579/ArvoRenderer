@@ -21,8 +21,8 @@ Q Unit(Q q)
 }
 bool ValidPose(const MotionData::Pose& pose)
 {
-    const auto q = pose.Rotation;
-    const auto t = pose.Translation;
+    const Arvo::RayTracing::MotionData::Quaternion q = pose.Rotation;
+    const Arvo::RayTracing::Float3 t = pose.Translation;
     return std::isfinite(q.X) && std::isfinite(q.Y) && std::isfinite(q.Z) && std::isfinite(q.W) &&
            Peak(q) >= std::numeric_limits<float>::min() && std::isfinite(t.X) && std::isfinite(t.Y) &&
            std::isfinite(t.Z);
@@ -78,7 +78,7 @@ Float3 TransformMotionPoint(const MotionData::Pose& pose, Float3 point)
 }
 Float3 InverseMotionVector(const MotionData::Pose& pose, Float3 vector)
 {
-    auto inverse = pose;
+    Arvo::RayTracing::MotionData::Pose inverse = pose;
     inverse.Rotation.X = -inverse.Rotation.X;
     inverse.Rotation.Y = -inverse.Rotation.Y;
     inverse.Rotation.Z = -inverse.Rotation.Z;

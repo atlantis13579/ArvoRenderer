@@ -1,4 +1,5 @@
 #include "Editor/ModuleAdapters.h"
+#include "Editor/Demos.hpp"
 
 #include "Maths/ArvoMaths.h"
 #include "Renderer/DxrRayTracingRHI.h"
@@ -65,18 +66,19 @@ constexpr float Pi = 3.14159265358979323846f;
         ToMath(value.Scale)};
 }
 
+[[nodiscard]] float SafeDivide(float value, float scale)
+{
+    return std::fabs(scale) > 1.0e-8f ? value / scale : 0.0f;
+}
+
 [[nodiscard]] Maths::Vector3 TransformNormal(
     const Maths::Transform& transform,
     const Float3& source)
 {
-    const auto safeDivide = [](float value, float scale)
-    {
-        return std::fabs(scale) > 1.0e-8f ? value / scale : 0.0f;
-    };
     const Maths::Vector3 inverseScaled(
-        safeDivide(source.X, transform.Scale.x),
-        safeDivide(source.Y, transform.Scale.y),
-        safeDivide(source.Z, transform.Scale.z));
+        SafeDivide(source.X, transform.Scale.x),
+        SafeDivide(source.Y, transform.Scale.y),
+        SafeDivide(source.Z, transform.Scale.z));
     const Maths::Vector3 transformed = transform.Rotation.Rotate(inverseScaled).Normalized();
     return transformed.LengthSquared() > 0.0f ? transformed : Maths::Vector3::UnitY();
 }
@@ -91,7 +93,8 @@ constexpr float Pi = 3.14159265358979323846f;
 [[nodiscard]] Image ToEditorImage(const Renderer::FrameCapture& capture)
 {
     Image result;
-    if (!capture.HasColorOutput()) return result;
+    if (!capture.HasColorOutput())
+        return result;
     result.Width = capture.Width;
     result.Height = capture.Height;
     result.PixelsRGBA8 = capture.ColorRGBA8;
@@ -132,6 +135,12 @@ enum class SampleConversion
     DecodeSRGB
 };
 
+[[nodiscard]] float WrapTextureCoordinate(float value)
+{
+    const float wrapped = value - std::floor(value);
+    return wrapped < 0.0f ? wrapped + 1.0f : wrapped;
+}
+
 [[nodiscard]] Color SampleImage(
     const ImageAsset& image,
     const Float2& texCoord,
@@ -141,13 +150,8 @@ enum class SampleConversion
     {
         return {};
     }
-    const auto wrap = [](float value)
-    {
-        const float wrapped = value - std::floor(value);
-        return wrapped < 0.0f ? wrapped + 1.0f : wrapped;
-    };
-    const float u = wrap(texCoord.X);
-    const float v = wrap(texCoord.Y);
+    const float u = WrapTextureCoordinate(texCoord.X);
+    const float v = WrapTextureCoordinate(texCoord.Y);
     const float x = u * static_cast<float>(image.Width - 1U);
     const float y = (1.0f - v) * static_cast<float>(image.Height - 1U);
     const std::uint32_t x0 = static_cast<std::uint32_t>(std::floor(x));
@@ -156,26 +160,42 @@ enum class SampleConversion
     const std::uint32_t y1 = std::min(y0 + 1U, image.Height - 1U);
     const float blendX = x - static_cast<float>(x0);
     const float blendY = y - static_cast<float>(y0);
-    const auto channel = [&image, conversion](
-        std::uint32_t pixelX,
-        std::uint32_t pixelY,
-        std::size_t component)
+    struct ImageChannel
     {
-        const std::size_t index =
-            (static_cast<std::size_t>(pixelY) * image.Width + pixelX) * 4U + component;
-        const float value = static_cast<float>(image.PixelsRGBA8[index]) / 255.0f;
-        return component < 3U && conversion == SampleConversion::DecodeSRGB
-            ? Maths::SRGBToLinear(value)
-            : value;
+        const ImageAsset& Image;
+        SampleConversion Conversion;
+
+        float operator()(std::uint32_t pixelX, std::uint32_t pixelY, std::size_t component) const
+        {
+            const std::size_t index =
+                (static_cast<std::size_t>(pixelY) * Image.Width + pixelX) * 4U + component;
+            const float value = static_cast<float>(Image.PixelsRGBA8[index]) / 255.0f;
+            return component < 3U && Conversion == SampleConversion::DecodeSRGB
+                ? Maths::SRGBToLinear(value)
+                : value;
+        }
     };
-    const auto bilinear = [&](std::size_t component)
+    const ImageChannel channel{image, conversion};
+    struct BilinearCallable
     {
-        const float top = channel(x0, y0, component) * (1.0f - blendX) +
-                          channel(x1, y0, component) * blendX;
-        const float bottom = channel(x0, y1, component) * (1.0f - blendX) +
-                             channel(x1, y1, component) * blendX;
-        return top * (1.0f - blendY) + bottom * blendY;
+        const ImageChannel& channel;
+        const std::uint32_t& x0;
+        const std::uint32_t& y0;
+        const float& blendX;
+        const std::uint32_t& x1;
+        const std::uint32_t& y1;
+        const float& blendY;
+
+        float operator()(std::size_t component) const
+        {
+            const float top = channel(x0, y0, component) * (1.0f - blendX) +
+                              channel(x1, y0, component) * blendX;
+            const float bottom = channel(x0, y1, component) * (1.0f - blendX) +
+                                 channel(x1, y1, component) * blendX;
+            return top * (1.0f - blendY) + bottom * blendY;
+        }
     };
+    const BilinearCallable bilinear{channel, x0, y0, blendX, x1, y1, blendY};
     return {bilinear(0), bilinear(1), bilinear(2), bilinear(3)};
 }
 
@@ -241,7 +261,7 @@ using RendererImageCache =
         return found->second;
     }
 
-    auto result = std::make_shared<Renderer::ImageData>();
+    std::shared_ptr<Renderer::ImageData> result = std::make_shared<Renderer::ImageData>();
     result->Width = source->Width;
     result->Height = source->Height;
     result->PixelsRGBA8.resize(source->PixelsRGBA8.size());
@@ -376,7 +396,8 @@ struct ShadowFrame
     Maths::AABB bounds;
     for (const SceneNode& node : scene.Nodes)
     {
-        if (!node.Visible || !node.Mesh) continue;
+        if (!node.Visible || !node.Mesh)
+            continue;
         const Maths::Matrix4 transform = PreviewNodeMatrix(scene, node);
         for (const Vertex& vertex : node.Mesh->Vertices)
         {
@@ -387,7 +408,8 @@ struct ShadowFrame
         scene.Lights.begin(),
         scene.Lights.end(),
         [](const Light& light) { return light.CastShadows; });
-    if (!bounds.IsValid() || lightIterator == scene.Lights.end()) return {};
+    if (!bounds.IsValid() || lightIterator == scene.Lights.end())
+        return {};
 
     const Light& light = *lightIterator;
     const Maths::Vector3 center = bounds.Center();
@@ -403,7 +425,8 @@ struct ShadowFrame
     {
         direction = (center - ToMath(light.Position)).Normalized();
     }
-    if (direction.LengthSquared() <= 1.0e-8f) direction = {0.0f, -1.0f, 0.0f};
+    if (direction.LengthSquared() <= 1.0e-8f)
+        direction = {0.0f, -1.0f, 0.0f};
     const bool finiteLight =
         !useRealtimeRendererDirection && light.Type != LightType::Directional;
     const Maths::Vector3 eye = finiteLight
@@ -483,7 +506,8 @@ struct ShadowFrame
     {
         lightBounds.Expand(view.TransformPoint(corner));
     }
-    if (!lightBounds.IsValid()) return {};
+    if (!lightBounds.IsValid())
+        return {};
 
     const float width = lightBounds.Max.x - lightBounds.Min.x;
     const float height = lightBounds.Max.y - lightBounds.Min.y;
@@ -528,7 +552,8 @@ struct LightSelection
         scene.Lights.begin(),
         scene.Lights.end(),
         [](const Light& light) { return light.CastShadows; });
-    if (shadowLight == scene.Lights.end()) return result;
+    if (shadowLight == scene.Lights.end())
+        return result;
 
     const std::size_t shadowSceneIndex = static_cast<std::size_t>(
         std::distance(scene.Lights.begin(), shadowLight));
@@ -667,7 +692,8 @@ struct LightSelection
     std::size_t meshCount = 0;
     for (const SceneNode& node : scene.Nodes)
     {
-        if (!node.Mesh || node.Mesh->Vertices.empty() || node.Mesh->Indices.empty()) continue;
+        if (!node.Mesh || node.Mesh->Vertices.empty() || node.Mesh->Indices.empty())
+            continue;
         meshCount += fullMaterial
             ? node.Mesh->Sections.size() + 1U
             : 1U;
@@ -676,8 +702,10 @@ struct LightSelection
     RendererImageCache imageCache;
     for (const SceneNode& node : scene.Nodes)
     {
-        if (cancellation.IsCancellationRequested()) return {};
-        if (!node.Mesh || node.Mesh->Vertices.empty() || node.Mesh->Indices.empty()) continue;
+        if (cancellation.IsCancellationRequested())
+            return {};
+        if (!node.Mesh || node.Mesh->Vertices.empty() || node.Mesh->Indices.empty())
+            continue;
 
         if (fullMaterial)
         {
@@ -856,7 +884,7 @@ struct LightSelection
         scene.SceneCamera.Position.Z};
     result.AmbientColor = {1.0f, 1.0f, 1.0f};
     result.AmbientStrength = 0.08f;
-    const auto& sky = scene.EnvironmentRadiance;
+    const Arvo::Editor::Float3& sky = scene.EnvironmentRadiance;
     result.EnvironmentTop = result.EnvironmentBottom = {sky.X, sky.Y, sky.Z};
 
     const LightSelection lightSelection = SelectLights(scene);
@@ -1001,19 +1029,26 @@ public:
         const RenderRequest& request,
         const CancellationToken& cancellation) override
     {
-        if (!request.Scene) return Failed("The realtime render request has no scene");
-        if (cancellation.IsCancellationRequested()) return Cancelled();
+        if (!request.Scene)
+            return Failed("The realtime render request has no scene");
+        if (cancellation.IsCancellationRequested())
+            return Cancelled();
+        if (request.Progress)
+            request.Progress->Set(RayTracing::RenderProgressStage::PreparingScene);
+        const bool animatedWater = request.Scene->Demo == DemoId::StanfordDragon;
         const RealtimeCacheKey key = MakeCacheKey(request);
         {
             std::lock_guard<std::mutex> lock(CacheMutex_);
-            if (CacheValid_ && key == CacheKey_) return CachedResult_;
+            if (!animatedWater && CacheValid_ && key == CacheKey_)
+                return CachedResult_;
         }
         if (!Context_.ThreadStarted || !Context_.Thread.IsRunning())
         {
             return Failed("The Renderer RHI thread could not be started");
         }
         std::lock_guard<std::mutex> renderLock(Context_.RenderMutex);
-        if (cancellation.IsCancellationRequested()) return Cancelled();
+        if (cancellation.IsCancellationRequested())
+            return Cancelled();
         const Renderer::RHIBackend backend = Context_.Backend;
         const bool fullMaterial =
             backend == Renderer::RHIBackend::DX11 ||
@@ -1035,9 +1070,16 @@ public:
         };
         std::shared_ptr<const std::vector<Renderer::MeshData>> meshes;
         std::shared_ptr<const SceneSnapshot> previewScene = request.Scene;
+        if (animatedWater)
+        {
+            std::shared_ptr<SceneSnapshot> animated = std::make_shared<SceneSnapshot>(*request.Scene);
+            const float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - WaterStart_).count();
+            AnimateDragonWater(*animated, seconds);
+            previewScene = std::move(animated);
+        }
         std::shared_ptr<const RayTracing::Scene> dicingInput;
         bool convertedSceneCandidate = false;
-        if (SceneCacheValid_ && sceneKey == SceneCacheKey_)
+        if (!animatedWater && SceneCacheValid_ && sceneKey == SceneCacheKey_)
         {
             meshes = SceneCacheMeshes_;
             if (request.Settings.Micropolygons.Enabled && SceneCacheSnapshot_)
@@ -1049,41 +1091,42 @@ public:
             {
                 if (backend != Renderer::RHIBackend::DX11)
                     return Failed("Micropolygon preview requires DX11 or DXR");
-                dicingInput = BuildOfflineScene(*request.Scene, RayTracing::GeometryMode::Instanced);
+                dicingInput = BuildOfflineScene(*previewScene, RayTracing::GeometryMode::Instanced);
                 meshes = std::make_shared<std::vector<Renderer::MeshData>>();
             }
             else
                 meshes = std::make_shared<std::vector<Renderer::MeshData>>(
-                    BuildRendererMeshes(*request.Scene, cancellation, fullMaterial));
+                    BuildRendererMeshes(*previewScene, cancellation, fullMaterial));
             convertedSceneCandidate = true;
         }
-        if (cancellation.IsCancellationRequested()) return Cancelled();
+        if (cancellation.IsCancellationRequested())
+            return Cancelled();
         const bool uploadScene =
-            !UploadedSceneValid_ || !(sceneKey == UploadedSceneKey_);
+            animatedWater || !UploadedSceneValid_ || !(sceneKey == UploadedSceneKey_);
         const std::shared_ptr<std::promise<ConfigureResult>> configured =
             std::make_shared<std::promise<ConfigureResult>>();
         std::future<ConfigureResult> configureFuture = configured->get_future();
         const ViewportSettings settings = request.Settings;
         const float aspect = static_cast<float>(settings.Width) / static_cast<float>(settings.Height);
-        const auto previewCamera = Renderer::CameraAtExposureMidpoint(BuildOfflineCamera(*request.Scene));
+        const Arvo::RayTracing::Camera previewCamera = Renderer::CameraAtExposureMidpoint(BuildOfflineCamera(*request.Scene));
         const Maths::Matrix4 view = Maths::Matrix4::LookAtRH(
             {previewCamera.Position.X, previewCamera.Position.Y, previewCamera.Position.Z},
             {previewCamera.Target.X, previewCamera.Target.Y, previewCamera.Target.Z},
             {previewCamera.Up.X, previewCamera.Up.Y, previewCamera.Up.Z});
         const Maths::Matrix4 projection = Maths::Matrix4::PerspectiveRH(
             request.Scene->SceneCamera.VerticalFieldOfViewDegrees * Pi / 180.0f,
-            aspect,
+            aspect * previewCamera.PixelAspectRatio,
             0.05f,
             1000.0f);
         const Renderer::Matrix4 viewProjection = ToRendererMatrix(projection * view);
-        Renderer::LightingState lighting = BuildRendererLighting(*request.Scene);
+        Renderer::LightingState lighting = BuildRendererLighting(*previewScene);
         lighting.CameraPosition = {previewCamera.Position.X, previewCamera.Position.Y,
                                    previewCamera.Position.Z};
         std::unordered_map<SceneNodeId, Renderer::Matrix4> previewTransforms;
-        for (const auto& node : previewScene->Nodes)
+        for (const Arvo::Editor::SceneNode& node : previewScene->Nodes)
             if (node.Mesh)
                 previewTransforms.emplace(node.Id, ToRendererMatrix(PreviewNodeMatrix(*previewScene, node)));
-        const auto shutter = request.Scene->SceneCamera.Motion.Interval;
+        const Arvo::RayTracing::MotionData::Shutter shutter = request.Scene->SceneCamera.Motion.Interval;
         const bool changedMotionTime = HasObjectMotion(*request.Scene) &&
             (shutter.Open != ShadowShutter_.Open || shutter.Close != ShadowShutter_.Close);
         ShadowFrame shadowFrame;
@@ -1096,9 +1139,9 @@ public:
             }
             else
             {
-                if (!ShadowCacheValid_ || !(sceneKey == ShadowCacheKey_) || changedMotionTime)
+                if (animatedWater || !ShadowCacheValid_ || !(sceneKey == ShadowCacheKey_) || changedMotionTime)
                 {
-                    CachedShadow_ = BuildShadowFrame(*request.Scene, !fullMaterial);
+                    CachedShadow_ = BuildShadowFrame(*previewScene, !fullMaterial);
                     ShadowCacheKey_ = sceneKey;
                     ShadowShutter_ = shutter;
                     ShadowCacheValid_ = true;
@@ -1111,6 +1154,7 @@ public:
         const bool enqueued = Context_.Thread.Enqueue(
             [meshes, configured, settings, backend, viewProjection, lightViewProjection, lighting,
              previewScene, dicingInput, hasShadowFrame = shadowFrame.Valid, uploadScene, cancellation,
+             progress = request.Progress,
              previewTransforms = std::move(previewTransforms)](Renderer::Renderer& renderer) mutable {
                 ConfigureResult result;
                 try
@@ -1121,24 +1165,30 @@ public:
                         configured->set_value(std::move(result));
                         return;
                     }
+                    if (progress)
+                        progress->Set(RayTracing::RenderProgressStage::PreparingShaders);
                     bool rendererRecreated = false;
                     const int shadowMapSize = static_cast<int>(std::clamp(
                         std::max(settings.Width, settings.Height), 256U, 2048U));
-                    const auto initializeRenderer = [&]()
+                    struct InitializeRendererCallable
                     {
-                        Renderer::RendererCreateInfo createInfo;
-                        createInfo.Backend = backend;
-                        createInfo.Width = static_cast<int>(settings.Width);
-                        createInfo.Height = static_cast<int>(settings.Height);
-                        createInfo.AutomaticViewProjection = false;
-                        // Runtime backend switching can create an independent
-                        // DX12 presentation device. Keep the process-global
-                        // debug layer opt-in so it cannot reset that device.
-                        createInfo.EnableValidation = false;
-                        createInfo.CaptureDiagnosticBuffers = false;
-                        createInfo.ShadowMapSize = shadowMapSize;
-                        return renderer.Initialize(createInfo);
+                        const Renderer::RHIBackend& backend;
+                        const ViewportSettings& settings;
+                        const int& shadowMapSize;
+                        Renderer::Renderer& renderer;
+
+                        bool operator()() const
+                        {
+                            Renderer::RendererCreateInfo createInfo;
+                            createInfo.Backend = backend;
+                            createInfo.Width = static_cast<int>(settings.Width);
+                            createInfo.Height = static_cast<int>(settings.Height);
+                            createInfo.AutomaticViewProjection = false;
+                            createInfo.ShadowMapSize = shadowMapSize;
+                            return renderer.Initialize(createInfo);
+                        }
                     };
+                    const InitializeRendererCallable initializeRenderer{backend, settings, shadowMapSize, renderer};
                     if (!renderer.IsInitialized())
                     {
                         result.SceneInvalidated = true;
@@ -1168,14 +1218,14 @@ public:
 
                     if (dicingInput)
                     {
-                        auto* dx11 = dynamic_cast<Renderer::DX11RHI*>(renderer.GetRHI());
+                        Arvo::Renderer::DX11RHI* dx11 = dynamic_cast<Renderer::DX11RHI*>(renderer.GetRHI());
                         if (!dx11)
                             throw std::runtime_error("DX11 native dicing requires the DX11 preview RHI");
                         RayTracing::RenderSettings dicingSettings;
                         dicingSettings.Width = settings.Width;
                         dicingSettings.Height = settings.Height;
                         dicingSettings.Micropolygons = settings.Micropolygons;
-                        auto diced = dx11->PrepareMicropolygons(
+                        Arvo::RayTracing::MicropolygonResult diced = dx11->PrepareMicropolygons(
                             *dicingInput, BuildOfflineCamera(*previewScene), dicingSettings,
                             RayTracing::CancellationToken::FromSharedState(cancellation.SharedState()));
                         if (diced.Status != RayTracing::RenderStatus::Completed)
@@ -1197,11 +1247,11 @@ public:
                         result.PreparedMeshes = meshes;
                         result.PreparedSnapshot = previewScene;
                         previewTransforms.clear();
-                        for (const auto& node : previewScene->Nodes)
+                        for (const Arvo::Editor::SceneNode& node : previewScene->Nodes)
                             if (node.Mesh)
                                 previewTransforms.emplace(
                                     node.Id, ToRendererMatrix(PreviewNodeMatrix(*previewScene, node)));
-                        const auto dicedShadow =
+                        const Arvo::Editor::ShadowFrame dicedShadow =
                             settings.ShadowsEnabled && settings.Mode != FillMode::Wireframe
                                 ? BuildShadowFrame(*previewScene)
                                 : ShadowFrame{};
@@ -1212,6 +1262,8 @@ public:
                     const bool replaceScene = uploadScene || rendererRecreated;
                     if (replaceScene)
                     {
+                        if (progress)
+                            progress->Set(RayTracing::RenderProgressStage::UploadingScene);
                         renderer.ClearScene();
                         result.SceneInvalidated = true;
                     }
@@ -1286,7 +1338,8 @@ public:
                 }
                 configured->set_value(std::move(result));
             });
-        if (!enqueued) return Failed("Could not enqueue the realtime scene on the RHI thread");
+        if (!enqueued)
+            return Failed("Could not enqueue the realtime scene on the RHI thread");
         const ConfigureResult configureResult = configureFuture.get();
         if (configureResult.Success)
         {
@@ -1322,7 +1375,10 @@ public:
                 ? "Realtime renderer scene configuration failed"
                 : configureResult.Error);
         }
-        if (cancellation.IsCancellationRequested()) return Cancelled();
+        if (cancellation.IsCancellationRequested())
+            return Cancelled();
+        if (request.Progress)
+            request.Progress->Set(RayTracing::RenderProgressStage::Rendering);
         std::future<bool> frame = Context_.Thread.EnqueueFrame();
         const bool frameSucceeded = frame.get();
         if (!frameSucceeded)
@@ -1350,7 +1406,10 @@ public:
                 ? "The realtime RHI failed to render the frame"
                 : error);
         }
-        if (cancellation.IsCancellationRequested()) return Cancelled();
+        if (cancellation.IsCancellationRequested())
+            return Cancelled();
+        if (request.Progress)
+            request.Progress->Set(RayTracing::RenderProgressStage::ReadingBack);
         struct ReadbackResult
         {
             Image Output;
@@ -1383,9 +1442,13 @@ public:
             return Failed("Could not enqueue the realtime RHI readback");
         }
         ReadbackResult readbackResult = readbackFuture.get();
-        if (cancellation.IsCancellationRequested()) return Cancelled();
+        if (cancellation.IsCancellationRequested())
+            return Cancelled();
         RenderResult preview;
+        if (request.Progress)
+            request.Progress->Set(RayTracing::RenderProgressStage::ConvertingImage);
         preview.Status = RenderStatus::Completed;
+        preview.ContinueRendering = animatedWater;
         preview.Output = std::move(readbackResult.Output);
         if (!preview.Output.IsValid())
         {
@@ -1418,6 +1481,7 @@ private:
     RealtimeSceneCacheKey ShadowCacheKey_;
     ShadowFrame CachedShadow_;
     RayTracing::MotionData::Shutter ShadowShutter_;
+    std::chrono::steady_clock::time_point WaterStart_ = std::chrono::steady_clock::now();
 };
 
 [[nodiscard]] std::uint32_t RayMaterialIndex(
@@ -1426,7 +1490,8 @@ private:
     std::size_t firstIndex)
 {
     const Material* material = MaterialForTriangle(source, mesh, firstIndex);
-    if (material == nullptr) return 0;
+    if (material == nullptr)
+        return 0;
     return static_cast<std::uint32_t>(material - source.Materials.data());
 }
 
@@ -1459,10 +1524,14 @@ using RayTextureCache =
     texture.Height = source->Height;
     // Keep the ImageAsset alive while exposing its immutable pixel vector
     // directly to every ray backend without an intermediate copy.
-    texture.PixelsRGBA8 =
-        std::shared_ptr<const std::vector<std::uint8_t>>(
-            source,
-            &source->PixelsRGBA8);
+    if (!source->PixelsRGBA32F.empty())
+    {
+        texture.PixelsRGBA32F = std::shared_ptr<const std::vector<float>>(source, &source->PixelsRGBA32F);
+    }
+    else
+    {
+        texture.PixelsRGBA8 = std::shared_ptr<const std::vector<std::uint8_t>>(source, &source->PixelsRGBA8);
+    }
     if (!texture.IsValid())
     {
         return RayTracing::InvalidRayTextureIndex;
@@ -1477,13 +1546,15 @@ using RayTextureCache =
     const CancellationToken& cancellation,
     RayTracing::GeometryMode geometryMode)
 {
-    if (!RayTracing::GeometryModeKey(geometryMode)) throw std::invalid_argument("Unknown geometry mode");
+    if (!RayTracing::GeometryModeKey(geometryMode))
+        throw std::invalid_argument("Unknown geometry mode");
     const bool instanced = geometryMode == RayTracing::GeometryMode::Instanced;
     if (!instanced && HasObjectMotion(source))
         throw std::invalid_argument("Object motion requires instanced geometry");
-    auto scene = std::make_shared<RayTracing::Scene>();
-    const auto& sky = source.EnvironmentRadiance;
+    std::shared_ptr<RayTracing::Scene> scene = std::make_shared<RayTracing::Scene>();
+    const Arvo::Editor::Float3& sky = source.EnvironmentRadiance;
     scene->BackgroundTop = scene->BackgroundBottom = {sky.X, sky.Y, sky.Z};
+    scene->Environment = source.Environment;
     RayTextureCache textureCache;
     if (source.Materials.empty())
     {
@@ -1527,6 +1598,12 @@ using RayTextureCache =
                 sourceMaterial.DiffuseImage,
                 *scene,
                 textureCache);
+            material.RoughnessTextureIndex = AddRayTexture(sourceMaterial.RoughnessImage, *scene, textureCache);
+            material.EmissionTextureIndex = AddRayTexture(sourceMaterial.EmissionImage, *scene, textureCache);
+            material.NormalTextureIndex = AddRayTexture(sourceMaterial.NormalImage, *scene, textureCache);
+            material.OpacityTextureIndex = AddRayTexture(sourceMaterial.OpacityImage, *scene, textureCache);
+            material.Opacity = sourceMaterial.Opacity;
+            material.AlphaCutoff = sourceMaterial.OpacityImage && sourceMaterial.OpacityImage->IsValid() ? 0.5f : 0;
             scene->Materials.push_back(material);
         }
     }
@@ -1534,14 +1611,18 @@ using RayTextureCache =
     std::size_t triangleCount = 0;
     for (const SceneNode& node : source.Nodes)
     {
-        if (node.Visible && node.Mesh) triangleCount += node.Mesh->Indices.size() / 3;
+        if (node.Visible && node.Mesh)
+            triangleCount += node.Mesh->Indices.size() / 3;
     }
-    if (!instanced) scene->Triangles.reserve(triangleCount);
+    if (!instanced)
+        scene->Triangles.reserve(triangleCount);
     std::unordered_map<const MeshAsset*, uint32_t> geometryIndices;
     for (const SceneNode& node : source.Nodes)
     {
-        if (cancellation.IsCancellationRequested()) return nullptr;
-        if (!node.Visible || !node.Mesh) continue;
+        if (cancellation.IsCancellationRequested())
+            return nullptr;
+        if (!node.Visible || !node.Mesh)
+            continue;
         const MeshAsset& mesh = *node.Mesh;
         Maths::Transform transform = ToMath(node.LocalTransform);
         std::vector<RayTracing::Triangle>* output = &scene->Triangles;
@@ -1714,10 +1795,14 @@ public:
         const RenderRequest& request,
         const CancellationToken& cancellation) override
     {
-        if (!request.Scene) return Failed("The ray tracing request has no scene");
-        if (!RHI_) return Failed("The selected ray tracing backend is unavailable");
-        if (!RayTracing::GeometryModeKey(request.Settings.Geometry)) return Failed("Unknown geometry mode");
-        if (cancellation.IsCancellationRequested()) return Cancelled();
+        if (!request.Scene)
+            return Failed("The ray tracing request has no scene");
+        if (!RHI_)
+            return Failed("The selected ray tracing backend is unavailable");
+        if (!RayTracing::GeometryModeKey(request.Settings.Geometry))
+            return Failed("Unknown geometry mode");
+        if (cancellation.IsCancellationRequested())
+            return Cancelled();
         std::shared_ptr<const RayTracing::Scene> scene;
         {
             std::lock_guard<std::mutex> lock(SceneCacheMutex_);
@@ -1740,7 +1825,8 @@ public:
                 Temporal_.Reset();
             }
         }
-        if (!scene || cancellation.IsCancellationRequested()) return Cancelled();
+        if (!scene || cancellation.IsCancellationRequested())
+            return Cancelled();
 
         RayTracing::Camera camera;
         camera.Position = {
@@ -1756,6 +1842,7 @@ public:
             request.Scene->SceneCamera.Up.Y,
             request.Scene->SceneCamera.Up.Z};
         camera.VerticalFieldOfViewDegrees = request.Scene->SceneCamera.VerticalFieldOfViewDegrees;
+        camera.PixelAspectRatio = request.Scene->SceneCamera.PixelAspectRatio;
         camera.Lens = request.Scene->SceneCamera.Lens;
         camera.Motion = request.Scene->SceneCamera.Motion;
 
@@ -1784,12 +1871,13 @@ public:
         settings.ShadowStrength = 1.0f;
         if (request.Settings.TemporalPreview)
         {
-            const auto token = RayTracing::CancellationToken::FromSharedState(cancellation.SharedState());
-            auto temporal = Temporal_.Render(*RHI_, scene, camera, settings, request.Scene->Revision,
+            const Arvo::RayTracing::CancellationToken token = RayTracing::CancellationToken::FromSharedState(cancellation.SharedState());
+            Arvo::RayTracing::TemporalSession::Result temporal = Temporal_.Render(*RHI_, scene, camera, settings, request.Scene->Revision,
                                              request.Settings.Temporal, token);
             if (temporal.Status == RayTracing::RenderStatus::Cancelled || cancellation.IsCancellationRequested())
                 return Cancelled();
-            if (temporal.Status != RayTracing::RenderStatus::Completed) return Failed(temporal.Error);
+            if (temporal.Status != RayTracing::RenderStatus::Completed)
+                return Failed(temporal.Error);
             RenderResult result;
             result.Status = RenderStatus::Completed;
             result.Output.Width = temporal.Display.GetWidth();
@@ -1803,7 +1891,8 @@ public:
         RayTracing::RenderJob job = RHI_->RenderAsync(scene, camera, settings);
         while (!job.IsReady())
         {
-            if (cancellation.IsCancellationRequested()) job.Cancel();
+            if (cancellation.IsCancellationRequested())
+                job.Cancel();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         const RayTracing::RenderResult rayResult = job.GetResult();
@@ -1869,7 +1958,7 @@ struct PickCache
     {
         vertices.push_back(ToMath(vertex.Position));
     }
-    auto mesh = std::make_shared<Maths::TriMesh>();
+    std::shared_ptr<Maths::TriMesh> mesh = std::make_shared<Maths::TriMesh>();
     std::string error;
     if (!mesh->SetGeometry(std::move(vertices), asset->Indices, &error) ||
         !mesh->BuildAcceleration() ||
@@ -1901,7 +1990,8 @@ struct PickCache
     {
         const float width = request.ViewportX / request.NormalizedX;
         const float height = request.ViewportY / request.NormalizedY;
-        if (width > 0.0f && height > 0.0f) aspect = width / height;
+        if (width > 0.0f && height > 0.0f)
+            aspect = width / height;
     }
     std::lock_guard<std::mutex> lock(cache.Mutex);
     if (std::isfinite(aspect) && aspect > 0.05f && aspect < 20.0f)
@@ -1921,26 +2011,26 @@ std::shared_ptr<const SceneSnapshot> BuildMicropolygonPreviewScene(
         diced.InstanceSources.size() != diced.Geometry->Instances.size())
         throw std::runtime_error("DX11 preview requires mapped mesh instances");
     std::vector<const SceneNode*> sourceNodes;
-    for (const auto& node : source.Nodes)
+    for (const Arvo::Editor::SceneNode& node : source.Nodes)
         if (node.Visible && node.Mesh)
             sourceNodes.push_back(&node);
-    auto result = std::make_shared<SceneSnapshot>(source);
+    std::shared_ptr<SceneSnapshot> result = std::make_shared<SceneSnapshot>(source);
     result->Nodes.clear();
     for (size_t index = 0; index < diced.Geometry->Instances.size(); ++index)
     {
         if (cancellation.IsCancellationRequested())
             return {};
-        const auto& instance = diced.Geometry->Instances[index];
-        const auto& geometry = *diced.Geometry->Geometries.at(instance.GeometryIndex);
+        const Arvo::RayTracing::GeometryInstance& instance = diced.Geometry->Instances[index];
+        const Arvo::RayTracing::SceneGeometry& geometry = *diced.Geometry->Geometries.at(instance.GeometryIndex);
         if (!geometry.Spheres.empty())
             throw std::runtime_error("DX11 preview needs triangle geometry");
         SceneNode node = *sourceNodes.at(diced.InstanceSources[index]);
-        auto mesh = std::make_shared<MeshAsset>();
+        std::shared_ptr<MeshAsset> mesh = std::make_shared<MeshAsset>();
         mesh->Name = node.Mesh->Name;
         mesh->Vertices.reserve(geometry.Triangles.size() * 3);
         mesh->Indices.reserve(geometry.Triangles.size() * 3);
         uint32_t previousMaterial = std::numeric_limits<uint32_t>::max();
-        for (const auto& triangle : geometry.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
         {
             if (cancellation.IsCancellationRequested())
                 return {};
@@ -1956,7 +2046,7 @@ std::shared_ptr<const SceneSnapshot> BuildMicropolygonPreviewScene(
             const RayTracing::Float2 uvs[]{triangle.TexCoord0, triangle.TexCoord1, triangle.TexCoord2};
             for (uint32_t corner = 0; corner < 3; ++corner)
             {
-                const auto p = positions[corner], n = normals[corner], c = colors[corner];
+                const Arvo::RayTracing::Float3 p = positions[corner], n = normals[corner], c = colors[corner];
                 Vertex vertex;
                 vertex.Position = {p.X, p.Y, p.Z};
                 vertex.Normal = {n.X, n.Y, n.Z};
@@ -1992,6 +2082,7 @@ RayTracing::Camera BuildOfflineCamera(const SceneSnapshot& scene)
     camera.Target = {scene.SceneCamera.Target.X, scene.SceneCamera.Target.Y, scene.SceneCamera.Target.Z};
     camera.Up = {scene.SceneCamera.Up.X, scene.SceneCamera.Up.Y, scene.SceneCamera.Up.Z};
     camera.VerticalFieldOfViewDegrees = scene.SceneCamera.VerticalFieldOfViewDegrees;
+    camera.PixelAspectRatio = scene.SceneCamera.PixelAspectRatio;
     camera.Lens = scene.SceneCamera.Lens;
     camera.Motion = scene.SceneCamera.Motion;
     return camera;
@@ -2003,6 +2094,25 @@ std::shared_ptr<IRenderAdapter> CreateRayRenderAdapter(
     return std::make_shared<RayRenderAdapter>(std::move(descriptor), std::move(rhi));
 }
 
+std::shared_ptr<IRenderAdapter> CreatePreviewAdapter(const BackendDescriptor& descriptor)
+{
+    if (!descriptor.SupportsPreview() || !IsBackendSupportedOnPlatform(descriptor, CurrentHostPlatform()))
+    {
+        return {};
+    }
+    if (descriptor.TransportBackend == RayTracing::BackendType::DXR)
+    {
+        return CreateDxrPreviewAdapter(descriptor, Renderer::CreateDxrRHI());
+    }
+    if (!descriptor.TransportBackend && descriptor.Domain == RenderDomain::RealtimeRenderer)
+    {
+        const Renderer::RHIBackend rhi = descriptor.Id == "renderer.metal"
+            ? Renderer::RHIBackend::Metal : Renderer::RHIBackend::DX11;
+        return std::make_shared<RealtimeRenderAdapter>(descriptor, rhi);
+    }
+    return {};
+}
+
 void RegisterModuleAdapters(EditorCore& editor)
 {
     for (const BackendDescriptor& descriptor : StandardBackendCatalog())
@@ -2011,20 +2121,7 @@ void RegisterModuleAdapters(EditorCore& editor)
         {
             continue;
         }
-        std::shared_ptr<IRenderAdapter> adapter;
-        if (descriptor.TransportBackend == RayTracing::BackendType::DXR)
-        {
-            adapter = CreateDxrPreviewAdapter(descriptor, Renderer::CreateDxrRHI());
-        }
-        else if (!descriptor.TransportBackend && descriptor.Domain == RenderDomain::RealtimeRenderer)
-        {
-            // The raster previews share one adapter; only the RHI differs. Metal
-            // renders offscreen on macOS exactly like DX11 does on Windows.
-            const Renderer::RHIBackend rhi = descriptor.Id == "renderer.metal"
-                ? Renderer::RHIBackend::Metal
-                : Renderer::RHIBackend::DX11;
-            adapter = std::make_shared<RealtimeRenderAdapter>(descriptor, rhi);
-        }
+        std::shared_ptr<IRenderAdapter> adapter = CreatePreviewAdapter(descriptor);
         if (adapter && adapter->IsAvailable())
         {
             editor.RegisterRenderAdapter(std::move(adapter));
@@ -2053,10 +2150,10 @@ PickHandler CreatePickHandler()
         const float halfHeight = std::tan(
             scene.SceneCamera.VerticalFieldOfViewDegrees * Pi / 360.0f);
         const float screenX = (std::clamp(request.NormalizedX, 0.0f, 1.0f) * 2.0f - 1.0f)
-            * halfHeight * aspect;
+            * halfHeight * aspect * scene.SceneCamera.PixelAspectRatio;
         const float screenY = (1.0f - std::clamp(request.NormalizedY, 0.0f, 1.0f) * 2.0f)
             * halfHeight;
-        const auto pickCamera = Renderer::CameraAtExposureMidpoint(BuildOfflineCamera(scene));
+        const Arvo::RayTracing::Camera pickCamera = Renderer::CameraAtExposureMidpoint(BuildOfflineCamera(scene));
         const Maths::Vector3 origin{pickCamera.Position.X, pickCamera.Position.Y, pickCamera.Position.Z};
         const Maths::Vector3 target{pickCamera.Target.X, pickCamera.Target.Y, pickCamera.Target.Z};
         const Maths::Vector3 cameraUp{pickCamera.Up.X, pickCamera.Up.Y, pickCamera.Up.Z};
@@ -2073,19 +2170,23 @@ PickHandler CreatePickHandler()
         SceneNodeId closestNode = 0;
         for (const SceneNode& node : scene.Nodes)
         {
-            if (!node.Visible || !node.Selectable || !node.Mesh) continue;
+            if (!node.Visible || !node.Selectable || !node.Mesh)
+                continue;
             const std::shared_ptr<Maths::TriMesh> mesh = CachedTriMesh(*cache, node.Mesh);
-            if (!mesh) continue;
+            if (!mesh)
+                continue;
             const Maths::Transform transform = ToMath(node.LocalTransform);
-            const auto pose = Renderer::InstanceAtExposureMidpoint(Maths::Matrix4::Identity(), node.Motion,
+            const Arvo::Maths::Matrix4 pose = Renderer::InstanceAtExposureMidpoint(Maths::Matrix4::Identity(), node.Motion,
                                                                    scene.SceneCamera.Motion.Interval);
-            const auto inversePose = pose.Inversed();
+            const Arvo::Maths::Matrix4 inversePose = pose.Inversed();
             const Maths::Vector3 localOrigin = inversePose.TransformPoint(transform.InverseTransformPoint(worldRay.Origin));
             const Maths::Vector3 localDirection = inversePose.TransformVector(transform.InverseTransformVector(worldRay.Direction));
-            if (localDirection.LengthSquared() <= 1.0e-12f) continue;
+            if (localDirection.LengthSquared() <= 1.0e-12f)
+                continue;
 
             Maths::TriMeshHit hit;
-            if (!mesh->RayCast(Maths::Ray(localOrigin, localDirection), hit)) continue;
+            if (!mesh->RayCast(Maths::Ray(localOrigin, localDirection), hit))
+                continue;
             const Maths::Vector3 worldHit = transform.TransformPoint(pose.TransformPoint(hit.Position));
             const float worldDistance = (worldHit - worldRay.Origin).Dot(worldRay.Direction);
             if (worldDistance >= 0.0f && worldDistance < closestDistance)

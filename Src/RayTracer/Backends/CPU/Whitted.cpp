@@ -1,5 +1,8 @@
+#include "SurfaceTextures.h"
 #include "RayTracer/Backends/CPU/CpuTransport.h"
+#include "EnvironmentMap.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
+#include "RayTracer/Backends/CPU/InteriorAbsorption.h"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -18,48 +21,75 @@ bool IsBlack(Float3 value)
 Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, Float3 position,
                       const SurfaceBsdf &bsdf, const std::array<SurfaceSample, 2> &branches,
                       const RenderSettings &settings, AtomicStatistics &statistics,
-                      const CancellationProbe &cancellation)
+                      const CancellationProbe &cancellation, const SampleContext& samples, uint32_t depth,
+                      Float3 currentAbsorption)
 {
     Float3 result;
-    const auto visible = [&](Float3 direction, const Float3 *endpoint, bool shadows) {
-        if (!shadows || !settings.ShadowsEnabled || settings.ShadowStrength <= 0)
-            return 1.0f;
-        Ray shadow;
-        shadow.Origin = bsdf.Offset(position, direction);
-        shadow.Direction = direction;
-        shadow.MinDistance = RayEpsilon;
-        shadow.MaxDistance = MaximumRayDistance;
-        if (endpoint)
+    struct VisibleCallable
+    {
+        const RenderSettings& settings;
+        const SurfaceBsdf& bsdf;
+        Float3& position;
+        const SceneAccelerator& accelerator;
+        AtomicStatistics& statistics;
+
+        float operator()(Float3 direction, const Float3 *endpoint, bool shadows) const
         {
-            const Float3 offset = *endpoint - shadow.Origin;
-            const float distance = std::sqrt(Dot(offset, offset));
-            shadow.MaxDistance = distance - RayEpsilon;
-            if (shadow.MaxDistance <= shadow.MinDistance)
+            if (!shadows || !settings.ShadowsEnabled || settings.ShadowStrength <= 0)
                 return 1.0f;
-            shadow.Direction = offset / distance;
+            Ray shadow;
+            shadow.Origin = bsdf.Offset(position, direction);
+            shadow.Direction = direction;
+            shadow.MinDistance = RayEpsilon;
+            shadow.MaxDistance = MaximumRayDistance;
+            if (endpoint)
+            {
+                const Float3 offset = *endpoint - shadow.Origin;
+                const float distance = std::sqrt(Dot(offset, offset));
+                shadow.MaxDistance = distance - RayEpsilon;
+                if (shadow.MaxDistance <= shadow.MinDistance)
+                    return 1.0f;
+                shadow.Direction = offset / distance;
+            }
+            uint64_t tests = 0;
+            const bool blocked = accelerator.Occluded(shadow, tests);
+            statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
+            statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
+            return blocked ? 1 - std::clamp(settings.ShadowStrength, 0.0f, 1.0f) : 1;
         }
-        uint64_t tests = 0;
-        const bool blocked = accelerator.Occluded(shadow, tests);
-        statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
-        statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
-        return blocked ? 1 - std::clamp(settings.ShadowStrength, 0.0f, 1.0f) : 1;
     };
-    const auto accumulate = [&](Float3 direction, Float3 radiance, const Float3 *endpoint, bool shadows,
-                                float weight) {
-        const auto evaluation = bsdf.Evaluate(direction, true);
-        if (IsBlack(evaluation.Value))
-            return;
-        result = result + Multiply(evaluation.Value, radiance) *
-                              (bsdf.Cosine(direction) * weight * visible(direction, endpoint, shadows));
+    const VisibleCallable visible{settings, bsdf, position, accelerator, statistics};
+    struct AccumulateCallable
+    {
+        const SurfaceBsdf& bsdf;
+        Float3& result;
+        const VisibleCallable& visible;
+        Float3 currentAbsorption;
+        Float3 position;
+
+        void operator()(Float3 direction, Float3 radiance, const Float3 *endpoint, bool shadows,
+                                    float weight) const
+        {
+            const Arvo::RayTracing::Cpu::SurfaceEvaluation evaluation = bsdf.Evaluate(direction, true);
+            if (IsBlack(evaluation.Value))
+                return;
+            const float distance = endpoint ? std::sqrt(Dot(*endpoint - position, *endpoint - position)) :
+                MaximumRayDistance;
+            radiance = Multiply(radiance, InteriorTransmittance(
+                bsdf.ConnectionAbsorption(direction, currentAbsorption), distance));
+            result = result + Multiply(evaluation.Value, radiance) *
+                                  (bsdf.Cosine(direction) * weight * visible(direction, endpoint, shadows));
+        }
     };
-    for (const auto &light : scene.DirectionalLights)
+    const AccumulateCallable accumulate{bsdf, result, visible, currentAbsorption, position};
+    for (const Arvo::RayTracing::DirectionalLight &light : scene.DirectionalLights)
     {
         if (cancellation && cancellation())
             return result;
         accumulate(Normalize(light.DirectionToLight), light.Color * light.Intensity, nullptr,
                    light.CastShadows, 1);
     }
-    for (const auto &light : scene.PointLights)
+    for (const Arvo::RayTracing::PointLight &light : scene.PointLights)
     {
         if (cancellation && cancellation())
             return result;
@@ -70,7 +100,7 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
         accumulate(offset / std::sqrt(squaredDistance), light.Color * (light.Intensity / squaredDistance),
                    &light.Position, light.CastShadows, 1);
     }
-    for (const auto &light : scene.RectAreaLights)
+    for (const Arvo::RayTracing::RectAreaLight &light : scene.RectAreaLights)
     {
         if (cancellation && cancellation())
             return result;
@@ -83,7 +113,7 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
         const Float3 radiance = light.Color * (light.Intensity / area);
         if (bsdf.IsDelta())
         {
-            for (const auto &branch : branches)
+            for (const Arvo::RayTracing::Cpu::SurfaceSample &branch : branches)
             {
                 if (branch.Event == ScatteringNone || branch.Pdf <= 0)
                     continue;
@@ -98,7 +128,9 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
                 if (std::abs(Dot(offset, tangent)) > light.Size.X * 0.5f ||
                     std::abs(Dot(offset, bitangent)) > light.Size.Y * 0.5f)
                     continue;
-                result = result + Multiply(branch.Weight, radiance) *
+                const Float3 beam = InteriorTransmittance(
+                    bsdf.ConnectionAbsorption(branch.Direction, currentAbsorption), distance);
+                result = result + Multiply(branch.Weight, Multiply(radiance, beam)) *
                                       (branch.Pdf * visible(branch.Direction, &endpoint, light.CastShadows));
             }
             continue;
@@ -120,6 +152,33 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
                            area * emitterCosine / (AreaLightSamples * squaredDistance));
         }
     }
+    if (samples.Environment && scene.Environment.Image.IsValid())
+    {
+        if (bsdf.IsDelta())
+        {
+            for (const SurfaceSample& branch : branches)
+            {
+                if (branch.Event != ScatteringNone && branch.Pdf > 0)
+                {
+                    const Float3 beam = InteriorTransmittance(
+                        bsdf.ConnectionAbsorption(branch.Direction, currentAbsorption), MaximumRayDistance);
+                    result = result + Multiply(branch.Weight,
+                        Multiply(EnvironmentRadiance(scene.Environment, branch.Direction), beam)) *
+                        (branch.Pdf * visible(branch.Direction, nullptr, true));
+                }
+            }
+        }
+        else
+        {
+            float pdf = 0;
+            const Float3 direction = SampleEnvironment(*samples.Environment,
+                Sample2D(samples, (depth + 1u) * BounceSeedMultiplier ^ 0x454e564cu), pdf);
+            if (pdf > 0)
+            {
+                accumulate(direction, EnvironmentRadiance(scene.Environment, direction), nullptr, true, 1 / pdf);
+            }
+        }
+    }
     return result;
 }
 struct Branch
@@ -128,6 +187,7 @@ struct Branch
     Float3 Throughput;
     uint32_t Depth;
     bool IncludeRegisteredEmission;
+    uint32_t InteriorMaterial;
 };
 } // namespace
 
@@ -143,7 +203,7 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
     Float3 radiance;
     std::vector<Branch> pending;
     pending.reserve(static_cast<size_t>(settings.MaxReflectionBounces) + 1);
-    pending.push_back({ray, {1, 1, 1}, 0, true});
+    pending.push_back({ray, {1, 1, 1}, 0, true, InvalidRayPrimitiveIndex});
     while (!pending.empty())
     {
         if (cancellation && cancellation())
@@ -155,12 +215,24 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         uint64_t tests = 0;
         const bool found = accelerator.Intersect(ray, hit, tests);
         statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
+        uint32_t interiorMaterial = branch.InteriorMaterial;
+        if (branch.Depth == 0 && found && !hit.FrontFace && HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
+        {
+            interiorMaterial = hit.MaterialIndex;
+        }
+        const Float3 currentAbsorption = interiorMaterial == InvalidRayPrimitiveIndex ? Float3() :
+            scene.Materials[interiorMaterial].InteriorAbsorption;
+        const Float3 throughput = Multiply(branch.Throughput,
+            InteriorTransmittance(currentAbsorption, found ? hit.Distance : ray.MaxDistance));
         if (!found)
         {
-            radiance = radiance + Multiply(branch.Throughput, Background(scene, ray));
+            if (branch.IncludeRegisteredEmission || !scene.Environment.Image.IsValid())
+            {
+                radiance = radiance + Multiply(throughput, Background(scene, ray));
+            }
             continue;
         }
-        const Material &material = scene.Materials[hit.MaterialIndex];
+        const Material material = ApplyEmissionTexture(scene, scene.Materials[hit.MaterialIndex], hit);
         const Float3 surface =
             hit.HasTexCoord
                 ? Multiply(hit.Color, SampleDiffuseTexture(scene, material.DiffuseTextureIndex, hit.TexCoord))
@@ -168,29 +240,33 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         const Float3 position = ray.Origin + ray.Direction * hit.Distance;
         if (material.Model != MaterialModel::Legacy)
         {
-            const SurfaceBsdf bsdf(material, hit, -ray.Direction, surface);
-            const auto events = bsdf.DeltaBranches();
+            const SurfaceBsdf bsdf(scene, material, hit, -ray.Direction, surface);
+            const std::array<SurfaceSample, 2> events = bsdf.DeltaBranches();
             const Float3 emission =
                 branch.IncludeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
             radiance =
-                radiance + Multiply(branch.Throughput,
+                radiance + Multiply(throughput,
                                     emission + PhysicalDirect(scene, accelerator, position, bsdf, events,
-                                                              settings, statistics, cancellation));
+                                                              settings, statistics, cancellation, samples, branch.Depth,
+                                                              currentAbsorption));
             if (branch.Depth == settings.MaxReflectionBounces)
                 continue;
-            for (const auto &event : events)
+            for (const Arvo::RayTracing::Cpu::SurfaceSample &event : events)
             {
                 if (event.Event == ScatteringNone || event.Pdf <= 0)
                     continue;
-                const Float3 throughput = Multiply(branch.Throughput, event.Weight) * event.Pdf;
-                if (IsBlack(throughput))
+                const Float3 nextThroughput = Multiply(throughput, event.Weight) * event.Pdf;
+                if (IsBlack(nextThroughput))
                     continue;
                 Ray continuation;
                 continuation.Origin = bsdf.Offset(position, event.Direction);
                 continuation.Direction = event.Direction;
                 continuation.MinDistance = RayEpsilon;
                 continuation.MaxDistance = MaximumRayDistance;
-                pending.push_back({continuation, throughput, branch.Depth + 1, false});
+                const uint32_t nextInterior = HasMaterialInterior(material) &&
+                    (event.Event & ScatteringTransmission) != 0 ?
+                    (hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex) : interiorMaterial;
+                pending.push_back({continuation, nextThroughput, branch.Depth + 1, false, nextInterior});
                 statistics.ReflectionRays.fetch_add(1, std::memory_order_relaxed);
             }
             continue;
@@ -202,7 +278,7 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         if (!branch.IncludeRegisteredEmission && material.SampledEmitter)
             direct = direct - material.Emission;
         const float reflectivity = std::clamp(material.Reflectivity, 0.0f, 1.0f);
-        radiance = radiance + Multiply(branch.Throughput, direct) * (1 - reflectivity);
+        radiance = radiance + Multiply(throughput, direct) * (1 - reflectivity);
         if (reflectivity <= 0 || branch.Depth == settings.MaxReflectionBounces)
             continue;
         ray.Direction = Normalize(Reflect(ray.Direction, hit.Normal));
@@ -210,7 +286,7 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         ray.Origin = position + offsetNormal * RayEpsilon;
         ray.MinDistance = RayEpsilon;
         ray.MaxDistance = MaximumRayDistance;
-        pending.push_back({ray, branch.Throughput * reflectivity, branch.Depth + 1, true});
+        pending.push_back({ray, throughput * reflectivity, branch.Depth + 1, true, interiorMaterial});
         statistics.ReflectionRays.fetch_add(1, std::memory_order_relaxed);
     }
     return radiance;

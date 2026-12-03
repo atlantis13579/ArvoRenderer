@@ -8,6 +8,10 @@ namespace Arvo::RayTracing::Cpu
 {
 namespace
 {
+std::uint8_t EncodeDisplay(float value, float scale, bool gamma)
+{
+    return gamma ? Maths::LinearToSRGB8(value * scale) : Maths::LinearToUNorm8(value * scale);
+}
 // Independent CPU color/dispersion/geometry-guided a-trous reconstruction.
 // Dammertz et al., "Edge-Avoiding A-Trous Wavelet Transform for fast Global
 // Illumination Filtering" (2010), https://doi.org/10.2312/EGGH/HPG10/067-075.
@@ -64,8 +68,8 @@ double GeometryAffinity(const GeometryGuide &center, const GeometryGuide &neighb
         return 1;
     if (center.MaterialIndex != neighbor.MaterialIndex)
         return 0;
-    const auto a = Wide(center.GeometricNormal), b = Wide(neighbor.GeometricNormal);
-    const auto p = Wide(center.Position), q = Wide(neighbor.Position);
+    const Arvo::RayTracing::Cpu::Color a = Wide(center.GeometricNormal), b = Wide(neighbor.GeometricNormal);
+    const Arvo::RayTracing::Cpu::Color p = Wide(center.Position), q = Wide(neighbor.Position);
     double normalDistance = 0, planeA = 0, planeB = 0;
     for (size_t axis = 0; axis < a.size(); ++axis)
     {
@@ -150,7 +154,7 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
                             continue;
                         if (diffuse)
                         {
-                            const auto albedo = Wide(guides->DiffuseAlbedo[neighborIndex]);
+                            const Arvo::RayTracing::Cpu::Color albedo = Wide(guides->DiffuseAlbedo[neighborIndex]);
                             for (size_t c = 0; c < mean.size(); ++c)
                                 albedoSum[c] += weight * albedo[c];
                         }
@@ -171,7 +175,7 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
                 if (diffuse && totalWeight > 0)
                 {
                     constexpr double AlbedoFloor = 0.001;
-                    const auto centerAlbedo = Wide(guides->DiffuseAlbedo[index]);
+                    const Arvo::RayTracing::Cpu::Color centerAlbedo = Wide(guides->DiffuseAlbedo[index]);
                     for (size_t c = 0; c < mean.size(); ++c)
                     {
                         const double ratio = (centerAlbedo[c] + AlbedoFloor) /
@@ -193,7 +197,7 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
         output.Pixels.swap(next);
     }
     output.Display = Image(film.Width, film.Height);
-    auto& rgba = output.Display.GetPixelsRGBA8();
+    std::vector<uint8_t>& rgba = output.Display.GetPixelsRGBA8();
     constexpr uint32_t Channels = 4, Opaque = 255;
     for (size_t index = 0; index < output.Pixels.size(); ++index)
     {
@@ -202,15 +206,11 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
             error = "CPU reconstruction cancelled";
             return false;
         }
-        const auto pixel = output.Pixels[index];
+        const Arvo::RayTracing::Float3 pixel = output.Pixels[index];
         const float scale = Maths::DisplayLinearScale(pixel.X, pixel.Y, pixel.Z);
-        const auto encode = [&](float value) {
-            return gammaCorrection ? Maths::LinearToSRGB8(value * scale)
-                                   : Maths::LinearToUNorm8(value * scale);
-        };
-        rgba[index * Channels] = encode(pixel.X);
-        rgba[index * Channels + 1] = encode(pixel.Y);
-        rgba[index * Channels + 2] = encode(pixel.Z);
+        rgba[index * Channels] = EncodeDisplay(pixel.X, scale, gammaCorrection);
+        rgba[index * Channels + 1] = EncodeDisplay(pixel.Y, scale, gammaCorrection);
+        rgba[index * Channels + 2] = EncodeDisplay(pixel.Z, scale, gammaCorrection);
         rgba[index * Channels + 3] = Opaque;
     }
     result = std::move(output);

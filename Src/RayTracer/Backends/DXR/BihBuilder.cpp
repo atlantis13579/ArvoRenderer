@@ -72,7 +72,11 @@ namespace Arvo::RayTracing::Dxr
                 for (uint32_t axis = 1; axis < 3; ++axis)
                 {
                     const double extent = double(Coordinate(High, axis)) - Coordinate(Low, axis);
-                    if (extent > largest) { selected = axis; largest = extent; }
+                    if (extent > largest)
+                    {
+                        selected = axis;
+                        largest = extent;
+                    }
                 }
                 return selected;
             }
@@ -125,7 +129,8 @@ namespace Arvo::RayTracing::Dxr
                     m_Boxes.push_back(object);
                     root.Add(object);
                 }
-                if (count == 0) return;
+                if (count == 0)
+                    return;
                 root.RoundOutwards();
                 m_Result.Minimum = root.Low;
                 m_Result.Maximum = root.High;
@@ -142,12 +147,14 @@ namespace Arvo::RayTracing::Dxr
         private:
             void CheckCancellation() const
             {
-                if (m_Cancelled && m_Cancelled()) throw CancelledBuild{};
+                if (m_Cancelled && m_Cancelled())
+                    throw CancelledBuild{};
             }
 
             void PollCancellation()
             {
-                if (++m_Work % BihCancellationPeriod == 0) CheckCancellation();
+                if (++m_Work % BihCancellationPeriod == 0)
+                    CheckCancellation();
             }
 
             uint32_t Partition(uint32_t begin, uint32_t end, uint32_t axis, double middle)
@@ -156,10 +163,13 @@ namespace Arvo::RayTracing::Dxr
                 while (low < high)
                 {
                     PollCancellation();
-                    if (m_Boxes[m_Result.PrimitiveIndices[low]].Center(axis) < middle) ++low;
-                    else std::swap(m_Result.PrimitiveIndices[low], m_Result.PrimitiveIndices[--high]);
+                    if (m_Boxes[m_Result.PrimitiveIndices[low]].Center(axis) < middle)
+                        ++low;
+                    else
+                        std::swap(m_Result.PrimitiveIndices[low], m_Result.PrimitiveIndices[--high]);
                 }
-                if (low != begin && low != end) return low;
+                if (low != begin && low != end)
+                    return low;
 
                 const uint32_t median = begin + (end - begin) / 2;
                 auto first = m_Result.PrimitiveIndices.begin();

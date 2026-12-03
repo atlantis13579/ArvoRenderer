@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Renderer/RayTracingBackendCommon.h"
+#include "Renderer/EnvironmentData.h"
 
 namespace Arvo::RayTracing::Cpu
 {
@@ -47,8 +48,8 @@ struct SurfaceHit
     bool FrontFace = false;
 };
 
-bool IntersectTriangle(const Triangle& triangle, uint32_t primitiveIndex, const Ray& ray, SurfaceHit& hit);
-bool IntersectSphere(const Sphere& sphere, uint32_t primitiveIndex, const Ray& ray, SurfaceHit& hit);
+bool IntersectTriangle(const Scene& scene, const Triangle& triangle, uint32_t primitiveIndex, const Ray& ray, SurfaceHit& hit);
+bool IntersectSphere(const Scene& scene, const Sphere& sphere, uint32_t primitiveIndex, const Ray& ray, SurfaceHit& hit);
 
 class SceneAccelerator
 {
@@ -69,7 +70,7 @@ class BVH final : public SceneAccelerator
 {
 public:
     using Hit = SurfaceHit;
-    BVH(const SceneGeometry& scene, CancellationProbe cancellation);
+    BVH(const SceneGeometry& scene, const Scene& appearance, CancellationProbe cancellation);
     ~BVH() override;
     bool WasCancelled() const override;
     bool Intersect(const Ray& ray, Hit& hit, uint64_t& primitiveTests, bool anyHit = false) const override;
@@ -82,7 +83,7 @@ private:
 class KdTree final : public SceneAccelerator
 {
 public:
-    KdTree(const SceneGeometry& scene, CancellationProbe cancellation);
+    KdTree(const SceneGeometry& scene, const Scene& appearance, CancellationProbe cancellation);
     ~KdTree() override;
     bool WasCancelled() const override;
     bool Intersect(const Ray& ray, SurfaceHit& hit, uint64_t& tests, bool anyHit = false) const override;
@@ -95,7 +96,7 @@ private:
 class Bih final : public SceneAccelerator
 {
 public:
-    Bih(const SceneGeometry& scene, CancellationProbe cancellation);
+    Bih(const SceneGeometry& scene, const Scene& appearance, CancellationProbe cancellation);
     ~Bih() override;
     bool WasCancelled() const override;
     bool Intersect(const Ray& ray, SurfaceHit& hit, uint64_t& tests, bool anyHit = false) const override;
@@ -108,7 +109,7 @@ private:
 class SpatialBvh final : public SceneAccelerator
 {
 public:
-    SpatialBvh(const SceneGeometry& scene, CancellationProbe cancellation);
+    SpatialBvh(const SceneGeometry& scene, const Scene& appearance, CancellationProbe cancellation);
     ~SpatialBvh() override;
     bool WasCancelled() const override;
     bool Intersect(const Ray& ray, SurfaceHit& hit, uint64_t& tests, bool anyHit = false) const override;
@@ -122,7 +123,7 @@ private:
 
 std::unique_ptr<SceneAccelerator> BuildAccelerator(const Scene& scene, AccelerationOptions options,
     CancellationProbe cancellation);
-std::unique_ptr<SceneAccelerator> BuildGeometryAccelerator(const SceneGeometry& geometry,
+std::unique_ptr<SceneAccelerator> BuildGeometryAccelerator(const SceneGeometry& geometry, const Scene& appearance,
     AccelerationOptions options, CancellationProbe cancellation);
 
 bool ValidateInstances(const Scene& scene, std::string& error);
@@ -180,6 +181,7 @@ struct SampleContext
     uint32_t SamplingSeed = 0;
     const PreparedSpectralFrame* SpectralFrame = nullptr;
     float SceneTime = 0;
+    const EnvironmentDistribution* Environment = nullptr;
 };
 
 uint32_t Hash(uint32_t value);

@@ -199,7 +199,8 @@ BidirectionalWeights BidirectionalMisWeights(StructuredBuffer<BidirectionalVerte
     {
         BidirectionalWeights empty;
         empty.ActiveStrategies = 0;
-        for (uint k = 0; k < BdptMaximumStrategies; ++k) empty.Values[k] = 0;
+        for (uint k = 0; k < BdptMaximumStrategies; ++k)
+            empty.Values[k] = 0;
         return empty;
     }
     BidirectionalVertexPdf localVertices[BdptMaximumVertices];

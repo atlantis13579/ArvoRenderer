@@ -63,6 +63,11 @@ namespace RayTracing
         constexpr std::size_t UploadChunkSize = 32u * 1024u * 1024u;
         constexpr float Pi = 3.14159265358979323846f;
 
+        bool FitsObjectBuffer(size_t size, size_t added)
+        {
+            return uint64_t(size) + added <= std::numeric_limits<uint32_t>::max();
+        }
+
         using CUdevice = int;
         using CUdeviceptr = unsigned long long;
         using CUresult = int;
@@ -220,6 +225,9 @@ namespace RayTracing
             float FocusDistance = 0;
             std::uint32_t SamplingSeed = 0;
             std::uint32_t SamplingPadding[3]{};
+            CUdeviceptr SurfaceMaterials = 0;
+            CUdeviceptr SurfaceTextureDescriptors = 0;
+            CUdeviceptr SurfaceTextureTexels = 0;
         };
 
         // Lens values occupy the former trailing padding, preserving instance-pointer offsets.
@@ -248,7 +256,7 @@ namespace RayTracing
                 && offsetof(PackedTriangle, Flags) == 180,
             "CUDA triangle field ABI mismatch.");
         static_assert(sizeof(PackedSphere) == 32, "CUDA sphere ABI mismatch.");
-        static_assert(sizeof(PackedMaterial) == 128, "CUDA material ABI mismatch.");
+        static_assert(sizeof(PackedMaterial) == 176, "CUDA material ABI mismatch.");
         static_assert(
             offsetof(PackedMaterial, AmbientShininess) == 16
                 && offsetof(PackedMaterial, Specular) == 32
@@ -266,7 +274,7 @@ namespace RayTracing
                 && offsetof(PackedLight, Width) == 48,
             "CUDA light field ABI mismatch.");
         static_assert(
-            sizeof(FrameConstants) == 272
+            sizeof(FrameConstants) == 304
                 && offsetof(FrameConstants, ShadowStrength) == 124,
             "CUDA constants ABI mismatch.");
         static_assert(offsetof(FrameConstants, FullWidth) == 160, "Tile constant ABI mismatch.");
@@ -318,7 +326,8 @@ namespace RayTracing
         Vec3 NormalizeVector(const Vec3& value)
         {
             const float lengthSquared = Dot(value, value);
-            if (lengthSquared <= 1.0e-20f) return {};
+            if (lengthSquared <= 1.0e-20f)
+                return {};
             return Multiply(value, 1.0f / std::sqrt(lengthSquared));
         }
 
@@ -398,13 +407,16 @@ namespace RayTracing
             std::string& error, bool validateMotionSchedule = true)
         {
             if (!ValidateCameraLens(camera.Lens, error) ||
+                !ValidateCameraPixelAspect(camera.PixelAspectRatio, error) ||
                 (validateMotionSchedule && !ValidateSubsurfaceScene(scene, settings, error)) ||
                 !ValidateCameraMotionSupport(settings.Integrator, camera.Motion, error) ||
                 (validateMotionSchedule && !ValidateSceneMotionSupport(settings.Integrator, scene, error)) ||
                 !ValidateCameraSamplePlan(camera, settings, error))
                 return false;
-            if (!ValidateTileSettings(settings, error)) return false;
-            if (!ValidateIntegrator(BackendType::CUDA, settings.Integrator, error)) return false;
+            if (!ValidateTileSettings(settings, error))
+                return false;
+            if (!ValidateIntegrator(BackendType::CUDA, settings.Integrator, error))
+                return false;
             if (settings.Width == 0 || settings.Height == 0
                 || settings.Width > 16384 || settings.Height > 16384)
             {
@@ -463,7 +475,8 @@ namespace RayTracing
             std::uint64_t textureTexelCount = 0;
             for (const RayTexture& texture : scene.Textures)
             {
-                if (!texture.IsValid()) continue;
+                if (!texture.IsValid())
+                    continue;
                 textureTexelCount +=
                     static_cast<std::uint64_t>(texture.Width) * texture.Height;
                 if (textureTexelCount > std::numeric_limits<std::uint32_t>::max())
@@ -502,9 +515,11 @@ namespace RayTracing
                     return false;
                 }
             }
-            if (!CudaInstances::Validate(scene, error)) return false;
+            if (!CudaInstances::Validate(scene, error))
+                return false;
             std::vector<const SceneGeometry*> geometries{&scene};
-            for (const auto& geometry : scene.Geometries) geometries.push_back(geometry.get());
+            for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
+                geometries.push_back(geometry.get());
             for (const SceneGeometry* geometry : geometries)
             {
                 for (const Triangle& triangle : geometry->Triangles)
@@ -617,7 +632,8 @@ namespace RayTracing
             bool Pack(const Scene& scene, AccelerationOptions acceleration, PackedScene& output, std::string& error)
             {
                 output = {};
-                if (!Detail::BuildRayTextureAtlas(scene, output.TextureAtlas, error)) return false;
+                if (!Detail::BuildRayTextureAtlas(scene, output.TextureAtlas, error))
+                    return false;
                 output.Materials.reserve(scene.Materials.size());
                 output.Lights.reserve(scene.DirectionalLights.size() + scene.PointLights.size() + scene.RectAreaLights.size());
                 for (const Material& source : scene.Materials)
@@ -628,6 +644,16 @@ namespace RayTracing
                     material.Specular = ToVec4(source.SpecularColor);
                     material.Emission = ToVec4(source.Emission);
                     material.DiffuseTextureIndex = source.DiffuseTextureIndex;
+                    material.RoughnessTextureIndex = source.RoughnessTextureIndex;
+                    material.EmissionTextureIndex = source.EmissionTextureIndex;
+                    material.ExteriorAbbeNumber = source.ExteriorAbbeNumber;
+                    material.InteriorAbbeNumber = source.InteriorAbbeNumber;
+                    material.InteriorAbsorption = ToVec4(source.InteriorAbsorption);
+                    material.NormalTextureIndex = source.NormalTextureIndex;
+                    material.OpacityTextureIndex = source.OpacityTextureIndex;
+                    material.Opacity = source.Opacity;
+                    material.AlphaCutoff = source.AlphaCutoff;
+                    material.NormalScale = source.NormalScale;
                     material.SampledEmitter = source.SampledEmitter ? 1u : 0u;
                     material.Model = static_cast<unsigned>(source.Model);
                     material.Optical = {source.MicrofacetSlope, source.ExteriorIndex, source.InteriorIndex, source.SubsurfaceMeanFreePath};
@@ -671,27 +697,28 @@ namespace RayTracing
                     output.Lights.push_back(light);
                 }
 
-                if (scene.Instances.empty()) return PackGeometry(scene, acceleration, output, error);
+                if (scene.Instances.empty())
+                    return PackGeometry(scene, acceleration, output, error);
                 CudaInstances::Hierarchy hierarchy;
-                if (!CudaInstances::Build(scene, m_Cancellation, hierarchy, error)) return false;
+                if (!CudaInstances::Build(scene, m_Cancellation, hierarchy, error))
+                    return false;
                 std::vector<CudaInstances::Record> locations(hierarchy.Objects.size());
                 for (size_t object = 0; object < hierarchy.Objects.size(); ++object)
                 {
-                    if (IsCancelled()) return Cancel(error);
+                    if (IsCancelled())
+                        return Cancel(error);
                     PackedScene local;
-                    if (!PackGeometry(*hierarchy.Objects[object], acceleration, local, error)) return false;
-                    const auto fits = [](size_t size, size_t added) {
-                        return uint64_t(size) + added <= std::numeric_limits<uint32_t>::max();
-                    };
-                    if (!fits(output.Nodes.size(), local.Nodes.size())
-                        || !fits(output.PrimitiveRefs.size(), local.PrimitiveRefs.size())
-                        || !fits(output.Triangles.size(), local.Triangles.size())
-                        || !fits(output.Spheres.size(), local.Spheres.size()))
+                    if (!PackGeometry(*hierarchy.Objects[object], acceleration, local, error))
+                        return false;
+                    if (!FitsObjectBuffer(output.Nodes.size(), local.Nodes.size())
+                        || !FitsObjectBuffer(output.PrimitiveRefs.size(), local.PrimitiveRefs.size())
+                        || !FitsObjectBuffer(output.Triangles.size(), local.Triangles.size())
+                        || !FitsObjectBuffer(output.Spheres.size(), local.Spheres.size()))
                     {
                         error = "CUDA concatenated object buffers exceed 32-bit addressing.";
                         return false;
                     }
-                    auto& location = locations[object];
+                    Arvo::RayTracing::CudaInstances::Record& location = locations[object];
                     location.NodeOffset = uint32_t(output.Nodes.size());
                     location.NodeCount = uint32_t(local.Nodes.size());
                     location.ReferenceOffset = uint32_t(output.PrimitiveRefs.size());
@@ -704,10 +731,11 @@ namespace RayTracing
                     output.Triangles.insert(output.Triangles.end(), local.Triangles.begin(), local.Triangles.end());
                     output.Spheres.insert(output.Spheres.end(), local.Spheres.begin(), local.Spheres.end());
                 }
-                for (auto& record : hierarchy.Records)
+                for (Arvo::RayTracing::CudaInstances::Record& record : hierarchy.Records)
                 {
-                    if (IsCancelled()) return Cancel(error);
-                    const auto& location = locations[record.ObjectIndex];
+                    if (IsCancelled())
+                        return Cancel(error);
+                    const Arvo::RayTracing::CudaInstances::Record& location = locations[record.ObjectIndex];
                     record.NodeOffset = location.NodeOffset;
                     record.NodeCount = location.NodeCount;
                     record.ReferenceOffset = location.ReferenceOffset;
@@ -728,7 +756,8 @@ namespace RayTracing
                 output.Spheres.reserve(scene.Spheres.size());
                 for (std::uint32_t index = 0; index < scene.Triangles.size(); ++index)
                 {
-                    if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
+                    if ((index & 4095u) == 0 && IsCancelled())
+                        return Cancel(error);
                     const Triangle& source = scene.Triangles[index];
                     const Vec3 position0 = ToVec3(source.Position0);
                     const Vec3 edge1 = Subtract(ToVec3(source.Position1), position0);
@@ -767,7 +796,8 @@ namespace RayTracing
                 }
                 for (std::uint32_t index = 0; index < scene.Spheres.size(); ++index)
                 {
-                    if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
+                    if ((index & 4095u) == 0 && IsCancelled())
+                        return Cancel(error);
                     const Sphere& source = scene.Spheres[index];
                     PackedSphere sphere;
                     sphere.CenterRadius = ToVec4(source.Center, source.Radius);
@@ -790,19 +820,22 @@ namespace RayTracing
                     input.reserve(m_Primitives.size());
                     for (size_t index = 0; index < m_Primitives.size(); ++index)
                     {
-                        if (index % CancellationStride == 0 && IsCancelled()) return Cancel(error);
+                        if (index % CancellationStride == 0 && IsCancelled())
+                            return Cancel(error);
                         const BuildPrimitive& source = m_Primitives[index];
                         const Bounds& box = source.BoundingBox;
                         input.push_back({{box.Minimum.X, box.Minimum.Y, box.Minimum.Z},
                             {box.Maximum.X, box.Maximum.Y, box.Maximum.Z}, source.Reference.TypeAndIndex});
                     }
                     CudaSpatial::Tree tree;
-                    if (!CudaSpatial::Build(input, m_Cancellation, tree, error)) return false;
+                    if (!CudaSpatial::Build(input, m_Cancellation, tree, error))
+                        return false;
                     output.Nodes.reserve(tree.Nodes.size());
                     for (size_t index = 0; index < tree.Nodes.size(); ++index)
                     {
-                        if (index % CancellationStride == 0 && IsCancelled()) return Cancel(error);
-                        const auto& node = tree.Nodes[index];
+                        if (index % CancellationStride == 0 && IsCancelled())
+                            return Cancel(error);
+                        const Arvo::RayTracing::CudaSpatial::Node& node = tree.Nodes[index];
                         PackedAccelerationNode packed;
                         packed.MinX = node.Minimum[0];
                         packed.MinY = node.Minimum[1];
@@ -817,7 +850,8 @@ namespace RayTracing
                     output.PrimitiveRefs.reserve(tree.References.size());
                     for (size_t index = 0; index < tree.References.size(); ++index)
                     {
-                        if (index % CancellationStride == 0 && IsCancelled()) return Cancel(error);
+                        if (index % CancellationStride == 0 && IsCancelled())
+                            return Cancel(error);
                         output.PrimitiveRefs.push_back({tree.References[index]});
                     }
                 }
@@ -827,21 +861,24 @@ namespace RayTracing
                     input.reserve(m_Primitives.size());
                     for (std::size_t index = 0; index < m_Primitives.size(); ++index)
                     {
-                        if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
+                        if ((index & 4095u) == 0 && IsCancelled())
+                            return Cancel(error);
                         const BuildPrimitive& primitive = m_Primitives[index];
-                        const auto& bounds = primitive.BoundingBox;
+                        const Arvo::RayTracing::Bounds& bounds = primitive.BoundingBox;
                         input.push_back({{bounds.Minimum.X, bounds.Minimum.Y, bounds.Minimum.Z},
                             {bounds.Maximum.X, bounds.Maximum.Y, bounds.Maximum.Z},
                             primitive.Reference.TypeAndIndex});
                     }
                     std::vector<CudaKd::Node> nodes;
                     std::vector<std::uint32_t> references;
-                    if (!CudaKd::Build(input, nodes, references, m_Cancellation, error)) return false;
+                    if (!CudaKd::Build(input, nodes, references, m_Cancellation, error))
+                        return false;
                     output.Nodes.reserve(nodes.size());
                     for (std::size_t index = 0; index < nodes.size(); ++index)
                     {
-                        if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
-                        const auto& node = nodes[index];
+                        if ((index & 4095u) == 0 && IsCancelled())
+                            return Cancel(error);
+                        const Arvo::RayTracing::CudaKd::Node& node = nodes[index];
                         PackedAccelerationNode packed;
                         packed.MinX = node.Minimum[0];
                         packed.MinY = node.Minimum[1];
@@ -859,7 +896,8 @@ namespace RayTracing
                     output.PrimitiveRefs.reserve(references.size());
                     for (std::size_t index = 0; index < references.size(); ++index)
                     {
-                        if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
+                        if ((index & 4095u) == 0 && IsCancelled())
+                            return Cancel(error);
                         output.PrimitiveRefs.push_back({references[index]});
                     }
                 }
@@ -869,7 +907,8 @@ namespace RayTracing
                     objects.reserve(m_Primitives.size());
                     for (std::size_t index = 0; index < m_Primitives.size(); ++index)
                     {
-                        if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
+                        if ((index & 4095u) == 0 && IsCancelled())
+                            return Cancel(error);
                         const BuildPrimitive& primitive = m_Primitives[index];
                         const Bounds& bounds = primitive.BoundingBox;
                         objects.push_back({{bounds.Minimum.X, bounds.Minimum.Y, bounds.Minimum.Z},
@@ -878,11 +917,13 @@ namespace RayTracing
                     }
                     std::vector<CudaBih::Node> nodes;
                     std::vector<std::uint32_t> references;
-                    if (!CudaBih::Build(objects, nodes, references, m_Cancellation, error)) return false;
+                    if (!CudaBih::Build(objects, nodes, references, m_Cancellation, error))
+                        return false;
                     output.Nodes.reserve(nodes.size());
                     for (std::size_t index = 0; index < nodes.size(); ++index)
                     {
-                        if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
+                        if ((index & 4095u) == 0 && IsCancelled())
+                            return Cancel(error);
                         const CudaBih::Node& node = nodes[index];
                         PackedAccelerationNode target;
                         target.MinX = node.Minimum[0];
@@ -902,7 +943,8 @@ namespace RayTracing
                     output.PrimitiveRefs.reserve(references.size());
                     for (std::size_t index = 0; index < references.size(); ++index)
                     {
-                        if ((index & 4095u) == 0 && IsCancelled()) return Cancel(error);
+                        if ((index & 4095u) == 0 && IsCancelled())
+                            return Cancel(error);
                         output.PrimitiveRefs.push_back({references[index]});
                     }
                 }
@@ -913,22 +955,25 @@ namespace RayTracing
                     input.reserve(m_Primitives.size());
                     for (size_t index = 0; index < m_Primitives.size(); ++index)
                     {
-                        if (index % CancellationStride == 0 && IsCancelled()) return Cancel(error);
-                        const auto& primitive = m_Primitives[index];
-                        const auto& box = primitive.BoundingBox;
-                        const auto& center = primitive.Centroid;
+                        if (index % CancellationStride == 0 && IsCancelled())
+                            return Cancel(error);
+                        const Arvo::RayTracing::BuildPrimitive& primitive = m_Primitives[index];
+                        const Arvo::RayTracing::Bounds& box = primitive.BoundingBox;
+                        const Arvo::RayTracing::Vec3& center = primitive.Centroid;
                         input.push_back({{box.Minimum.X, box.Minimum.Y, box.Minimum.Z},
                             {box.Maximum.X, box.Maximum.Y, box.Maximum.Z}, {center.X, center.Y, center.Z},
                             primitive.Reference.TypeAndIndex});
                     }
                     CudaBvh::Tree tree;
-                    if (!CudaBvh::Build(input, m_Cancellation, tree, error)) return false;
+                    if (!CudaBvh::Build(input, m_Cancellation, tree, error))
+                        return false;
                     output.Nodes.resize(tree.Nodes.size());
                     for (size_t index = 0; index < tree.Nodes.size(); ++index)
                     {
-                        if (index % CancellationStride == 0 && IsCancelled()) return Cancel(error);
-                        const auto& source = tree.Nodes[index];
-                        auto& target = output.Nodes[index];
+                        if (index % CancellationStride == 0 && IsCancelled())
+                            return Cancel(error);
+                        const Arvo::RayTracing::CudaBvh::Node& source = tree.Nodes[index];
+                        Arvo::RayTracing::PackedAccelerationNode& target = output.Nodes[index];
                         target.MinX = source.MinX;
                         target.MinY = source.MinY;
                         target.MinZ = source.MinZ;
@@ -941,7 +986,8 @@ namespace RayTracing
                     output.PrimitiveRefs.reserve(tree.References.size());
                     for (size_t index = 0; index < tree.References.size(); ++index)
                     {
-                        if (index % CancellationStride == 0 && IsCancelled()) return Cancel(error);
+                        if (index % CancellationStride == 0 && IsCancelled())
+                            return Cancel(error);
                         output.PrimitiveRefs.push_back({tree.References[index]});
                     }
                 }
@@ -969,7 +1015,8 @@ namespace RayTracing
         {
             ~DynamicModule()
             {
-                if (Handle) FreeLibrary(Handle);
+                if (Handle)
+                    FreeLibrary(Handle);
             }
 
             bool Load(const wchar_t* name)
@@ -1058,8 +1105,10 @@ namespace RayTracing
             {
                 const char* name = nullptr;
                 const char* message = nullptr;
-                if (GetErrorName) GetErrorName(result, &name);
-                if (GetErrorString) GetErrorString(result, &message);
+                if (GetErrorName)
+                    GetErrorName(result, &name);
+                if (GetErrorString)
+                    GetErrorString(result, &message);
                 std::string error = operation;
                 error += " failed";
                 if (name)
@@ -1126,19 +1175,30 @@ namespace RayTracing
         {
             StreamQueue.WaitIdle();
 #if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
-            if (Context) Api.CtxSetCurrent(Context);
+            if (Context)
+                Api.CtxSetCurrent(Context);
             ReleaseFrameBuffers();
             ReleaseSceneBuffers();
-            if (WhittedModule) Api.ModuleUnload(WhittedModule);
-            if (PathTracingModule) Api.ModuleUnload(PathTracingModule);
-            if (DistributedRayModule) Api.ModuleUnload(DistributedRayModule);
-            if (FilmModule) Api.ModuleUnload(FilmModule);
-            if (BidirectionalModule) Api.ModuleUnload(BidirectionalModule);
-            if (MetropolisModule) Api.ModuleUnload(MetropolisModule);
-            if (PhotonModule) Api.ModuleUnload(PhotonModule);
-            if (ProgressivePhotonModule) Api.ModuleUnload(ProgressivePhotonModule);
-            if (VcmModule) Api.ModuleUnload(VcmModule);
-            if (PointGiModule) Api.ModuleUnload(PointGiModule);
+            if (WhittedModule)
+                Api.ModuleUnload(WhittedModule);
+            if (PathTracingModule)
+                Api.ModuleUnload(PathTracingModule);
+            if (DistributedRayModule)
+                Api.ModuleUnload(DistributedRayModule);
+            if (FilmModule)
+                Api.ModuleUnload(FilmModule);
+            if (BidirectionalModule)
+                Api.ModuleUnload(BidirectionalModule);
+            if (MetropolisModule)
+                Api.ModuleUnload(MetropolisModule);
+            if (PhotonModule)
+                Api.ModuleUnload(PhotonModule);
+            if (ProgressivePhotonModule)
+                Api.ModuleUnload(ProgressivePhotonModule);
+            if (VcmModule)
+                Api.ModuleUnload(VcmModule);
+            if (PointGiModule)
+                Api.ModuleUnload(PointGiModule);
             if (SpatialDenoiseModule)
                 Api.ModuleUnload(SpatialDenoiseModule);
             if (AdaptiveDenoiseModule)
@@ -1151,8 +1211,10 @@ namespace RayTracing
                 Api.ModuleUnload(TemporalDenoiseModule);
             if (SpectralModule)
                 Api.ModuleUnload(SpectralModule);
-            if (Stream) Api.StreamDestroy(Stream);
-            if (Context) Api.DevicePrimaryCtxRelease(Device);
+            if (Stream)
+                Api.StreamDestroy(Stream);
+            if (Context)
+                Api.DevicePrimaryCtxRelease(Device);
 #endif
         }
 
@@ -1167,10 +1229,12 @@ namespace RayTracing
                 [this, scene, owner = std::move(owner), camera, settings, external]
                 (const CancellationToken& queued) mutable
                 {
-                    if (!scene) return Detail::MakeFailedResult("The CUDA submission has no scene.");
+                    if (!scene)
+                        return Detail::MakeFailedResult("The CUDA submission has no scene.");
                     const Detail::CancellationProbe cancellation =
                         Detail::CombineCancellation(queued, external);
-                    if (cancellation()) return Detail::MakeCancelledResult();
+                    if (cancellation())
+                        return Detail::MakeCancelledResult();
                     if (!Available)
                     {
                         return Detail::MakeFailedResult(
@@ -1179,10 +1243,13 @@ namespace RayTracing
 #if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
                     if (settings.Micropolygons.Enabled)
                     {
-                        auto diced = Detail::PrepareMicropolygons(
+                        Arvo::RayTracing::MicropolygonResult diced = Detail::PrepareMicropolygons(
                             *scene, camera, settings, cancellation,
-                            [&](const auto& controls, const auto& patches, const auto& ranges, auto& words,
-                                auto& error) {
+                            [&](const ::Arvo::RayTracing::MicropolygonData::Controls& controls,
+                                const std::vector<::Arvo::RayTracing::MicropolygonData::Patch>& patches,
+                                const std::vector<::Arvo::RayTracing::MicropolygonData::Range>& ranges,
+                                std::vector<uint32_t>& words, std::string& error)
+                            {
                                 return MicropolygonPassNative(controls, patches, ranges, words, cancellation,
                                                               error);
                             });
@@ -1197,10 +1264,13 @@ namespace RayTracing
                     }
                     Detail::SpatialGuideCache spatialGuides;
                     return Detail::RenderWithDenoisedSampling(
-                        *scene, camera, settings, cancellation, [&](const RenderSettings &expanded)
-                        { return RenderNative(*scene, owner, camera, expanded, cancellation); },
-                        [&](const RenderSettings &raster, const LinearFilm &film, ReconstructedImage &image,
-                            std::string &error)
+                        *scene, camera, settings, cancellation,
+                        [&](const RenderSettings& expanded)
+                        {
+                            return RenderNative(*scene, owner, camera, expanded, cancellation);
+                        },
+                        [&](const RenderSettings& raster, const LinearFilm& film, ReconstructedImage& image,
+                            std::string& error)
                         {
                             const GeometryGuideImage *guides = nullptr;
                             if (settings.Reconstruction.GeometryGuidance)
@@ -1214,8 +1284,12 @@ namespace RayTracing
                             }
                             return ReconstructNative(film, settings, guides, cancellation, image, error);
                         },
-                        [&](const auto &input, auto controls, auto &counts, auto &error)
-                        { return AllocateDenoisedNative(input, controls, cancellation, counts, error); });
+                        [&](const std::vector<::Arvo::RayTracing::AdaptiveReconstructionData::Pixel>& input,
+                            ::Arvo::RayTracing::AdaptiveReconstructionData::Controls controls,
+                            std::vector<uint32_t>& counts, std::string& error)
+                        {
+                            return AllocateDenoisedNative(input, controls, cancellation, counts, error);
+                        });
 #else
                     return Detail::MakeFailedResult("CUDA is available only on Windows.");
 #endif
@@ -1225,7 +1299,8 @@ namespace RayTracing
 #if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
         bool Check(CUresult result, const char* operation, std::string& error) const
         {
-            if (result == CudaSuccess) return true;
+            if (result == CudaSuccess)
+                return true;
             error = Api.Error(operation, result);
             return false;
         }
@@ -1242,10 +1317,12 @@ namespace RayTracing
                 AvailabilityError = "The NVIDIA driver does not export the required Driver API.";
                 return false;
             }
-            if (!Check(Api.Init(0), "cuInit", AvailabilityError)) return false;
+            if (!Check(Api.Init(0), "cuInit", AvailabilityError))
+                return false;
             Api.DriverGetVersion(&DriverVersion);
             int deviceCount = 0;
-            if (!Check(Api.DeviceGetCount(&deviceCount), "cuDeviceGetCount", AvailabilityError)) return false;
+            if (!Check(Api.DeviceGetCount(&deviceCount), "cuDeviceGetCount", AvailabilityError))
+                return false;
             for (int ordinal = 0; ordinal < deviceCount; ++ordinal)
             {
                 CUdevice candidate = 0;
@@ -1307,15 +1384,18 @@ namespace RayTracing
 
         void FreeBuffer(DeviceBuffer& buffer) const
         {
-            if (buffer.Pointer) Api.MemFree(buffer.Pointer);
+            if (buffer.Pointer)
+                Api.MemFree(buffer.Pointer);
             buffer = {};
         }
 
         bool AllocateBuffer(DeviceBuffer& buffer, std::size_t size, std::string& error) const
         {
             FreeBuffer(buffer);
-            if (size == 0) return true;
-            if (!Check(Api.MemAlloc(&buffer.Pointer, size), "cuMemAlloc", error)) return false;
+            if (size == 0)
+                return true;
+            if (!Check(Api.MemAlloc(&buffer.Pointer, size), "cuMemAlloc", error))
+                return false;
             buffer.Size = size;
             return true;
         }
@@ -1327,8 +1407,9 @@ namespace RayTracing
             const Detail::CancellationProbe& cancellation,
             std::string& error) const
         {
-            if (!AllocateBuffer(buffer, size, error)) return false;
-            const auto* bytes = static_cast<const std::uint8_t*>(data);
+            if (!AllocateBuffer(buffer, size, error))
+                return false;
+            const std::uint8_t* bytes = static_cast<const std::uint8_t*>(data);
             for (std::size_t offset = 0; offset < size; offset += UploadChunkSize)
             {
                 if (cancellation())
@@ -1355,7 +1436,7 @@ namespace RayTracing
             const Detail::CancellationProbe& cancellation,
             std::string& error) const
         {
-            auto* bytes = static_cast<std::uint8_t*>(data);
+            std::uint8_t* bytes = static_cast<std::uint8_t*>(data);
             for (std::size_t offset = 0; offset < size; offset += UploadChunkSize)
             {
                 if (cancellation())
@@ -1410,7 +1491,8 @@ namespace RayTracing
 
         bool OwnerMatches(const std::shared_ptr<const Scene>& owner) const
         {
-            if (!owner) return false;
+            if (!owner)
+                return false;
             const std::shared_ptr<const Scene> cached = CachedOwner.lock();
             return cached && cached.get() == owner.get();
         }
@@ -1501,7 +1583,7 @@ namespace RayTracing
                     return false;
                 for (uint32_t index = 0; index < batch; ++index)
                 {
-                    const auto& fit = results[index];
+                    const Arvo::RayTracing::SpectralSceneData::GpuSpectrum& fit = results[index];
                     if (fit.Status != ConvergedStatus || !std::isfinite(fit.Quadratic) ||
                         !std::isfinite(fit.Linear) || !std::isfinite(fit.Offset) ||
                         !std::isfinite(fit.Scale) || !std::isfinite(fit.Constant) ||
@@ -1567,7 +1649,8 @@ namespace RayTracing
                 return !spectralMedium || UpdateSpectralMedium(*spectralMedium, cancellation, error);
             PackedScene packed;
             ScenePacker packer(cancellation);
-            if (!packer.Pack(scene, acceleration, packed, error)) return false;
+            if (!packer.Pack(scene, acceleration, packed, error))
+                return false;
             struct SpectralCandidate
             {
                 const Impl& Owner;
@@ -1584,11 +1667,11 @@ namespace RayTracing
                 if (CudaSpectralHost::BuildGpuInputs(scene, *spectralMedium, cancellation, spectral.Inputs,
                                                      error) != RenderStatus::Completed)
                     return false;
-                for (auto& triangle : packed.Triangles)
+                for (Arvo::RayTracing::PackedTriangle& triangle : packed.Triangles)
                 {
-                    const auto& a = triangle.Color0;
-                    const auto& b = triangle.Color1;
-                    const auto& c = triangle.Color2;
+                    const Arvo::RayTracing::Vec4& a = triangle.Color0;
+                    const Arvo::RayTracing::Vec4& b = triangle.Color1;
+                    const Arvo::RayTracing::Vec4& c = triangle.Color2;
                     const auto entry = spectral.Inputs.TriangleReferences.find(
                         {a.X, a.Y, a.Z, b.X, b.Y, b.Z, c.X, c.Y, c.Z});
                     if (entry == spectral.Inputs.TriangleReferences.end())
@@ -1622,7 +1705,8 @@ namespace RayTracing
                 + packed.TextureAtlas.Texels.size() * sizeof(std::uint32_t);
             std::size_t freeBytes = 0;
             std::size_t totalBytes = 0;
-            if (!Check(Api.MemGetInfo(&freeBytes, &totalBytes), "cuMemGetInfo", error)) return false;
+            if (!Check(Api.MemGetInfo(&freeBytes, &totalBytes), "cuMemGetInfo", error))
+                return false;
             if (requiredBytes > freeBytes - freeBytes / 10)
             {
                 error = "CUDA scene buffers exceed 90 percent of currently free device memory.";
@@ -1663,7 +1747,7 @@ namespace RayTracing
             MaterialCount = static_cast<std::uint32_t>(packed.Materials.size());
             LightCount = static_cast<std::uint32_t>(packed.Lights.size());
             TextureCount = static_cast<std::uint32_t>(
-                packed.TextureAtlas.Descriptors.size());
+                packed.TextureAtlas.MaterialTextureCount);
             TextureTexelCount = static_cast<std::uint32_t>(
                 packed.TextureAtlas.Texels.size());
             CachedOwner = owner;
@@ -1680,7 +1764,8 @@ namespace RayTracing
         {
             const std::uint32_t maximumGroups =
                 (std::min(pixelCount, PixelChunkSize) + ThreadsPerBlock - 1) / ThreadsPerBlock;
-            if (FramePixelCapacity >= pixelCount && StatisticsGroupCapacity >= maximumGroups) return true;
+            if (FramePixelCapacity >= pixelCount && StatisticsGroupCapacity >= maximumGroups)
+                return true;
             ReleaseFrameBuffers();
             if (!AllocateBuffer(Constants, sizeof(FrameConstants), error)
                 || !AllocateBuffer(Accumulation, static_cast<std::size_t>(pixelCount) * sizeof(Vec4), error)
@@ -1704,7 +1789,8 @@ namespace RayTracing
         bool UploadConstants(const FrameConstants& constants, std::string& error) const
         {
             if (InstanceNodeCount && !Check(Api.MemsetD8Async(InstanceError.Pointer, 0, sizeof(uint32_t), Stream),
-                "cuMemsetD8Async(instance error)", error)) return false;
+                "cuMemsetD8Async(instance error)", error))
+                return false;
             return Check(Api.MemcpyHtoDAsync(
                 Constants.Pointer, &constants, sizeof(constants), Stream),
                 "cuMemcpyHtoDAsync(constants)", error);
@@ -1716,15 +1802,23 @@ namespace RayTracing
             constants.InstanceRecords = InstanceRecords.Pointer;
             constants.InstanceNodes = InstanceNodes.Pointer;
             constants.InstanceError = InstanceError.Pointer;
+            constants.SurfaceMaterials = Materials.Pointer;
+            constants.SurfaceTextureDescriptors = TextureDescriptors.Pointer;
+            constants.SurfaceTextureTexels = TextureTexels.Pointer;
+            constants.MaterialCount = MaterialCount;
+            constants.TextureCount = TextureCount;
+            constants.TextureTexelCount = TextureTexelCount;
         }
 
         bool CheckInstanceError(std::string& error) const
         {
-            if (!InstanceNodeCount) return true;
+            if (!InstanceNodeCount)
+                return true;
             uint32_t flags = 0;
             if (!Check(Api.MemcpyDtoHAsync(&flags, InstanceError.Pointer, sizeof(flags), Stream),
                     "cuMemcpyDtoHAsync(instance error)", error)
-                || !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(instance error)", error)) return false;
+                || !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(instance error)", error))
+                return false;
             if (flags != 0)
             {
                 error = "CUDA instance ray cannot be represented in object-space float coordinates.";
@@ -1737,7 +1831,8 @@ namespace RayTracing
                          MotionData::FrameExposure cameraExposure, std::vector<GroupStatistics>& hostStatistics,
                          std::string& error) const
         {
-            if (!UploadConstants(constants, error)) return false;
+            if (!UploadConstants(constants, error))
+                return false;
             CUdeviceptr nodes = Nodes.Pointer;
             CUdeviceptr primitiveRefs = PrimitiveRefs.Pointer;
             CUdeviceptr triangles = Triangles.Pointer;
@@ -1810,7 +1905,8 @@ namespace RayTracing
                 constants.PixelCount = std::min(PixelChunkSize, pixelCount - pixelBegin);
                 constants.GroupCount =
                     (constants.PixelCount + ThreadsPerBlock - 1) / ThreadsPerBlock;
-                if (!UploadConstants(constants, error)) return false;
+                if (!UploadConstants(constants, error))
+                    return false;
                 CUdeviceptr frameConstants = Constants.Pointer;
                 CUdeviceptr accumulation = Accumulation.Pointer;
                 CUdeviceptr sampleCounts = SampleCounts.Pointer;
@@ -1834,13 +1930,24 @@ namespace RayTracing
             RayQueryResult result;
             if (!ValidateAcceleration(acceleration, result.Error)
                 || !ValidateRayQueries(rays, result.Error)
-                || !ValidateInput(scene, Camera{}, RenderSettings{}, result.Error, false)) return result;
-            if (cancellation()) { result.Status = RenderStatus::Cancelled; return result; }
-            if (rays.empty()) { result.Status = RenderStatus::Completed; return result; }
-            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(query)", result.Error)) return result;
+                || !ValidateInput(scene, Camera{}, RenderSettings{}, result.Error, false))
+                return result;
+            if (cancellation())
+            {
+                result.Status = RenderStatus::Cancelled;
+                return result;
+            }
+            if (rays.empty())
+            {
+                result.Status = RenderStatus::Completed;
+                return result;
+            }
+            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(query)", result.Error))
+                return result;
             if (!EnsureScene(scene, {}, acceleration, cancellation, result.Error))
             {
-                if (cancellation()) result.Status = RenderStatus::Cancelled;
+                if (cancellation())
+                    result.Status = RenderStatus::Cancelled;
                 return result;
             }
             struct QueryBuffers
@@ -1858,7 +1965,8 @@ namespace RayTracing
                 || !AllocateBuffer(buffers.Output, input.size() * sizeof(RayQueryHit), result.Error)
                 || (Constants.Size != sizeof(FrameConstants) && !AllocateBuffer(Constants, sizeof(FrameConstants), result.Error)))
             {
-                if (cancellation()) result.Status = RenderStatus::Cancelled;
+                if (cancellation())
+                    result.Status = RenderStatus::Cancelled;
                 return result;
             }
             FrameConstants constants;
@@ -1870,10 +1978,15 @@ namespace RayTracing
             constants.PrimitiveRefCount = PrimitiveRefCount;
             for (std::uint32_t begin = 0; begin < input.size(); begin += PixelChunkSize)
             {
-                if (cancellation()) { result.Status = RenderStatus::Cancelled; return result; }
+                if (cancellation())
+                {
+                    result.Status = RenderStatus::Cancelled;
+                    return result;
+                }
                 constants.PixelBegin = begin;
                 constants.PixelCount = std::min(PixelChunkSize, static_cast<std::uint32_t>(input.size()) - begin);
-                if (!UploadConstants(constants, result.Error)) return result;
+                if (!UploadConstants(constants, result.Error))
+                    return result;
                 CUdeviceptr nodes = Nodes.Pointer, references = PrimitiveRefs.Pointer;
                 CUdeviceptr triangles = Triangles.Pointer, spheres = Spheres.Pointer;
                 CUdeviceptr globals = Constants.Pointer, queryInput = buffers.Input.Pointer, queryOutput = buffers.Output.Pointer;
@@ -1882,13 +1995,15 @@ namespace RayTracing
                 if (!Check(Api.LaunchKernel(QueryFunction, groups, 1, 1, ThreadsPerBlock, 1, 1, 0,
                         Stream, parameters, nullptr), "cuLaunchKernel(QueryRays)", result.Error)
                     || !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(query)", result.Error)
-                    || !CheckInstanceError(result.Error)) return result;
+                    || !CheckInstanceError(result.Error))
+                    return result;
             }
             result.Hits.resize(rays.size());
             if (!DownloadBuffer(result.Hits.data(), buffers.Output.Pointer, result.Hits.size() * sizeof(RayQueryHit),
                 cancellation, result.Error))
             {
-                if (cancellation()) result.Status = RenderStatus::Cancelled;
+                if (cancellation())
+                    result.Status = RenderStatus::Cancelled;
                 return result;
             }
             result.Status = cancellation() ? RenderStatus::Cancelled : RenderStatus::Completed;
@@ -1905,8 +2020,8 @@ namespace RayTracing
                 result.Error = "CUDA BDPT requires fixed samples/depth, NEE and full physical visibility.";
                 return false;
             }
-            const auto emitters = CudaEmissionHost::PrepareEmitters(scene);
-            for (const auto& emitter : emitters.Sources)
+            const Arvo::RayTracing::PreparedEmissionScene emitters = CudaEmissionHost::PrepareEmitters(scene);
+            for (const Arvo::RayTracing::PackedEmitter& emitter : emitters.Sources)
                 if (!(emitter.Flags & EmitterCastsShadows))
                 {
                     result.Error = "CUDA BDPT requires shadow casting on every emitter.";
@@ -2067,8 +2182,8 @@ namespace RayTracing
                     "CUDA MLT requires bounded depth, fixed mutation budgets and full physical visibility.";
                 return false;
             }
-            const auto emitters = CudaEmissionHost::PrepareEmitters(scene);
-            for (const auto& source : emitters.Sources)
+            const Arvo::RayTracing::PreparedEmissionScene emitters = CudaEmissionHost::PrepareEmitters(scene);
+            for (const Arvo::RayTracing::PackedEmitter& source : emitters.Sources)
                 if (!(source.Flags & EmitterCastsShadows))
                 {
                     result.Error = "CUDA MLT requires shadow casting on every emitter.";
@@ -2101,12 +2216,12 @@ namespace RayTracing
                 ~Buffers()
                 {
                     Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (auto* buffer : {&Emitters, &Controls, &Bootstrap, &Cdf, &Distribution, &Chains,
+                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Controls, &Bootstrap, &Cdf, &Distribution, &Chains,
                                          &Pass, &Statistics, &Error})
                         Owner.FreeBuffer(*buffer);
                 }
             } buffers{*this};
-            const auto& options = settings.Metropolis;
+            const Arvo::RayTracing::MetropolisOptions& options = settings.Metropolis;
             const uint32_t pixels = constants.Width * constants.Height;
             const uint32_t fullPixels = constants.FullWidth * constants.FullHeight;
             const uint32_t chains = std::min(options.ChainCount, fullPixels);
@@ -2188,38 +2303,51 @@ namespace RayTracing
                                          &buffers.Error.Pointer};
             void* commitArguments[] = {&Constants.Pointer, &buffers.Pass.Pointer, &Accumulation.Pointer,
                                        &SampleCounts.Pointer, &buffers.Error.Pointer};
-            const auto dispatch = [&](CUfunction kernel, uint32_t lanes, void** arguments,
-                                      uint32_t statisticsCount) {
-                if (cancellation())
-                    return false;
-                uint32_t groups = (lanes + CudaMlt::ThreadsPerBlock - 1) / CudaMlt::ThreadsPerBlock;
-                if (!Check(Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &controls, sizeof(controls), Stream),
-                           "cuMemcpyHtoDAsync(MLT controls)", result.Error) ||
-                    !Check(Api.LaunchKernel(kernel, groups, 1, 1, CudaMlt::ThreadsPerBlock, 1, 1, 0, Stream,
-                                            arguments, nullptr),
-                           "cuLaunchKernel(MLT)", result.Error) ||
-                    !DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                    result.Error) ||
-                    !CheckInstanceError(result.Error))
-                    return false;
-                if (flags)
+            struct DispatchCallable
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                struct Buffers& buffers;
+                CudaMlt::Controls& controls;
+                RenderResult& result;
+                uint32_t& flags;
+                std::vector<GroupStatistics>& statistics;
+
+                bool operator()(CUfunction kernel, uint32_t lanes, void** arguments,
+                                          uint32_t statisticsCount) const
                 {
-                    result.Error = "CUDA MLT encountered invalid or nonfinite path/film arithmetic.";
-                    return false;
+                    if (cancellation())
+                        return false;
+                    uint32_t groups = (lanes + CudaMlt::ThreadsPerBlock - 1) / CudaMlt::ThreadsPerBlock;
+                    if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &controls, sizeof(controls), capturedOwner->Stream),
+                               "cuMemcpyHtoDAsync(MLT controls)", result.Error) ||
+                        !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, CudaMlt::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
+                                                arguments, nullptr),
+                               "cuLaunchKernel(MLT)", result.Error) ||
+                        !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
+                                        result.Error) ||
+                        !capturedOwner->CheckInstanceError(result.Error))
+                        return false;
+                    if (flags)
+                    {
+                        result.Error = "CUDA MLT encountered invalid or nonfinite path/film arithmetic.";
+                        return false;
+                    }
+                    if (statisticsCount && !capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
+                                                           size_t(statisticsCount) * sizeof(GroupStatistics),
+                                                           cancellation, result.Error))
+                        return false;
+                    for (uint32_t index = 0; index < statisticsCount; ++index)
+                    {
+                        result.Statistics.PrimaryRays += statistics[index].PrimaryRays;
+                        result.Statistics.ShadowRays += statistics[index].ShadowRays;
+                        result.Statistics.ReflectionRays += statistics[index].ReflectionRays;
+                        result.Statistics.PrimitiveTests += statistics[index].PrimitiveTests;
+                    }
+                    return true;
                 }
-                if (statisticsCount && !DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                                       size_t(statisticsCount) * sizeof(GroupStatistics),
-                                                       cancellation, result.Error))
-                    return false;
-                for (uint32_t index = 0; index < statisticsCount; ++index)
-                {
-                    result.Statistics.PrimaryRays += statistics[index].PrimaryRays;
-                    result.Statistics.ShadowRays += statistics[index].ShadowRays;
-                    result.Statistics.ReflectionRays += statistics[index].ReflectionRays;
-                    result.Statistics.PrimitiveTests += statistics[index].PrimitiveTests;
-                }
-                return true;
             };
+            const DispatchCallable dispatch{this, cancellation, buffers, controls, result, flags, statistics};
             for (uint32_t begin = 0; begin < options.BootstrapSamples; begin += CudaMlt::BootstrapBatch)
             {
                 controls.Begin = begin;
@@ -2264,8 +2392,8 @@ namespace RayTracing
                                "and full visibility.";
                 return false;
             }
-            const auto sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const auto& source : sources.Sources)
+            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
+            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
                 if (!(source.Flags & EmitterCastsShadows))
                 {
                     result.Error = "CUDA photon mapping requires shadows on every emitter.";
@@ -2290,11 +2418,11 @@ namespace RayTracing
                 ~Buffers()
                 {
                     Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (auto* buffer : {&Emitters, &Controls, &Photons, &Heads, &Statistics, &Error})
+                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Controls, &Photons, &Heads, &Statistics, &Error})
                         Owner.FreeBuffer(*buffer);
                 }
             } buffers{*this};
-            const auto& options = settings.Photons;
+            const Arvo::RayTracing::PhotonMappingOptions& options = settings.Photons;
             uint32_t buckets = 1;
             while (buckets < options.PhotonPaths)
                 buckets *= 2;
@@ -2364,41 +2492,54 @@ namespace RayTracing
                                        &SampleCounts.Pointer,
                                        &buffers.Statistics.Pointer,
                                        &buffers.Error.Pointer};
-            const auto dispatch = [&](CUfunction kernel, void** arguments, bool countStatistics) {
-                if (cancellation())
-                    return false;
-                const uint32_t groups =
-                    (control.Count + Photon::ThreadsPerBlock - 1) / Photon::ThreadsPerBlock;
-                if (!Check(Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control), Stream),
-                           "cuMemcpyHtoDAsync(Photon controls)", result.Error) ||
-                    !Check(Api.LaunchKernel(kernel, groups, 1, 1, Photon::ThreadsPerBlock, 1, 1, 0, Stream,
-                                            arguments, nullptr),
-                           "cuLaunchKernel(Photon mapping)", result.Error) ||
-                    !DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                    result.Error) ||
-                    !CheckInstanceError(result.Error))
-                    return false;
-                if (flags)
+            struct DispatchCallable2
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                Photon::Controls& control;
+                struct Buffers& buffers;
+                RenderResult& result;
+                uint32_t& flags;
+                std::vector<GroupStatistics>& statistics;
+
+                bool operator()(CUfunction kernel, void** arguments, bool countStatistics) const
                 {
-                    result.Error = "CUDA photon mapping encountered invalid indexing or nonfinite transport.";
-                    return false;
-                }
-                if (countStatistics)
-                {
-                    if (!DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                        size_t(control.Count) * sizeof(GroupStatistics), cancellation,
-                                        result.Error))
+                    if (cancellation())
                         return false;
-                    for (uint32_t lane = 0; lane < control.Count; ++lane)
+                    const uint32_t groups =
+                        (control.Count + Photon::ThreadsPerBlock - 1) / Photon::ThreadsPerBlock;
+                    if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control), capturedOwner->Stream),
+                               "cuMemcpyHtoDAsync(Photon controls)", result.Error) ||
+                        !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, Photon::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
+                                                arguments, nullptr),
+                               "cuLaunchKernel(Photon mapping)", result.Error) ||
+                        !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
+                                        result.Error) ||
+                        !capturedOwner->CheckInstanceError(result.Error))
+                        return false;
+                    if (flags)
                     {
-                        result.Statistics.PrimaryRays += statistics[lane].PrimaryRays;
-                        result.Statistics.ReflectionRays += statistics[lane].ReflectionRays;
-                        result.Statistics.ShadowRays += statistics[lane].ShadowRays;
-                        result.Statistics.PrimitiveTests += statistics[lane].PrimitiveTests;
+                        result.Error = "CUDA photon mapping encountered invalid indexing or nonfinite transport.";
+                        return false;
                     }
+                    if (countStatistics)
+                    {
+                        if (!capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
+                                            size_t(control.Count) * sizeof(GroupStatistics), cancellation,
+                                            result.Error))
+                            return false;
+                        for (uint32_t lane = 0; lane < control.Count; ++lane)
+                        {
+                            result.Statistics.PrimaryRays += statistics[lane].PrimaryRays;
+                            result.Statistics.ReflectionRays += statistics[lane].ReflectionRays;
+                            result.Statistics.ShadowRays += statistics[lane].ShadowRays;
+                            result.Statistics.PrimitiveTests += statistics[lane].PrimitiveTests;
+                        }
+                    }
+                    return true;
                 }
-                return true;
             };
+            const DispatchCallable2 dispatch{this, cancellation, control, buffers, result, flags, statistics};
             // Light population, index and camera stages share one stream. Camera
             // sampling starts only after every light record and bucket link exists.
             for (uint32_t begin = 0; begin < options.PhotonPaths; begin += Photon::EmissionBatch)
@@ -2441,8 +2582,8 @@ namespace RayTracing
                                "full visibility.";
                 return false;
             }
-            const auto sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const auto& source : sources.Sources)
+            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
+            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
                 if (!(source.Flags & EmitterCastsShadows))
                 {
                     result.Error = "CUDA PPM requires shadows on every emitter.";
@@ -2459,7 +2600,7 @@ namespace RayTracing
                                                                    {&index, "PpmIndexKernel"},
                                                                    {&photon, "PpmPhotonKernel"},
                                                                    {&update, "PpmUpdateKernel"}};
-            for (const auto& entry : entries)
+            for (const std::pair<Arvo::RayTracing::CUfunc_st **, const char *>& entry : entries)
                 if (!Check(Api.ModuleGetFunction(entry.first, ProgressivePhotonModule, entry.second),
                            "cuModuleGetFunction(PPM)", result.Error))
                     return false;
@@ -2470,7 +2611,7 @@ namespace RayTracing
                 ~Buffers()
                 {
                     Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (auto* buffer : {&Emitters, &Controls, &Points, &Pixels, &Heads, &Statistics, &Error})
+                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Controls, &Points, &Pixels, &Heads, &Statistics, &Error})
                         Owner.FreeBuffer(*buffer);
                 }
             } buffers{*this};
@@ -2488,7 +2629,7 @@ namespace RayTracing
                                 result.Error) ||
                 !AllocateBuffer(buffers.Error, sizeof(uint32_t), result.Error))
                 return false;
-            const auto& options = settings.ProgressivePhotons;
+            const Arvo::RayTracing::ProgressivePhotonOptions& options = settings.ProgressivePhotons;
             Ppm::Controls control{{sources.Center.X, sources.Center.Y, sources.Center.Z},
                                   sources.Radius,
                                   double(sources.Radius) * options.InitialRadiusScale,
@@ -2544,48 +2685,61 @@ namespace RayTracing
             void* updateArguments[] = {&Constants.Pointer,      &buffers.Controls.Pointer,
                                        &buffers.Pixels.Pointer, &Accumulation.Pointer,
                                        &SampleCounts.Pointer,   &buffers.Error.Pointer};
-            const auto stage = [&](CUfunction kernel, void** arguments, uint32_t total, bool transport) {
-                const uint32_t batch = transport ? Ppm::TransportBatch : Ppm::LinearBatch;
-                for (uint32_t begin = 0; begin < total; begin += batch)
+            struct StageCallable
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                Ppm::Controls& control;
+                struct Buffers& buffers;
+                RenderResult& result;
+                uint32_t& flags;
+                std::vector<GroupStatistics>& statistics;
+
+                bool operator()(CUfunction kernel, void** arguments, uint32_t total, bool transport) const
                 {
-                    if (cancellation())
-                        return false;
-                    control.Begin = begin;
-                    control.Count = std::min(batch, total - begin);
-                    const uint32_t groups = (control.Count + Ppm::ThreadsPerBlock - 1) / Ppm::ThreadsPerBlock;
-                    if (!Check(
-                            Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control), Stream),
-                            "cuMemcpyHtoDAsync(PPM controls)", result.Error) ||
-                        !Check(Api.LaunchKernel(kernel, groups, 1, 1, Ppm::ThreadsPerBlock, 1, 1, 0, Stream,
-                                                arguments, nullptr),
-                               "cuLaunchKernel(PPM)", result.Error) ||
-                        !DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                        result.Error) ||
-                        !CheckInstanceError(result.Error))
-                        return false;
-                    if (flags)
+                    const uint32_t batch = transport ? Ppm::TransportBatch : Ppm::LinearBatch;
+                    for (uint32_t begin = 0; begin < total; begin += batch)
                     {
-                        result.Error =
-                            "CUDA PPM encountered invalid configuration, indexing or nonfinite transport.";
-                        return false;
-                    }
-                    if (transport)
-                    {
-                        if (!DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                            size_t(control.Count) * sizeof(GroupStatistics), cancellation,
-                                            result.Error))
+                        if (cancellation())
                             return false;
-                        for (uint32_t lane = 0; lane < control.Count; ++lane)
+                        control.Begin = begin;
+                        control.Count = std::min(batch, total - begin);
+                        const uint32_t groups = (control.Count + Ppm::ThreadsPerBlock - 1) / Ppm::ThreadsPerBlock;
+                        if (!capturedOwner->Check(
+                                capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control), capturedOwner->Stream),
+                                "cuMemcpyHtoDAsync(PPM controls)", result.Error) ||
+                            !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, Ppm::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
+                                                    arguments, nullptr),
+                                   "cuLaunchKernel(PPM)", result.Error) ||
+                            !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
+                                            result.Error) ||
+                            !capturedOwner->CheckInstanceError(result.Error))
+                            return false;
+                        if (flags)
                         {
-                            result.Statistics.PrimaryRays += statistics[lane].PrimaryRays;
-                            result.Statistics.ShadowRays += statistics[lane].ShadowRays;
-                            result.Statistics.ReflectionRays += statistics[lane].ReflectionRays;
-                            result.Statistics.PrimitiveTests += statistics[lane].PrimitiveTests;
+                            result.Error =
+                                "CUDA PPM encountered invalid configuration, indexing or nonfinite transport.";
+                            return false;
+                        }
+                        if (transport)
+                        {
+                            if (!capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
+                                                size_t(control.Count) * sizeof(GroupStatistics), cancellation,
+                                                result.Error))
+                                return false;
+                            for (uint32_t lane = 0; lane < control.Count; ++lane)
+                            {
+                                result.Statistics.PrimaryRays += statistics[lane].PrimaryRays;
+                                result.Statistics.ShadowRays += statistics[lane].ShadowRays;
+                                result.Statistics.ReflectionRays += statistics[lane].ReflectionRays;
+                                result.Statistics.PrimitiveTests += statistics[lane].PrimitiveTests;
+                            }
                         }
                     }
+                    return true;
                 }
-                return true;
             };
+            const StageCallable stage{this, cancellation, control, buffers, result, flags, statistics};
             if (!stage(initialize, initializeArguments, pixels, false))
                 return false;
             constexpr unsigned char EmptyBucketByte = 0xff;
@@ -2610,7 +2764,7 @@ namespace RayTracing
                        const Detail::CancellationProbe& cancellation, RenderResult& result) const
         {
             namespace Vcm = CudaVcm;
-            const auto& options = settings.Vcm;
+            const Arvo::RayTracing::VertexConnectionMergingOptions& options = settings.Vcm;
             if (settings.MaxReflectionBounces > Vcm::MaximumReflections || settings.Adaptive.Enabled ||
                 settings.Transport.RussianRoulette || !settings.ShadowsEnabled ||
                 settings.ShadowStrength != 1 ||
@@ -2628,8 +2782,8 @@ namespace RayTracing
                     "CUDA VCM light paths exceed the 512 MiB path-cache budget; reduce paths per pass.";
                 return false;
             }
-            const auto sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const auto& source : sources.Sources)
+            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
+            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
                 if (!(source.Flags & EmitterCastsShadows))
                 {
                     result.Error = "CUDA VCM requires shadow casting on every emitter.";
@@ -2651,7 +2805,7 @@ namespace RayTracing
                 {&cameraEstimate, "VcmCameraEstimateKernel"},
                 {&splatEstimate, "VcmSplatEstimateKernel"},
                 {&commit, "VcmCommitPassKernel"}};
-            for (const auto& kernel : kernels)
+            for (const std::pair<Arvo::RayTracing::CUfunc_st **, const char *>& kernel : kernels)
                 if (!Check(Api.ModuleGetFunction(kernel.first, VcmModule, kernel.second),
                            "cuModuleGetFunction(VCM)", result.Error))
                     return false;
@@ -2663,7 +2817,7 @@ namespace RayTracing
                 ~Buffers()
                 {
                     Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (auto* buffer : {&Emitters, &Walks, &Controls, &Lights, &Cameras, &LensRoot, &Index,
+                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Walks, &Controls, &Lights, &Cameras, &LensRoot, &Index,
                                          &Ranges, &Splats, &Pixels, &Statistics, &Error})
                         Owner.FreeBuffer(*buffer);
                 }
@@ -2771,61 +2925,96 @@ namespace RayTracing
             void* commitArgs[] = {&Constants.Pointer,     &buffers.Walks.Pointer,  &buffers.Controls.Pointer,
                                   &buffers.Index.Pointer, &buffers.Splats.Pointer, &buffers.Pixels.Pointer,
                                   &Accumulation.Pointer,  &SampleCounts.Pointer,   &buffers.Error.Pointer};
-            const auto launch = [&](CUfunction kernel, void** args, bool transport) {
-                if (cancellation())
-                    return false;
-                const unsigned groups =
-                    (walk.Count + Vcm::WalkThreadsPerBlock - 1) / Vcm::WalkThreadsPerBlock;
-                if (!Check(Api.MemcpyHtoDAsync(buffers.Walks.Pointer, &walk, sizeof(walk), Stream),
-                           "cuMemcpyHtoDAsync(VCM controls)", result.Error) ||
-                    !Check(Api.LaunchKernel(kernel, groups, 1, 1, Vcm::WalkThreadsPerBlock, 1, 1, 0, Stream,
-                                            args, nullptr),
-                           "cuLaunchKernel(VCM)", result.Error) ||
-                    !DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                    result.Error) ||
-                    !CheckInstanceError(result.Error))
-                    return false;
-                if (flags)
+            struct LaunchCallable
+            {
+                const Impl* capturedOwner;
+                const Detail::CancellationProbe& cancellation;
+                Vcm::WalkControls& walk;
+                struct Buffers& buffers;
+                RenderResult& result;
+                uint32_t& flags;
+                std::vector<GroupStatistics>& statistics;
+
+                bool operator()(CUfunction kernel, void** args, bool transport) const
                 {
-                    result.Error =
-                        "CUDA VCM encountered invalid configuration, indexing or nonfinite transport.";
-                    return false;
-                }
-                if (transport)
-                {
-                    if (!DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                        size_t(walk.Count) * sizeof(GroupStatistics), cancellation,
-                                        result.Error))
+                    if (cancellation())
                         return false;
-                    for (unsigned i = 0; i < walk.Count; ++i)
+                    const unsigned groups =
+                        (walk.Count + Vcm::WalkThreadsPerBlock - 1) / Vcm::WalkThreadsPerBlock;
+                    if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Walks.Pointer, &walk, sizeof(walk), capturedOwner->Stream),
+                               "cuMemcpyHtoDAsync(VCM controls)", result.Error) ||
+                        !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, Vcm::WalkThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
+                                                args, nullptr),
+                               "cuLaunchKernel(VCM)", result.Error) ||
+                        !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
+                                        result.Error) ||
+                        !capturedOwner->CheckInstanceError(result.Error))
+                        return false;
+                    if (flags)
                     {
-                        result.Statistics.PrimaryRays += statistics[i].PrimaryRays;
-                        result.Statistics.ReflectionRays += statistics[i].ReflectionRays;
-                        result.Statistics.ShadowRays += statistics[i].ShadowRays;
-                        result.Statistics.PrimitiveTests += statistics[i].PrimitiveTests;
-                    }
-                }
-                return true;
-            };
-            const auto stage = [&](CUfunction kernel, void** args, uint32_t total, bool transport) {
-                const uint32_t batch = transport ? Vcm::TransportBatch : Vcm::LinearBatch;
-                for (uint32_t begin = 0; begin < total; begin += batch)
-                {
-                    walk.Begin = begin;
-                    walk.Count = std::min(batch, total - begin);
-                    lightDestination = buffers.Lights.Pointer + size_t(begin) * sizeof(Vcm::Path);
-                    if (!launch(kernel, args, transport))
+                        result.Error =
+                            "CUDA VCM encountered invalid configuration, indexing or nonfinite transport.";
                         return false;
-                }
-                return true;
-            };
-            const auto sort = [&]() {
-                for (span = 2; span <= capacity; span *= 2)
-                    for (stride = span / 2; stride; stride /= 2)
-                        if (!stage(sortIndex, sortArgs, capacity, false))
+                    }
+                    if (transport)
+                    {
+                        if (!capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
+                                            size_t(walk.Count) * sizeof(GroupStatistics), cancellation,
+                                            result.Error))
                             return false;
-                return true;
+                        for (unsigned i = 0; i < walk.Count; ++i)
+                        {
+                            result.Statistics.PrimaryRays += statistics[i].PrimaryRays;
+                            result.Statistics.ReflectionRays += statistics[i].ReflectionRays;
+                            result.Statistics.ShadowRays += statistics[i].ShadowRays;
+                            result.Statistics.PrimitiveTests += statistics[i].PrimitiveTests;
+                        }
+                    }
+                    return true;
+                }
             };
+            const LaunchCallable launch{this, cancellation, walk, buffers, result, flags, statistics};
+            struct StageCallable3
+            {
+                Vcm::WalkControls& walk;
+                CUdeviceptr& lightDestination;
+                struct Buffers& buffers;
+                const LaunchCallable& launch;
+
+                bool operator()(CUfunction kernel, void** args, uint32_t total, bool transport) const
+                {
+                    const uint32_t batch = transport ? Vcm::TransportBatch : Vcm::LinearBatch;
+                    for (uint32_t begin = 0; begin < total; begin += batch)
+                    {
+                        walk.Begin = begin;
+                        walk.Count = std::min(batch, total - begin);
+                        lightDestination = buffers.Lights.Pointer + size_t(begin) * sizeof(Vcm::Path);
+                        if (!launch(kernel, args, transport))
+                            return false;
+                    }
+                    return true;
+                }
+            };
+            const StageCallable3 stage{walk, lightDestination, buffers, launch};
+            struct SortCallable
+            {
+                uint32_t& span;
+                uint32_t& capacity;
+                uint32_t& stride;
+                const StageCallable3& stage;
+                CUfunction& sortIndex;
+                void * (&sortArgs)[5];
+
+                bool operator()() const
+                {
+                    for (span = 2; span <= capacity; span *= 2)
+                        for (stride = span / 2; stride; stride /= 2)
+                            if (!stage(sortIndex, sortArgs, capacity, false))
+                                return false;
+                    return true;
+                }
+            };
+            const SortCallable sort{span, capacity, stride, stage, sortIndex, sortArgs};
             if (!stage(initialize, initializeArgs, pixels, false))
                 return false;
             for (walk.Pass = 0; walk.Pass < constants.TotalSamples; ++walk.Pass)
@@ -2864,8 +3053,8 @@ namespace RayTracing
                     "CUDA Point GI requires bounded diffuse orders, fixed budgets and full visibility.";
                 return false;
             }
-            const auto sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const auto& source : sources.Sources)
+            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
+            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
                 if (!(source.Flags & EmitterCastsShadows))
                 {
                     result.Error = "CUDA Point GI requires shadows on every source.";
@@ -2911,7 +3100,7 @@ namespace RayTracing
                 ~Buffers()
                 {
                     Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (auto* buffer : {&Sources, &Points, &Tree, &Order, &Controls, &Previous, &Next,
+                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Sources, &Points, &Tree, &Order, &Controls, &Previous, &Next,
                                          &Total, &Statistics, &Errors})
                         Owner.FreeBuffer(*buffer);
                 }
@@ -2976,49 +3165,62 @@ namespace RayTracing
                                        &SampleCounts.Pointer,
                                        &buffers.Statistics.Pointer,
                                        &buffers.Errors.Pointer};
-            const auto stage = [&](CUfunction kernel, void** arguments, uint32_t population,
-                                   uint32_t samples) {
-                for (control.SampleBegin = 0; control.SampleBegin < samples;
-                     control.SampleBegin += G::SamplesPerDispatch)
+            struct StageCallable2
+            {
+                const Impl* capturedOwner;
+                G::Controls& control;
+                const Detail::CancellationProbe& cancellation;
+                struct Buffers& buffers;
+                RenderResult& result;
+                uint32_t& flags;
+                std::vector<GroupStatistics>& work;
+
+                bool operator()(CUfunction kernel, void** arguments, uint32_t population,
+                                       uint32_t samples) const
                 {
-                    control.SampleCount = std::min(G::SamplesPerDispatch, samples - control.SampleBegin);
-                    for (control.Begin = 0; control.Begin < population; control.Begin += G::TransportBatch)
+                    for (control.SampleBegin = 0; control.SampleBegin < samples;
+                         control.SampleBegin += G::SamplesPerDispatch)
                     {
-                        if (cancellation())
-                            return false;
-                        control.Count = std::min(G::TransportBatch, population - control.Begin);
-                        const uint32_t groups = (control.Count + G::ThreadsPerBlock - 1) / G::ThreadsPerBlock;
-                        if (!Check(Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control),
-                                                       Stream),
-                                   "cuMemcpyHtoDAsync(Point GI controls)", result.Error) ||
-                            !Check(Api.LaunchKernel(kernel, groups, 1, 1, G::ThreadsPerBlock, 1, 1, 0, Stream,
-                                                    arguments, nullptr),
-                                   "cuLaunchKernel(Point GI)", result.Error) ||
-                            !DownloadBuffer(&flags, buffers.Errors.Pointer, sizeof(flags), cancellation,
-                                            result.Error) ||
-                            !CheckInstanceError(result.Error))
-                            return false;
-                        if (flags)
+                        control.SampleCount = std::min(G::SamplesPerDispatch, samples - control.SampleBegin);
+                        for (control.Begin = 0; control.Begin < population; control.Begin += G::TransportBatch)
                         {
-                            result.Error =
-                                "CUDA Point GI reported invalid controls, indexing or nonfinite transport.";
-                            return false;
-                        }
-                        if (!DownloadBuffer(work.data(), buffers.Statistics.Pointer,
-                                            size_t(control.Count) * sizeof(GroupStatistics), cancellation,
-                                            result.Error))
-                            return false;
-                        for (uint32_t lane = 0; lane < control.Count; ++lane)
-                        {
-                            result.Statistics.PrimaryRays += work[lane].PrimaryRays;
-                            result.Statistics.ShadowRays += work[lane].ShadowRays;
-                            result.Statistics.ReflectionRays += work[lane].ReflectionRays;
-                            result.Statistics.PrimitiveTests += work[lane].PrimitiveTests;
+                            if (cancellation())
+                                return false;
+                            control.Count = std::min(G::TransportBatch, population - control.Begin);
+                            const uint32_t groups = (control.Count + G::ThreadsPerBlock - 1) / G::ThreadsPerBlock;
+                            if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control),
+                                                           capturedOwner->Stream),
+                                       "cuMemcpyHtoDAsync(Point GI controls)", result.Error) ||
+                                !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, G::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
+                                                        arguments, nullptr),
+                                       "cuLaunchKernel(Point GI)", result.Error) ||
+                                !capturedOwner->DownloadBuffer(&flags, buffers.Errors.Pointer, sizeof(flags), cancellation,
+                                                result.Error) ||
+                                !capturedOwner->CheckInstanceError(result.Error))
+                                return false;
+                            if (flags)
+                            {
+                                result.Error =
+                                    "CUDA Point GI reported invalid controls, indexing or nonfinite transport.";
+                                return false;
+                            }
+                            if (!capturedOwner->DownloadBuffer(work.data(), buffers.Statistics.Pointer,
+                                                size_t(control.Count) * sizeof(GroupStatistics), cancellation,
+                                                result.Error))
+                                return false;
+                            for (uint32_t lane = 0; lane < control.Count; ++lane)
+                            {
+                                result.Statistics.PrimaryRays += work[lane].PrimaryRays;
+                                result.Statistics.ShadowRays += work[lane].ShadowRays;
+                                result.Statistics.ReflectionRays += work[lane].ReflectionRays;
+                                result.Statistics.PrimitiveTests += work[lane].PrimitiveTests;
+                            }
                         }
                     }
+                    return true;
                 }
-                return true;
             };
+            const StageCallable2 stage{this, control, cancellation, buffers, result, flags, work};
             for (control.Order = 0; control.Order < settings.MaxReflectionBounces; ++control.Order)
             {
                 if (!stage(bake, bakeArguments, control.Surfels,
@@ -3056,11 +3258,11 @@ namespace RayTracing
                 ~Storage()
                 {
                     Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (auto& buffer : Buffers)
+                    for (Arvo::RayTracing::DeviceBuffer& buffer : Buffers)
                         Owner.FreeBuffer(buffer);
                 }
             } storage{*this};
-            auto& buffers = storage.Buffers;
+            DeviceBuffer (&buffers)[BufferCount] = storage.Buffers;
             const M::Range empty{};
             const size_t outputBytes = words.size() * sizeof(uint32_t);
             if (!UploadBuffer(buffers[Patches], patches.data(), patches.size() * sizeof(M::Patch), cancelled,
@@ -3128,11 +3330,11 @@ namespace RayTracing
                 ~Storage()
                 {
                     Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (auto& buffer : Buffers)
+                    for (Arvo::RayTracing::DeviceBuffer& buffer : Buffers)
                         Owner.FreeBuffer(buffer);
                 }
             } storage{*this};
-            auto& buffers = storage.Buffers;
+            DeviceBuffer (&buffers)[BufferCount] = storage.Buffers;
             if (!UploadBuffer(buffers[Current], current.data(), current.size() * sizeof(current[0]),
                               cancelled, error) ||
                 !UploadBuffer(buffers[Guides], guides.data(), guides.size() * sizeof(guides[0]), cancelled,
@@ -3279,12 +3481,15 @@ namespace RayTracing
             AdaptiveReconstructionData::Controls controls, const Detail::CancellationProbe& cancellation,
             std::vector<uint32_t>& result, std::string& error) const
         {
-            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(adaptive denoising)", error)) return false;
+            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(adaptive denoising)", error))
+                return false;
             if (!AdaptiveDenoiseModule && !Check(Api.ModuleLoadDataEx(&AdaptiveDenoiseModule,
-                Detail::CudaAdaptiveDenoisePtx, 0, nullptr, nullptr), "cuModuleLoadDataEx(adaptive denoising)", error)) return false;
+                Detail::CudaAdaptiveDenoisePtx, 0, nullptr, nullptr), "cuModuleLoadDataEx(adaptive denoising)", error))
+                return false;
             CUfunction allocate{};
             if (!Check(Api.ModuleGetFunction(&allocate, AdaptiveDenoiseModule, "ArvoAdaptiveDenoise"),
-                "cuModuleGetFunction(adaptive denoising)", error)) return false;
+                "cuModuleGetFunction(adaptive denoising)", error))
+                return false;
             struct Storage
             {
                 const Impl& Owner;
@@ -3297,22 +3502,26 @@ namespace RayTracing
             } storage{*this};
             const size_t bytes = input.size() * sizeof(uint32_t);
             if (!UploadBuffer(storage.Input, input.data(), input.size() * sizeof(input.front()), cancellation, error) ||
-                !AllocateBuffer(storage.Output, bytes, error)) return false;
+                !AllocateBuffer(storage.Output, bytes, error))
+                return false;
             constexpr uint32_t Batch = 16384, Threads = 64;
-            const auto pixels = uint32_t(input.size());
+            const uint32_t pixels = uint32_t(input.size());
             for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
             {
-                if (cancellation()) return false;
+                if (cancellation())
+                    return false;
                 controls.Count = std::min(Batch, pixels - controls.Begin);
                 void* arguments[]{&storage.Input.Pointer, &storage.Output.Pointer, &controls};
                 if (!Check(Api.LaunchKernel(allocate, (controls.Count + Threads - 1) / Threads, 1, 1,
                     Threads, 1, 1, 0, Stream, arguments, nullptr), "cuLaunchKernel(adaptive denoising)", error) ||
-                    !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(adaptive denoising)", error)) return false;
+                    !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(adaptive denoising)", error))
+                    return false;
             }
             std::vector<uint32_t> candidate(input.size());
             if (!Check(Api.MemcpyDtoHAsync(candidate.data(), storage.Output.Pointer, bytes, Stream),
                 "cuMemcpyDtoHAsync(adaptive allocation)", error) ||
-                !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(allocation readback)", error) || cancellation()) return false;
+                !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(allocation readback)", error) || cancellation())
+                return false;
             result = std::move(candidate);
             return true;
         }
@@ -3322,11 +3531,23 @@ namespace RayTracing
                                                 const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const
         {
             return Detail::CaptureGeometryGuides(
-                scene, camera, settings, spatialAlbedo, stopped, [&](const auto &controls, auto &rays, auto &error)
-                { return GeometryGuideStage(controls, {}, {}, stopped, rays, error); }, [&](const auto &rays)
-                { return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped); },
-                [&](const auto &controls, const auto &rays, const auto &hits, auto &guides, auto &error)
-                { return GeometryGuideStage(controls, rays, hits, stopped, guides, error); });
+                scene, camera, settings, spatialAlbedo, stopped,
+                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
+                    std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays, std::string& error)
+                {
+                    return GeometryGuideStage(controls, {}, {}, stopped, rays, error);
+                },
+                [&](const std::vector<::Arvo::RayTracing::Ray>& rays)
+                {
+                    return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped);
+                },
+                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
+                    const std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays,
+                    const std::vector<::Arvo::RayTracing::RayQueryHit>& hits,
+                    std::vector<::Arvo::RayTracing::GeometryGuide>& guides, std::string& error)
+                {
+                    return GeometryGuideStage(controls, rays, hits, stopped, guides, error);
+                });
         }
 
         bool ReconstructNative(const LinearFilm &film, const RenderSettings &settings,
@@ -3350,7 +3571,7 @@ namespace RayTracing
                 return false;
             std::vector<Data::Pixel> input;
             input.reserve(film.Pixels.size());
-            for (const auto& pixel : film.Pixels)
+            for (const Arvo::RayTracing::FilmPixel& pixel : film.Pixels)
             {
                 if (cancellation())
                     return false;
@@ -3388,7 +3609,7 @@ namespace RayTracing
                 !Check(Api.MemsetD8Async(storage.Error.Pointer, 0, sizeof(uint32_t), Stream),
                        "cuMemsetD8Async(denoise status)", error))
                 return false;
-            const auto& options = settings.Reconstruction;
+            const Arvo::RayTracing::ReconstructionOptions& options = settings.Reconstruction;
             Data::Controls controls{film.Width,
                                     film.Height,
                                     0,
@@ -3441,7 +3662,7 @@ namespace RayTracing
                 !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(reconstruction readback)", error))
                 return false;
             output.Pixels.reserve(colors.size());
-            for (const auto& pixel : colors)
+            for (const Arvo::RayTracing::Vec4& pixel : colors)
             {
                 if (cancellation())
                     return false;
@@ -3459,23 +3680,29 @@ namespace RayTracing
             const Detail::CancellationProbe& cancellation) const
         {
             RenderResult result;
-            if (!ValidateInput(scene, camera, settings, result.Error)) return result;
+            if (!ValidateInput(scene, camera, settings, result.Error))
+                return result;
             if (!Detail::ValidateMaterialTransport(scene, BackendType::CUDA,
-                    settings.Integrator, result.Error)) return result;
-            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent", result.Error)) return result;
-            const auto buildBegin = std::chrono::steady_clock::now();
+                    settings.Integrator, result.Error))
+                return result;
+            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent", result.Error))
+                return result;
+            const std::chrono::steady_clock::time_point buildBegin = std::chrono::steady_clock::now();
             if (!EnsureScene(scene, owner, {settings.Acceleration, settings.BvhPolicy}, cancellation,
                              result.Error,
                              settings.Radiometry == RadiometryMode::Spectral ? &settings.Medium : nullptr))
             {
-                if (cancellation()) return Detail::MakeCancelledResult();
+                if (cancellation())
+                    return Detail::MakeCancelledResult();
                 return result;
             }
-            const auto buildEnd = std::chrono::steady_clock::now();
-            if (cancellation()) return Detail::MakeCancelledResult();
+            const std::chrono::steady_clock::time_point buildEnd = std::chrono::steady_clock::now();
+            if (cancellation())
+                return Detail::MakeCancelledResult();
 
             const std::uint32_t pixelCount = settings.Width * settings.Height;
-            if (!EnsureFrameBuffers(pixelCount, result.Error)) return result;
+            if (!EnsureFrameBuffers(pixelCount, result.Error))
+                return result;
             if (!Check(Api.MemsetD8Async(
                     Accumulation.Pointer, 0, static_cast<std::size_t>(pixelCount) * sizeof(Vec4), Stream),
                     "cuMemsetD8Async(accumulation)", result.Error)
@@ -3491,7 +3718,8 @@ namespace RayTracing
             {
                 return result;
             }
-            if (cancellation()) return Detail::MakeCancelledResult();
+            if (cancellation())
+                return Detail::MakeCancelledResult();
 
             FrameConstants constants;
             BindInstances(constants);
@@ -3529,7 +3757,8 @@ namespace RayTracing
             constants.CameraUp = up;
             constants.HalfHeight = std::tan(camera.VerticalFieldOfViewDegrees * Pi / 360.0f);
             constants.HalfWidth = constants.HalfHeight
-                * static_cast<float>(FullImageWidth(settings)) / FullImageHeight(settings);
+                * static_cast<float>(FullImageWidth(settings)) / FullImageHeight(settings)
+                * camera.PixelAspectRatio;
             constants.MaterialCount = MaterialCount;
             constants.LightCount = LightCount;
             constants.BackgroundTop = ToVec3(scene.BackgroundTop);
@@ -3546,7 +3775,7 @@ namespace RayTracing
             constants.TextureCount = TextureCount;
             constants.TextureTexelCount = TextureTexelCount;
 
-            const auto renderBegin = std::chrono::steady_clock::now();
+            const std::chrono::steady_clock::time_point renderBegin = std::chrono::steady_clock::now();
             std::vector<GroupStatistics> groupStatistics;
             bool cancelled = false;
             constexpr std::uint32_t PilotPhase = 1u;
@@ -3565,32 +3794,38 @@ namespace RayTracing
             const bool pointGi = settings.Integrator == Algorithm::PointBasedGlobalIllumination;
             if (bidirectional && !RenderBidirectional(scene, constants, settings, cancellation, result))
             {
-                if (!cancellation()) return result;
+                if (!cancellation())
+                    return result;
                 cancelled = true;
             }
             if (metropolis && !RenderMetropolis(scene, constants, settings, cancellation, result))
             {
-                if (!cancellation()) return result;
+                if (!cancellation())
+                    return result;
                 cancelled = true;
             }
             if (photon && !RenderPhotons(scene, constants, settings, cancellation, result))
             {
-                if (!cancellation()) return result;
+                if (!cancellation())
+                    return result;
                 cancelled = true;
             }
             if (progressive && !RenderProgressivePhotons(scene, constants, settings, cancellation, result))
             {
-                if (!cancellation()) return result;
+                if (!cancellation())
+                    return result;
                 cancelled = true;
             }
             if (vcm && !RenderVcm(scene, constants, settings, cancellation, result))
             {
-                if (!cancellation()) return result;
+                if (!cancellation())
+                    return result;
                 cancelled = true;
             }
             if (pointGi && !RenderPointGi(scene, constants, settings, cancellation, result))
             {
-                if (!cancellation()) return result;
+                if (!cancellation())
+                    return result;
                 cancelled = true;
             }
             for (std::uint32_t phase = 0; !bidirectional && !metropolis && !photon && !progressive && !vcm && !pointGi && phase < phaseCount && !cancelled; ++phase)
@@ -3621,7 +3856,8 @@ namespace RayTracing
                         {
                             result.Statistics.PrimaryRays += statistics.PrimaryRays;
                             passPrimaryRays += statistics.PrimaryRays;
-                            if (pilot) result.Statistics.PilotRays += statistics.PrimaryRays;
+                            if (pilot)
+                                result.Statistics.PilotRays += statistics.PrimaryRays;
                             result.Statistics.ShadowRays += statistics.ShadowRays;
                             result.Statistics.ReflectionRays += statistics.ReflectionRays;
                             result.Statistics.PrimitiveTests += statistics.PrimitiveTests;
@@ -3629,13 +3865,14 @@ namespace RayTracing
                     }
                     // Pilot-selected targets are fixed, so an empty production
                     // pass proves every later pass is empty as well.
-                    if (!pilot && passPrimaryRays == 0) break;
+                    if (!pilot && passPrimaryRays == 0)
+                        break;
                 }
             }
 
             if (cancelled || cancellation())
             {
-                const auto renderEnd = std::chrono::steady_clock::now();
+                const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
                 result.Statistics.BuildMilliseconds =
                     std::chrono::duration<double, std::milli>(buildEnd - buildBegin).count();
                 result.Statistics.RenderMilliseconds =
@@ -3648,7 +3885,7 @@ namespace RayTracing
             {
                 if (cancellation())
                 {
-                    const auto renderEnd = std::chrono::steady_clock::now();
+                    const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
                     result.Statistics.BuildMilliseconds =
                         std::chrono::duration<double, std::milli>(buildEnd - buildBegin).count();
                     result.Statistics.RenderMilliseconds =
@@ -3678,10 +3915,11 @@ namespace RayTracing
                     static_cast<std::size_t>(pixelCount) * sizeof(Vec4),
                     cancellation, result.Error))
             {
-                if (cancellation()) result.Status = RenderStatus::Cancelled;
+                if (cancellation())
+                    result.Status = RenderStatus::Cancelled;
                 return result;
             }
-            const auto renderEnd = std::chrono::steady_clock::now();
+            const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
             result.Output = Image(settings.Width, settings.Height);
             result.Film = LinearFilm(settings.Width, settings.Height);
             for (size_t pixel = 0; pixel < pixelCount; ++pixel)
@@ -3816,11 +4054,13 @@ namespace RayTracing
         RayQueryResult result;
         // Queries join the production queue: scene buffers and the CUDA stream
         // must never be mutated concurrently with a queued render.
-        auto job = m_Impl->StreamQueue.Submit([&](const CancellationToken& queued)
+        Arvo::RayTracing::RenderJob job = m_Impl->StreamQueue.Submit([&](const CancellationToken& queued)
         {
-            const auto probe = Detail::CombineCancellation(queued, cancellation);
-            if (probe()) return Detail::MakeCancelledResult();
-            if (!m_Impl->Available) return Detail::MakeFailedResult("CUDA is unavailable: " + m_Impl->AvailabilityError);
+            const Arvo::RayTracing::Detail::CancellationProbe probe = Detail::CombineCancellation(queued, cancellation);
+            if (probe())
+                return Detail::MakeCancelledResult();
+            if (!m_Impl->Available)
+                return Detail::MakeFailedResult("CUDA is unavailable: " + m_Impl->AvailabilityError);
 #if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
             result = m_Impl->QueryNative(scene, rays, acceleration, probe);
             RenderResult completion;
@@ -3831,7 +4071,7 @@ namespace RayTracing
             return Detail::MakeFailedResult("CUDA queries require the native CUDA backend.");
 #endif
         });
-        const auto completion = job.GetResult();
+        const Arvo::RayTracing::RenderResult completion = job.GetResult();
         result.Status = completion.Status;
         result.Error = completion.Error;
         return result;
@@ -3842,22 +4082,24 @@ namespace RayTracing
                                                                const CancellationToken& cancellation) const
     {
         MicropolygonResult result;
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->StreamQueue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     if (stopped())
                         return Detail::MakeCancelledResult();
                     if (!m_Impl->Available)
                         return Detail::MakeFailedResult("CUDA is unavailable: " + m_Impl->AvailabilityError);
 #if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
-                    result = Detail::PrepareMicropolygons(scene, camera, settings, stopped,
-                                                          [&](const auto& controls, const auto& patches,
-                                                              const auto& ranges, auto& words, auto& error) {
-                                                              return m_Impl->MicropolygonPassNative(
-                                                                  controls, patches, ranges, words, stopped,
-                                                                  error);
-                                                          });
+                    result = Detail::PrepareMicropolygons(
+                        scene, camera, settings, stopped,
+                        [&](const ::Arvo::RayTracing::MicropolygonData::Controls& controls,
+                            const std::vector<::Arvo::RayTracing::MicropolygonData::Patch>& patches,
+                            const std::vector<::Arvo::RayTracing::MicropolygonData::Range>& ranges,
+                            std::vector<uint32_t>& words, std::string& error)
+                        {
+                            return m_Impl->MicropolygonPassNative(controls, patches, ranges, words, stopped, error);
+                        });
                     RenderResult completion;
                     completion.Status = result.Status;
                     completion.Error = result.Error;
@@ -3878,10 +4120,10 @@ namespace RayTracing
                                                           const CancellationToken& cancellation) const
     {
         TemporalResult result;
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->StreamQueue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     if (stopped())
                         return Detail::MakeCancelledResult();
                     if (!m_Impl->Available)
@@ -3889,9 +4131,14 @@ namespace RayTracing
 #if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
                     result = Detail::ReconstructTemporal(
                         BackendType::CUDA, frame, history, options, stopped,
-                        [&](const auto& controls, const auto& current, const auto& guides,
-                            const auto& previous, const auto& oldGuides, auto& output, auto& display,
-                            auto& error) {
+                        [&](const ::Arvo::RayTracing::TemporalData::Controls& controls,
+                            const std::vector<::Arvo::RayTracing::TemporalPixel>& current,
+                            const std::vector<::Arvo::RayTracing::GeometryGuide>& guides,
+                            const std::vector<::Arvo::RayTracing::TemporalPixel>& previous,
+                            const std::vector<::Arvo::RayTracing::GeometryGuide>& oldGuides,
+                            std::vector<::Arvo::RayTracing::TemporalPixel>& output, ::Arvo::RayTracing::Image& display,
+                            std::string& error)
+                        {
                             return m_Impl->ReconstructTemporalNative(controls, current, guides, previous,
                                                                      oldGuides, stopped, output, display,
                                                                      error);
@@ -3923,18 +4170,18 @@ namespace RayTracing
         GeometryGuideResult result;
         if (settings.Micropolygons.Enabled)
         {
-            auto diced = PrepareMicropolygons(scene, camera, settings, cancellation);
+            Arvo::RayTracing::MicropolygonResult diced = PrepareMicropolygons(scene, camera, settings, cancellation);
             if (diced.Status != RenderStatus::Completed)
                 return {diced.Status, {}, diced.Error};
-            auto prepared = settings;
+            Arvo::RayTracing::RenderSettings prepared = settings;
             prepared.Micropolygons.Enabled = false;
             prepared.DicingPlan.reset();
             return CaptureGeometryGuides(*diced.Geometry, camera, prepared, cancellation);
         }
-        const auto completion =
+        const Arvo::RayTracing::RenderResult completion =
             m_Impl->StreamQueue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     if (stopped())
                         return Detail::MakeCancelledResult();
                     if (!m_Impl->Available)

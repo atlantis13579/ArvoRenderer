@@ -3,6 +3,7 @@
 // Both bounds are open, matching native triangle traversal on every backend.
 bool IntersectSphere(
     PackedSphere sphere,
+    SurfaceTextureView scene,
     RayData ray,
     thread HitData& hit)
 {
@@ -22,35 +23,47 @@ bool IntersectSphere(
     const float q = -halfB - copysign(root, halfB);
     float first = q == 0.0f ? -halfB / a : q / a;
     float second = q == 0.0f ? first : c / q;
-    if (first > second) { const float temporary = first; first = second; second = temporary; }
-    float distance = first / directionScale;
-    if (distance <= ray.MinimumDistance)
+    if (first > second)
     {
-        distance = second / directionScale;
+        const float temporary = first;
+        first = second;
+        second = temporary;
     }
-    if (!isfinite(distance) || distance <= ray.MinimumDistance || distance >= ray.MaximumDistance
-        || distance > hit.Distance)
+    const float distances[2] = {first / directionScale, second / directionScale};
+    for (uint rootIndex = 0; rootIndex < 2; ++rootIndex)
     {
-        return false;
-    }
-    const float3 position = ray.Origin + ray.Direction * distance;
-    const float3 geometricNormal = normalize(position - sphere.CenterRadius.xyz);
-    float3 normal = geometricNormal;
-    if (dot(normal, ray.Direction) > 0.0f)
-    {
-        normal = -normal;
-    }
-    hit.Distance = distance;
-    hit.Normal = normal;
-    hit.GeometricNormal = geometricNormal;
-    hit.FrontFace = dot(geometricNormal, ray.Direction / directionScale) < 0.0f;
-    hit.Color = float3(1.0f);
-    hit.MaterialIndex = sphere.MaterialIndex;
-    hit.TexCoord = float2(0.0f);
-    hit.HasTexCoord = 0u;
+        const float distance = distances[rootIndex];
+        if (!isfinite(distance) || distance <= ray.MinimumDistance || distance >= ray.MaximumDistance || distance > hit.Distance)
+        {
+            continue;
+        }
+        const float3 geometricNormal = normalize(ray.Origin + ray.Direction * distance - sphere.CenterRadius.xyz);
+        const float2 uv = float2(0.5f + atan2(geometricNormal.z, geometricNormal.x) / (2 * Pi),
+                                 1 - acos(clamp(geometricNormal.y, -1.0f, 1.0f)) / Pi);
+        if (!SurfaceCovered(scene, sphere.MaterialIndex, uv, ray.Origin, ray.Direction, distance))
+        {
+            continue;
+        }
+        const float3 tangent = float3(-geometricNormal.z, 0, geometricNormal.x);
+        float3 normal = SurfaceMappedNormal(scene, sphere.MaterialIndex, uv, geometricNormal, tangent,
+                                             cross(tangent, geometricNormal));
+        if (dot(normal, ray.Direction) > 0)
+        {
+            normal = -normal;
+        }
+        hit.Distance = distance;
+        hit.Normal = normal;
+        hit.GeometricNormal = geometricNormal;
+        hit.FrontFace = dot(geometricNormal, scaledDirection) < 0;
+        hit.Color = float3(1);
+        hit.MaterialIndex = sphere.MaterialIndex;
+        hit.TexCoord = uv;
+        hit.HasTexCoord = 1u;
 #if defined(ARVO_SPECTRAL_TRANSPORT)
-    hit.VertexSpectrumBase = InvalidPrimitiveIndex;
-    hit.Barycentric = float2(0);
+        hit.VertexSpectrumBase = InvalidPrimitiveIndex;
+        hit.Barycentric = float2(0);
 #endif
-    return true;
+        return true;
+    }
+    return false;
 }

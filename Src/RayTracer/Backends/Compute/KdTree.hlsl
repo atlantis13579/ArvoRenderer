@@ -39,14 +39,16 @@ bool KdRootInterval(RayData ray, uint byteOffset, out float nearDistance, out fl
         const float origin = ray.Origin[axis];
         if (direction == 0.0f)
         {
-            if (origin < minimum[axis] || origin > maximum[axis]) return false;
+            if (origin < minimum[axis] || origin > maximum[axis])
+                return false;
             continue;
         }
         const float first = (minimum[axis] - origin) / direction;
         const float second = (maximum[axis] - origin) / direction;
         nearDistance = max(nearDistance, min(first, second));
         farDistance = min(farDistance, max(first, second));
-        if (nearDistance > farDistance) return false;
+        if (nearDistance > farDistance)
+            return false;
     }
     return true;
 }
@@ -60,9 +62,11 @@ struct KdDeferredNode
 
 bool IntersectKdTree(RayData ray, GeometryRange geometry, bool anyHit, inout HitData hit, inout uint2 primitiveTests)
 {
-    if (geometry.NodeCount == 0u) return false;
+    if (geometry.NodeCount == 0u)
+        return false;
     float nearDistance, farDistance;
-    if (!KdRootInterval(ray, geometry.NodeByteOffset, nearDistance, farDistance)) return false;
+    if (!KdRootInterval(ray, geometry.NodeByteOffset, nearDistance, farDistance))
+        return false;
     // HLSL static storage is private to a shader invocation. Traversals are
     // sequential, so reuse one stack instead of one array per inlined ray call.
     static KdDeferredNode deferred[KdMaximumDepth + 1u];
@@ -82,8 +86,16 @@ bool IntersectKdTree(RayData ray, GeometryRange geometry, bool anyHit, inout Hit
                 const float direction = ray.Direction[node.SplitAxis];
                 if (direction == 0.0f)
                 {
-                    if (origin < node.SplitPosition) { nodeIndex = below; continue; }
-                    if (origin > node.SplitPosition) { nodeIndex = above; continue; }
+                    if (origin < node.SplitPosition)
+                    {
+                        nodeIndex = below;
+                        continue;
+                    }
+                    if (origin > node.SplitPosition)
+                    {
+                        nodeIndex = above;
+                        continue;
+                    }
                     // A ray lying on the plane can hit geometry in either cell.
                     deferred[deferredCount].Index = above;
                     deferred[deferredCount].NearDistance = nearDistance;
@@ -95,8 +107,16 @@ bool IntersectKdTree(RayData ray, GeometryRange geometry, bool anyHit, inout Hit
                 const float planeDistance = (node.SplitPosition - origin) / direction;
                 const uint first = direction > 0.0f ? below : above;
                 const uint second = direction > 0.0f ? above : below;
-                if (planeDistance < nearDistance) { nodeIndex = second; continue; }
-                if (planeDistance > farDistance) { nodeIndex = first; continue; }
+                if (planeDistance < nearDistance)
+                {
+                    nodeIndex = second;
+                    continue;
+                }
+                if (planeDistance > farDistance)
+                {
+                    nodeIndex = first;
+                    continue;
+                }
                 deferred[deferredCount].Index = second;
                 deferred[deferredCount].NearDistance = planeDistance;
                 deferred[deferredCount].FarDistance = farDistance;
@@ -115,15 +135,18 @@ bool IntersectKdTree(RayData ray, GeometryRange geometry, bool anyHit, inout Hit
                     const uint sphere = encoded & ~SphereBit;
                     primitiveHit = IntersectSphere(Spheres[geometry.SphereOffset + sphere], geometry.TriangleCount + sphere, ray, hit);
                 }
-                else primitiveHit = IntersectTriangle(Triangles[geometry.TriangleOffset + encoded], encoded, ray, hit);
+                else
+                    primitiveHit = IntersectTriangle(Triangles[geometry.TriangleOffset + encoded], encoded, ray, hit);
                 if (primitiveHit)
                 {
                     found = true;
-                    if (anyHit) return true;
+                    if (anyHit)
+                        return true;
                 }
             }
         }
-        if (deferredCount == 0u) break;
+        if (deferredCount == 0u)
+            break;
         --deferredCount;
         nodeIndex = deferred[deferredCount].Index;
         nearDistance = deferred[deferredCount].NearDistance;

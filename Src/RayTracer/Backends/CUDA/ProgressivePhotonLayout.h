@@ -26,6 +26,8 @@ struct alignas(16) VisiblePoint
     unsigned Next;
     Vector Throughput;
     unsigned Reserved;
+    float TexCoordX, TexCoordY;
+    unsigned HasTexCoord, TexturePadding;
 };
 struct alignas(16) Pixel
 {
@@ -45,5 +47,5 @@ struct alignas(16) Controls
     unsigned Sources, PathsPerPass, Buckets, Seed;
     unsigned Classes, Begin, Count, Pass;
 };
-static_assert(sizeof(VisiblePoint) == 96 && sizeof(Pixel) == 176 && sizeof(Controls) == 64);
+static_assert(sizeof(VisiblePoint) == 112 && sizeof(Pixel) == 176 && sizeof(Controls) == 64);
 } // namespace Arvo::RayTracing::CudaPpm

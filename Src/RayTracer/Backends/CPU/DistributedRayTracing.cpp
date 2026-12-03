@@ -1,7 +1,9 @@
+#include "SurfaceTextures.h"
 #include "RayTracer/Backends/CPU/CpuTransport.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
 #include "RayTracer/Backends/CPU/VolumeLighting.h"
+#include "RayTracer/Backends/CPU/InteriorAbsorption.h"
 
 #include <algorithm>
 #include <cmath>
@@ -56,26 +58,37 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         const bool found = accelerator.IntersectAtTime(ray, hit, tests, samples.SceneTime);
         statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         if (bounce == 0 && found && !hit.FrontFace &&
-            scene.Materials[hit.MaterialIndex].SubsurfaceMeanFreePath > 0)
+            HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
             interiorMaterial = hit.MaterialIndex;
         if (interiorMaterial != InvalidRayPrimitiveIndex)
         {
             constexpr uint32_t FreeFlightScramble = 0x7a4d2e91u, PhaseScramble = 0x3c6ef372u;
             const uint32_t domain = (bounce + 1u) * BounceSeedMultiplier;
-            const auto& interior = scene.Materials[interiorMaterial];
-            const MediumOptions medium = InteriorMedium(interior);
-            const auto flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
-                interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction,
-                found ? hit.Distance : ray.MaxDistance, Sample2D(samples, domain ^ FreeFlightScramble).X);
-            throughput = Multiply(throughput, flight.Weight);
-            if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0) break;
+            const Arvo::RayTracing::Material& interior = scene.Materials[interiorMaterial];
+            const MediumOptions medium = interior.SubsurfaceMeanFreePath > 0 ? InteriorMedium(interior) : MediumOptions();
+            Arvo::RayTracing::Cpu::SubsurfaceFlight flight;
+            if (interior.SubsurfaceMeanFreePath > 0)
+            {
+                flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
+                    interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction,
+                    found ? hit.Distance : ray.MaxDistance, Sample2D(samples, domain ^ FreeFlightScramble).X);
+                throughput = Multiply(throughput, flight.Weight);
+            }
+            else
+            {
+                flight.Distance = found ? hit.Distance : ray.MaxDistance;
+            }
+            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, flight.Distance));
+            if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
+                break;
             if (flight.Scattered)
             {
                 const Float3 position = ray.Origin + ray.Direction * flight.Distance;
                 radiance = radiance + Multiply(throughput, VolumeDirectLighting(scene, accelerator, position,
                     ray.Direction, settings, statistics, cancellation, samples, bounce, nullptr, &medium));
-                if (bounce == settings.MaxReflectionBounces) break;
-                const auto phase = SampleSubsurfaceDirection(ray.Direction, medium.Anisotropy,
+                if (bounce == settings.MaxReflectionBounces)
+                    break;
+                const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, medium.Anisotropy,
                     Sample2D(samples, domain ^ PhaseScramble), settings.Transport.ImportanceSampling);
                 throughput = throughput * phase.Weight;
                 ray = {position, phase.Direction, RayEpsilon, MaximumRayDistance};
@@ -86,10 +99,13 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         }
         if (!found)
         {
-            radiance = radiance + Multiply(throughput, Background(scene, ray));
+            if (includeRegisteredEmission || !scene.Environment.Image.IsValid())
+            {
+                radiance = radiance + Multiply(throughput, Background(scene, ray));
+            }
             break;
         }
-        const Material &material = scene.Materials[hit.MaterialIndex];
+        const Material material = ApplyEmissionTexture(scene, scene.Materials[hit.MaterialIndex], hit);
         const Float3 surface =
             hit.HasTexCoord
                 ? Multiply(hit.Color, SampleDiffuseTexture(scene, material.DiffuseTextureIndex, hit.TexCoord))
@@ -97,7 +113,7 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         const Float3 position = ray.Origin + ray.Direction * hit.Distance;
         if (material.Model != MaterialModel::Legacy)
         {
-            const SurfaceBsdf bsdf(material, hit, -ray.Direction, surface);
+            const SurfaceBsdf bsdf(scene, material, hit, -ray.Direction, surface);
             const Float3 emission =
                 includeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
             radiance = radiance +
@@ -105,7 +121,9 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
                                                                               bsdf, settings, statistics,
                                                                               cancellation, samples, bounce,
                                                                               nullptr, interiorMaterial == InvalidRayPrimitiveIndex
-                                                                                  ? 0 : scene.Materials[interiorMaterial].SubsurfaceMeanFreePath));
+                                                                              ? 0 : scene.Materials[interiorMaterial].SubsurfaceMeanFreePath,
+                                                                              interiorMaterial == InvalidRayPrimitiveIndex
+                                                                                  ? Float3() : scene.Materials[interiorMaterial].InteriorAbsorption));
             if (material.Model == MaterialModel::Diffuse || bounce == settings.MaxReflectionBounces)
                 break;
             // One visible-normal/Fresnel event continues each glossy or ideal ray.
@@ -123,7 +141,7 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
             ray.Direction = continuation.Direction;
             ray.MinDistance = RayEpsilon;
             ray.MaxDistance = MaximumRayDistance;
-            if (material.SubsurfaceMeanFreePath > 0 && (continuation.Event & ScatteringTransmission) != 0)
+            if (HasMaterialInterior(material) && (continuation.Event & ScatteringTransmission) != 0)
                 interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex;
             // The independent physical direct estimator owns registered emitter
             // connections, including discrete events. Keep only unregistered hits.

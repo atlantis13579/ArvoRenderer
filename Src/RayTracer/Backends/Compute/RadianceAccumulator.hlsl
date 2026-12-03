@@ -27,7 +27,8 @@ bool AccumulateRadiance(RWByteAddressBuffer words, uint base, float value)
         ((bits & RadianceSignBit) != 0 && (bits & ~RadianceSignBit) != 0))
         return false;
     uint significand = bits & RadianceFractionMask;
-    if (exponent != 0) significand |= RadianceHiddenBit;
+    if (exponent != 0)
+        significand |= RadianceHiddenBit;
     uint shift = exponent == 0 ? 0 : exponent - 1;
     uint word = shift / RadianceWordBits, offset = shift % RadianceWordBits;
     bool valid = AddRadianceWord(words, base, word, significand << offset);
@@ -42,11 +43,17 @@ uint LoadRadianceWord(RWByteAddressBuffer words, uint base, uint word)
 float ResolveRadiance(RWByteAddressBuffer words, uint base)
 {
     int highest = int(RadianceSumWords) - 1;
-    while (highest > 0 && LoadRadianceWord(words, base, uint(highest)) == 0) --highest;
+    while (highest > 0 && LoadRadianceWord(words, base, uint(highest)) == 0)
+        --highest;
     uint top = LoadRadianceWord(words, base, uint(highest));
-    if (highest == 0 && top < RadianceHiddenBit) return asfloat(top);
+    if (highest == 0 && top < RadianceHiddenBit)
+        return asfloat(top);
     uint leading = uint(highest) * RadianceWordBits;
-    while (top > 1) { top >>= 1; ++leading; }
+    while (top > 1)
+    {
+        top >>= 1;
+        ++leading;
+    }
     uint discarded = leading - RadianceFractionBits;
     uint word = discarded / RadianceWordBits, offset = discarded % RadianceWordBits;
     uint significand = LoadRadianceWord(words, base, word) >> offset;
@@ -60,10 +67,16 @@ float ResolveRadiance(RWByteAddressBuffer words, uint base)
         bool sticky = (tail & ((1u << roundOffset) - 1)) != 0;
         for (uint lower = 0; lower < roundWord; ++lower)
             sticky = sticky || LoadRadianceWord(words, base, lower) != 0;
-        if (((tail >> roundOffset) & 1) != 0 && (sticky || (significand & 1) != 0)) ++significand;
+        if (((tail >> roundOffset) & 1) != 0 && (sticky || (significand & 1) != 0))
+            ++significand;
     }
     uint exponent = leading - RadianceFractionBits + 1;
-    if (significand == RadianceHiddenBit * 2) { significand >>= 1; ++exponent; }
-    if (exponent >= RadianceExponentMask) return asfloat(RadianceExponentMask << RadianceFractionBits);
+    if (significand == RadianceHiddenBit * 2)
+    {
+        significand >>= 1;
+        ++exponent;
+    }
+    if (exponent >= RadianceExponentMask)
+        return asfloat(RadianceExponentMask << RadianceFractionBits);
     return asfloat((exponent << RadianceFractionBits) | (significand & RadianceFractionMask));
 }

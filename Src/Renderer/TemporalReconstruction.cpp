@@ -4,6 +4,22 @@
 
 namespace Arvo::RayTracing
 {
+namespace
+{
+bool IsUnitInterval(float value)
+{
+    return std::isfinite(value) && value >= 0 && value <= 1;
+}
+bool MarkCancelled(const Detail::CancellationProbe& cancelled, TemporalResult& result)
+{
+    if (!cancelled || !cancelled())
+        return false;
+    result = {};
+    result.Status = RenderStatus::Cancelled;
+    return true;
+}
+} // namespace
+
 // Temporal reconstruction depends on completed film, deterministic geometric
 // guides and an explicitly owned sequence. Schied et al., "Spatiotemporal
 // Variance-Guided Filtering" (HPG 2017) motivates geometric reprojection:
@@ -19,10 +35,9 @@ bool ValidateTemporalOptions(const TemporalOptions& o, std::string& error)
 {
     constexpr uint32_t MaximumFrames = 256;
     constexpr float MaximumWorldTolerance = 10000, MaximumRelativeTolerance = 0.25f;
-    const auto unit = [](float v) { return std::isfinite(v) && v >= 0 && v <= 1; };
-    if (!o.MaximumHistory || o.MaximumHistory > MaximumFrames || !unit(o.MinimumCurrentWeight) ||
-        !unit(o.MinimumNormalCosine) || !unit(o.MinimumHistoryWeight) || o.MinimumHistoryWeight == 0 ||
-        !unit(o.NeighborhoodExpansion) || !std::isfinite(o.AbsoluteDepthTolerance) ||
+    if (!o.MaximumHistory || o.MaximumHistory > MaximumFrames || !IsUnitInterval(o.MinimumCurrentWeight) ||
+        !IsUnitInterval(o.MinimumNormalCosine) || !IsUnitInterval(o.MinimumHistoryWeight) || o.MinimumHistoryWeight == 0 ||
+        !IsUnitInterval(o.NeighborhoodExpansion) || !std::isfinite(o.AbsoluteDepthTolerance) ||
         o.AbsoluteDepthTolerance < 0 || o.AbsoluteDepthTolerance > MaximumWorldTolerance ||
         !std::isfinite(o.RelativeDepthTolerance) || o.RelativeDepthTolerance < 0 ||
         o.RelativeDepthTolerance > MaximumRelativeTolerance)
@@ -64,7 +79,7 @@ bool GuidesValid(const GeometryGuideImage& image, const Camera& view, std::strin
         return false;
     }
     constexpr float UnitTolerance = 0.001f;
-    for (const auto& p : image.Pixels)
+    for (const Arvo::RayTracing::GeometryGuide& p : image.Pixels)
     {
         const bool surface = (p.Flags & GeometryGuide::Surface) != 0;
         const uint32_t allowed =
@@ -103,6 +118,7 @@ TemporalReset ResetReason(BackendType backend, const TemporalFrame& current, con
     if (!(old->Options == options))
         return TemporalReset::Options;
     if (old->View.VerticalFieldOfViewDegrees != current.View.VerticalFieldOfViewDegrees ||
+        old->View.PixelAspectRatio != current.View.PixelAspectRatio ||
         old->View.Lens != current.View.Lens || old->View.Motion != current.View.Motion)
         return TemporalReset::Projection;
     if (old->Geometry.Width != current.Film.Width || old->Geometry.Height != current.Film.Height)
@@ -142,7 +158,7 @@ bool ValidateTemporalRequest(BackendType backend, const TemporalFrame& frame, co
                 error = "Temporal history extent mismatch";
             return false;
         }
-        for (const auto& p : old->Pixels)
+        for (const Arvo::RayTracing::TemporalPixel& p : old->Pixels)
             if (!Finite(p.Radiance) || !p.Age ||
                 p.Age > options.MaximumHistory)
             {
@@ -158,20 +174,14 @@ TemporalResult ReconstructTemporal(BackendType backend, const TemporalFrame& fra
                                    const NativeTemporalReconstruction& run)
 {
     TemporalResult result;
-    const auto stopped = [&] {
-        if (!cancelled || !cancelled()) return false;
-        result = {};
-        result.Status = RenderStatus::Cancelled;
-        return true;
-    };
-    if (stopped() || !ValidateTemporalRequest(backend, frame, old, options, result.Reset, result.Error))
+    if (MarkCancelled(cancelled, result) || !ValidateTemporalRequest(backend, frame, old, options, result.Reset, result.Error))
         return result;
     const bool reuse = result.Reset == TemporalReset::None;
     std::vector<TemporalPixel> raw;
     raw.reserve(frame.Film.Pixels.size());
-    for (const auto& p : frame.Film.Pixels)
+    for (const Arvo::RayTracing::FilmPixel& p : frame.Film.Pixels)
     {
-        if (stopped())
+        if (MarkCancelled(cancelled, result))
             return result;
         raw.push_back({p.MeanRadiance, 0});
     }
@@ -198,7 +208,7 @@ TemporalResult ReconstructTemporal(BackendType backend, const TemporalFrame& fra
                              previous.Target.X,
                              previous.Target.Y,
                              previous.Target.Z,
-                             0,
+                             previous.PixelAspectRatio,
                              previous.Up.X,
                              previous.Up.Y,
                              previous.Up.Z,
@@ -210,10 +220,10 @@ TemporalResult ReconstructTemporal(BackendType backend, const TemporalFrame& fra
     if (!run(c, raw, frame.Geometry.Pixels, reuse ? old->Pixels : noPixels,
              reuse ? old->Geometry.Pixels : noGuides, filtered, display, result.Error))
     {
-        stopped();
+        MarkCancelled(cancelled, result);
         return result;
     }
-    if (stopped())
+    if (MarkCancelled(cancelled, result))
         return result;
     if (filtered.size() != raw.size() || display.GetWidth() != c.Width || display.GetHeight() != c.Height)
     {
@@ -221,9 +231,9 @@ TemporalResult ReconstructTemporal(BackendType backend, const TemporalFrame& fra
         return result;
     }
     uint64_t accepted = 0;
-    for (const auto& p : filtered)
+    for (const Arvo::RayTracing::TemporalPixel& p : filtered)
     {
-        if (stopped())
+        if (MarkCancelled(cancelled, result))
             return result;
         if (!Finite(p.Radiance) || !p.Age ||
             p.Age > c.MaximumHistory)
@@ -234,7 +244,7 @@ TemporalResult ReconstructTemporal(BackendType backend, const TemporalFrame& fra
         accepted += p.Age > 1;
     }
     TemporalHistory next{frame.Identity, frame.View, options, backend, frame.Geometry, std::move(filtered)};
-    if (stopped())
+    if (MarkCancelled(cancelled, result))
         return result;
     result.History = std::move(next);
     result.Display = std::move(display);

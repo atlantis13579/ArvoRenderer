@@ -8,7 +8,7 @@ constexpr uint32_t MaximumReflections = 32, LightBatch = 1024, PixelBatch = 1024
 constexpr uint32_t EmitterRoot = 19, PhotonsRoot = 20, HeadsRoot = 21, ErrorsRoot = 22;
 constexpr uint32_t VisibleRoot = 23, PixelsRoot = 24, ControlsRoot = 25;
 constexpr uint32_t Clear = 0, Initialize = 1, Camera = 2, Emit = 3, Index = 4, Gather = 5, Update = 6;
-constexpr uint32_t PhotonStride = 64, VisibleStride = 96, PixelStride = 176;
+constexpr uint32_t PhotonStride = 64, VisibleStride = 112, PixelStride = 176;
 struct Controls
 {
     float Center[3], WorldRadius;

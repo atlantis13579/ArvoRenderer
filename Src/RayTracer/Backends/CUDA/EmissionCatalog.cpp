@@ -1,3 +1,4 @@
+#include "Renderer/EnvironmentData.h"
 #include "Renderer/EmissionCatalog.h"
 #include <algorithm>
 #include <cmath>
@@ -96,7 +97,7 @@ struct Preparation
     {
         if (id >= Input.Materials.size())
             throw std::invalid_argument("CUDA emitter references missing material.");
-        const auto& material = Input.Materials[id];
+        const Arvo::RayTracing::Material& material = Input.Materials[id];
         bool positive = Radiates(material.Emission);
         return positive && !material.SampledEmitter;
     }
@@ -107,7 +108,7 @@ struct Preparation
             throw std::overflow_error("CUDA emission primitive IDs overflow.");
         for (size_t i = 0; i < object.Triangles.size(); ++i)
         {
-            const auto& triangle = object.Triangles[i];
+            const Arvo::RayTracing::Triangle& triangle = object.Triangles[i];
             Triple a = TransformPoint(transform, triangle.Position0),
                    b = TransformPoint(transform, triangle.Position1),
                    c = TransformPoint(transform, triangle.Position2);
@@ -131,7 +132,7 @@ struct Preparation
         }
         for (size_t i = 0; i < object.Spheres.size(); ++i)
         {
-            const auto& sphere = object.Spheres[i];
+            const Arvo::RayTracing::Sphere& sphere = object.Spheres[i];
             if (!std::isfinite(sphere.Radius) || sphere.Radius <= 0)
                 throw std::invalid_argument("Invalid CUDA emitter sphere radius.");
             Triple minimum = TransformPoint(transform, sphere.Center), maximum = minimum;
@@ -173,21 +174,21 @@ EmissionCatalog BuildCatalog(const Scene& scene)
     Preparation builder{scene, {}, {}, 0};
     for (size_t i = 0; i < scene.DirectionalLights.size(); ++i)
     {
-        const auto& light = scene.DirectionalLights[i];
+        const Arvo::RayTracing::DirectionalLight& light = scene.DirectionalLights[i];
         RequireAxis(light.DirectionToLight);
         if (LightRadiates(light.Color, light.Intensity))
             builder.Add(EmitterKind::Directional, i);
     }
     for (size_t i = 0; i < scene.PointLights.size(); ++i)
     {
-        const auto& light = scene.PointLights[i];
+        const Arvo::RayTracing::PointLight& light = scene.PointLights[i];
         RequireFinite(light.Position);
         if (LightRadiates(light.Color, light.Intensity))
             builder.Add(EmitterKind::Point, i);
     }
     for (size_t i = 0; i < scene.RectAreaLights.size(); ++i)
     {
-        const auto& light = scene.RectAreaLights[i];
+        const Arvo::RayTracing::RectAreaLight& light = scene.RectAreaLights[i];
         RequireFinite(light.Position);
         RequireAxis(light.Direction);
         if (!std::isfinite(light.Size.X) || !std::isfinite(light.Size.Y) || light.Size.X <= 0 ||
@@ -200,13 +201,13 @@ EmissionCatalog BuildCatalog(const Scene& scene)
             builder.Add(EmitterKind::Rectangle, i);
     }
     bool top = Radiates(scene.BackgroundTop), bottom = Radiates(scene.BackgroundBottom);
-    if (top || bottom)
+    if (scene.Environment.Image.IsValid() ? EnvironmentHasRadiance(scene.Environment) : top || bottom)
         builder.Add(EmitterKind::Environment, 0);
     const Matrix identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     builder.AddObject(scene, identity, InvalidEmitterIndex);
     for (size_t i = 0; i < scene.Instances.size(); ++i)
     {
-        const auto& instance = scene.Instances[i];
+        const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[i];
         if (i >= InvalidEmitterIndex || instance.GeometryIndex >= scene.Geometries.size() ||
             !scene.Geometries[instance.GeometryIndex])
             throw std::invalid_argument("Invalid CUDA emitter geometry reference.");

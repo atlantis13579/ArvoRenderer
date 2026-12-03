@@ -4,6 +4,21 @@
 
 namespace Arvo::RayTracing::Cpu
 {
+namespace
+{
+double Luminance(Float3 value)
+{
+    constexpr double Red = 0.2126, Green = 0.7152, Blue = 0.0722;
+    return double(value.X) * Red + double(value.Y) * Green + double(value.Z) * Blue;
+}
+
+bool IsValidRadiance(Float3 value)
+{
+    return std::isfinite(value.X) && std::isfinite(value.Y) && std::isfinite(value.Z) && value.X >= 0 &&
+           value.Y >= 0 && value.Z >= 0;
+}
+} // namespace
+
 // Rousselle, Knaus and Zwicker (2012), "Adaptive Rendering with Non-Local Means
 // Filtering", https://www.cs.umd.edu/~zwicker/publications/AdaptiveRenderingNLM-SIGA12.pdf.
 // Inspired by independent buffer error estimation; this is an allocation rule
@@ -15,21 +30,13 @@ namespace Arvo::RayTracing::Cpu
 uint32_t DenoisedSampleBudget(const AdaptiveReconstructionData::Pixel& p,
                               const AdaptiveReconstructionData::Controls& c)
 {
-    const auto luma = [](Float3 value) {
-        constexpr double Red = 0.2126, Green = 0.7152, Blue = 0.0722;
-        return double(value.X) * Red + double(value.Y) * Green + double(value.Z) * Blue;
-    };
-    const auto valid = [](Float3 value) {
-        return std::isfinite(value.X) && std::isfinite(value.Y) && std::isfinite(value.Z) && value.X >= 0 &&
-               value.Y >= 0 && value.Z >= 0;
-    };
-    if (p.SamplesA < 2 || p.SamplesA != p.SamplesB || !valid(p.MeanA) || !valid(p.MeanB) ||
-        !valid(p.FilteredA) || !valid(p.FilteredB) || !std::isfinite(p.M2A) || !std::isfinite(p.M2B) ||
+    if (p.SamplesA < 2 || p.SamplesA != p.SamplesB || !IsValidRadiance(p.MeanA) || !IsValidRadiance(p.MeanB) ||
+        !IsValidRadiance(p.FilteredA) || !IsValidRadiance(p.FilteredB) || !std::isfinite(p.M2A) || !std::isfinite(p.M2B) ||
         p.M2A < 0 || p.M2B < 0)
         return c.MaximumSamples;
     const double rawVariance = (double(p.M2A) + double(p.M2B)) / (2 * double(p.SamplesA - 1));
-    const double meanA = luma(p.MeanA), meanB = luma(p.MeanB);
-    const double filteredA = luma(p.FilteredA), filteredB = luma(p.FilteredB);
+    const double meanA = Luminance(p.MeanA), meanB = Luminance(p.MeanB);
+    const double filteredA = Luminance(p.FilteredA), filteredB = Luminance(p.FilteredB);
     const double difference = filteredA - filteredB;
     const double filteredVariance = difference * difference / 2;
     const double biasSquared = std::max(0.0, (filteredA - meanA) * (filteredB - meanB));

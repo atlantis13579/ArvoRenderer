@@ -69,7 +69,8 @@ CameraEndpointEvaluation Response(const CameraFrame& camera, Float2 raster, floa
 } // namespace
 Float2 CameraPixelRaster(uint32_t x, uint32_t y, uint32_t width, uint32_t height, Float2 jitter)
 {
-    if (x >= width || y >= height || !UnitSquare(jitter)) return {-1, -1};
+    if (x >= width || y >= height || !UnitSquare(jitter))
+        return {-1, -1};
     // Conversion of a valid final-pixel sample can round to 1. Keep generated
     // coordinates inside [0,1), while external endpoint queries stay strict.
     const float upper = std::nextafter(1.0f, 0.0f);
@@ -102,7 +103,7 @@ CameraEndpointSample SampleCameraEndpoint(const CameraFrame& camera, Float2 rast
     if (!(length > 0) || !std::isfinite(length))
         return {};
     Float3 direction = towardScene / length;
-    auto response = Response(camera, raster, Dot(camera.Forward, direction));
+    Arvo::RayTracing::Cpu::CameraEndpointEvaluation response = Response(camera, raster, Dot(camera.Forward, direction));
     if (!response.Flags)
         return {};
     // Retain the input raster at exact image edges instead of round-tripping
@@ -128,7 +129,7 @@ CameraConnectionSample SampleCameraConnection(const CameraFrame& camera, Float3 
     if (!(distance > 0) || !std::isfinite(distance))
         return {};
     Float3 outward = segment / distance;
-    auto response = EvaluateCameraEndpoint(camera, lens, outward);
+    Arvo::RayTracing::Cpu::CameraEndpointEvaluation response = EvaluateCameraEndpoint(camera, lens, outward);
     if (!response.Flags)
         return {};
     bool pinhole = camera.Lens.Radius == 0;

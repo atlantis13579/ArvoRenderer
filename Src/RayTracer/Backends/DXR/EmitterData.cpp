@@ -18,14 +18,16 @@ float FiniteFloat(double number)
         throw std::overflow_error("DXR source data cannot be represented in float.");
     return float(number);
 }
+float WorldComponent(const Affine& transform, double x, double y, double z, bool point, unsigned row)
+{
+    unsigned i = row * AffineRowSize;
+    double value = transform[i] * x + transform[i + 1] * y + transform[i + 2] * z;
+    return FiniteFloat(value + (point ? transform[i + SpatialDimensions] : 0));
+}
 Float3 World(const Affine& transform, double x, double y, double z, bool point)
 {
-    auto component = [&](unsigned row) {
-        unsigned i = row * AffineRowSize;
-        double value = transform[i] * x + transform[i + 1] * y + transform[i + 2] * z;
-        return FiniteFloat(value + (point ? transform[i + SpatialDimensions] : 0));
-    };
-    return {component(0), component(1), component(2)};
+    return {WorldComponent(transform, x, y, z, point, 0), WorldComponent(transform, x, y, z, point, 1),
+            WorldComponent(transform, x, y, z, point, 2)};
 }
 Float3 NormalizeSource(Float3 direction)
 {
@@ -40,10 +42,10 @@ Float3 Energy(Float3 color, float intensity)
 } // namespace
 PreparedEmissionScene PrepareEmitters(const Scene& scene)
 {
-    auto catalog = BuildCatalog(scene);
+    Arvo::RayTracing::EmissionCatalog catalog = BuildCatalog(scene);
     PreparedEmissionScene prepared{catalog.Center, catalog.Radius, {}};
     prepared.Sources.reserve(catalog.Sources.size());
-    for (const auto& entry : catalog.Sources)
+    for (const Arvo::RayTracing::EmitterReference& entry : catalog.Sources)
     {
         PackedEmitter source;
         source.Kind = entry.Kind;
@@ -53,21 +55,21 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
         switch (entry.Kind)
         {
         case EmitterKind::Directional: {
-            const auto& light = scene.DirectionalLights[entry.Index];
+            const Arvo::RayTracing::DirectionalLight& light = scene.DirectionalLights[entry.Index];
             source.Direction = NormalizeSource(light.DirectionToLight);
             source.Strength = Energy(light.Color, light.Intensity);
             source.Flags = light.CastShadows ? EmitterCastsShadows : 0;
             break;
         }
         case EmitterKind::Point: {
-            const auto& light = scene.PointLights[entry.Index];
+            const Arvo::RayTracing::PointLight& light = scene.PointLights[entry.Index];
             source.Origin = light.Position;
             source.Strength = Energy(light.Color, light.Intensity);
             source.Flags = light.CastShadows ? EmitterCastsShadows : 0;
             break;
         }
         case EmitterKind::Rectangle: {
-            const auto& light = scene.RectAreaLights[entry.Index];
+            const Arvo::RayTracing::RectAreaLight& light = scene.RectAreaLights[entry.Index];
             source.Origin = light.Position;
             source.Direction = NormalizeSource(light.Direction);
             source.Width = light.Size.X;
@@ -87,16 +89,19 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
             const Affine* transform = &Identity;
             if (entry.Instance != InvalidEmitterIndex)
             {
-                const auto& instance = scene.Instances[entry.Instance];
+                const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[entry.Instance];
                 mesh = scene.Geometries[instance.GeometryIndex].get();
                 transform = &instance.ObjectToWorld;
             }
             uint32_t material;
             if (entry.Kind == EmitterKind::Triangle)
             {
-                const auto& triangle = mesh->Triangles[entry.Index];
+                const Arvo::RayTracing::Triangle& triangle = mesh->Triangles[entry.Index];
                 material = triangle.MaterialIndex;
-                const auto a = triangle.Position0, b = triangle.Position1, c = triangle.Position2;
+                source.TexCoord0 = triangle.TexCoord0;
+                source.TexCoord1 = triangle.TexCoord1;
+                source.TexCoord2 = triangle.TexCoord2;
+                const Arvo::RayTracing::Float3 a = triangle.Position0, b = triangle.Position1, c = triangle.Position2;
                 source.Origin = World(*transform, a.X, a.Y, a.Z, true);
                 source.AxisX =
                     World(*transform, double(b.X) - a.X, double(b.Y) - a.Y, double(b.Z) - a.Z, false);
@@ -105,13 +110,14 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
             }
             else
             {
-                const auto& sphere = mesh->Spheres[entry.Index];
+                const Arvo::RayTracing::Sphere& sphere = mesh->Spheres[entry.Index];
                 material = sphere.MaterialIndex;
                 source.Origin = World(*transform, sphere.Center.X, sphere.Center.Y, sphere.Center.Z, true);
                 source.AxisX = World(*transform, sphere.Radius, 0, 0, false);
                 source.AxisY = World(*transform, 0, sphere.Radius, 0, false);
                 source.AxisZ = World(*transform, 0, 0, sphere.Radius, false);
             }
+            source.MaterialIndex = material;
             source.Strength = scene.Materials[material].Emission;
             source.Flags = EmitterCastsShadows | EmitterTwoSided;
             break;
@@ -119,6 +125,7 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
         }
         prepared.Sources.push_back(source);
     }
+    PrepareEmitterDistribution(scene, prepared);
     return prepared;
 }
 } // namespace Arvo::RayTracing::DxrEmission

@@ -61,6 +61,20 @@ NSString* StringFromUtf8(const std::string& text)
     return converted != nil ? converted : @"Unknown Arvo error";
 }
 
+std::string ChooseModelFile()
+{
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    [panel setCanChooseFiles:YES];
+    [panel setCanChooseDirectories:NO];
+    [panel setAllowsMultipleSelection:NO];
+    [panel setAllowedFileTypes:@[@"obj", @"ply"]];
+    if ([panel runModal] != NSModalResponseOK)
+        return {};
+    NSString* path = [[panel URL] path];
+    const char* utf8 = [path UTF8String];
+    return utf8 != nullptr ? std::string(utf8) : std::string();
+}
+
 // Startup diagnostics go to stderr so a launch that never reaches the window
 // server still leaves a trace in the terminal or the system log.
 void ArvoLog(const char* format, ...)
@@ -94,7 +108,9 @@ void ArvoLog(const char* format, ...)
     double WheelRemainder_;
     unsigned char MouseButtons_;
     BOOL CameraRotateCapture_;
+    BOOL ModelOrbitCapture_;
     BOOL Running_;
+    BOOL DrawingFrame_;
 }
 
 - (BOOL)startEditor;
@@ -126,7 +142,9 @@ void ArvoLog(const char* format, ...)
         WheelRemainder_ = 0.0;
         MouseButtons_ = 0;
         CameraRotateCapture_ = NO;
+        ModelOrbitCapture_ = NO;
         Running_ = NO;
+        DrawingFrame_ = NO;
     }
     return self;
 }
@@ -200,7 +218,7 @@ void ArvoLog(const char* format, ...)
             return NO;
         }
 
-        auto editor = std::make_unique<EditorCore>(DefaultContentRoot());
+        std::unique_ptr<EditorCore> editor = std::make_unique<EditorCore>(DefaultContentRoot());
         Arvo::Editor::RegisterModuleAdapters(*editor);
         editor->SetPickHandler(Arvo::Editor::CreatePickHandler());
 
@@ -213,6 +231,7 @@ void ArvoLog(const char* format, ...)
 
         Presenter_ = std::move(presenter);
         Editor_ = std::move(editor);
+        RenderPanel_.SetModelFilePicker([] { return ChooseModelFile(); });
         RenderPanel_.StartLocalWorkers();
         PresentationError_.clear();
         LastTick_ = std::chrono::steady_clock::now();
@@ -305,17 +324,24 @@ void ArvoLog(const char* format, ...)
     if (Editor_ != nullptr)
     {
         RenderPanel_.Draw(*Editor_, ClientHeight_);
-        if (imguiTextFocused()) Editor_->ClearCameraInput();
+        if (imguiTextFocused())
+            Editor_->ClearCameraInput();
     }
 }
 
 - (void)renderNow
 {
-    if (!Running_ || Editor_ == nullptr || Presenter_ == nullptr ||
+    if (DrawingFrame_ || !Running_ || Editor_ == nullptr || Presenter_ == nullptr ||
         !Presenter_->IsInitialized())
     {
         return;
     }
+    DrawingFrame_ = YES;
+    struct FrameGuard
+    {
+        BOOL& Flag;
+        ~FrameGuard() { Flag = NO; }
+    } frameGuard{DrawingFrame_};
     NSWindow* window = [self window];
     if (window == nil || ![window isVisible] || [window isMiniaturized] ||
         ([window occlusionState] & NSWindowOcclusionStateVisible) == 0)
@@ -345,6 +371,7 @@ void ArvoLog(const char* format, ...)
         MouseWheel_);
     MouseWheel_ = 0;
     [self drawEditorImgui];
+    Arvo::Editor::DrawPreviewFrameRate(*Editor_, viewport, ClientHeight_);
     imguiEndFrame();
     Presenter_->DrawImgui();
     if (!Presenter_->EndFrame())
@@ -359,13 +386,13 @@ void ArvoLog(const char* format, ...)
 - (void)frameTimer:(NSTimer*)timer
 {
     (void)timer;
-    if (!Running_ || Editor_ == nullptr)
+    if (DrawingFrame_ || !Running_ || Editor_ == nullptr)
     {
         return;
     }
 
     NSAutoreleasePool* framePool = [[NSAutoreleasePool alloc] init];
-    const auto now = std::chrono::steady_clock::now();
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     const float deltaSeconds = std::clamp(
         std::chrono::duration<float>(now - LastTick_).count(),
         0.0f,
@@ -400,6 +427,11 @@ void ArvoLog(const char* format, ...)
 - (void)mouseDragged:(NSEvent*)event
 {
     [self updateMouseFromEvent:event];
+    if (Editor_ != nullptr && ModelOrbitCapture_)
+    {
+        Editor_->HandleCameraPointer(
+            static_cast<float>(MouseX_), static_cast<float>(MouseY_), true);
+    }
 }
 
 - (void)rightMouseDragged:(NSEvent*)event
@@ -421,6 +453,13 @@ void ArvoLog(const char* format, ...)
     if (Editor_ != nullptr)
     {
         const Arvo::Editor::Rect viewport = EditorViewportBounds(ClientWidth_, ClientHeight_);
+        ModelOrbitCapture_ = Editor_->Scene().Demo == DemoId::ImportedModel &&
+            viewport.Contains(static_cast<float>(MouseX_), static_cast<float>(MouseY_));
+        if (ModelOrbitCapture_)
+        {
+            Editor_->HandleCameraPointer(
+                static_cast<float>(MouseX_), static_cast<float>(MouseY_), true);
+        }
         Editor_->HandleViewportPointer(
             static_cast<float>(MouseX_),
             static_cast<float>(MouseY_),
@@ -433,6 +472,9 @@ void ArvoLog(const char* format, ...)
 {
     [self updateMouseFromEvent:event];
     MouseButtons_ &= static_cast<unsigned char>(~IMGUI_MBUT_LEFT);
+    ModelOrbitCapture_ = NO;
+    if (Editor_ != nullptr && !CameraRotateCapture_)
+        Editor_->HandleCameraPointer(0.0f, 0.0f, false);
     [self renderNow];
 }
 
@@ -460,7 +502,7 @@ void ArvoLog(const char* format, ...)
     [self updateMouseFromEvent:event];
     MouseButtons_ &= static_cast<unsigned char>(~IMGUI_MBUT_RIGHT);
     CameraRotateCapture_ = NO;
-    if (Editor_ != nullptr)
+    if (Editor_ != nullptr && !ModelOrbitCapture_)
     {
         Editor_->HandleCameraPointer(
             static_cast<float>(MouseX_),
@@ -475,7 +517,8 @@ void ArvoLog(const char* format, ...)
     if (imguiTextFocused())
     {
         NSString* text = [event characters];
-        for (NSUInteger i = 0; i < [text length]; ++i) imguiTextCharacter([text characterAtIndex:i]);
+        for (NSUInteger i = 0; i < [text length]; ++i)
+            imguiTextCharacter([text characterAtIndex:i]);
         return;
     }
     if (Editor_ == nullptr)

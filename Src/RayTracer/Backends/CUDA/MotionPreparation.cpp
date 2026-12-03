@@ -25,8 +25,8 @@ bool MotionBounds(const MotionData::RigidMotion& motion, const std::array<double
             return false;
         envelope += std::max(std::abs(lower[axis]), std::abs(upper[axis]));
     }
-    const auto& p = motion.Transform.Start.Translation;
-    const auto& q = motion.Transform.End.Translation;
+    const Arvo::RayTracing::Float3& p = motion.Transform.Start.Translation;
+    const Arvo::RayTracing::Float3& q = motion.Transform.End.Translation;
     const std::array<double, 3> first{p.X, p.Y, p.Z}, last{q.X, q.Y, q.Z};
     // Budget quaternion normalization, interpolation, rotation and translation.
     constexpr double RoundoffOperations = 64;

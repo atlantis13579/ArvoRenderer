@@ -1,3 +1,4 @@
+#include "PointGiTextures.h"
 #include "PointGiGeometry.h"
 #include "InstancingBuilder.h"
 #include <algorithm>
@@ -121,6 +122,13 @@ struct Builder
             Error = "Compute Point GI surface cannot be represented by the native layout";
             return false;
         }
+        surface.Area *= SurfaceOpacity(SceneData, SceneData.Materials[surface.Material],
+                                        {surface.TexCoord[0], surface.TexCoord[1]});
+        if (!(surface.Area > 0))
+        {
+            return true;
+        }
+        surface.Radius = std::sqrt(surface.Area / Pi);
         Output.Surfaces.push_back(surface);
         return true;
     }
@@ -213,6 +221,11 @@ struct Builder
             surface.Material = triangle.MaterialIndex;
             surface.Primitive = uint32_t(Primitive);
             surface.Patch = patchIndex++;
+            if (SceneData.Materials[triangle.MaterialIndex].NormalTextureIndex != InvalidRayTextureIndex)
+            {
+                surface.Normal = Narrow(frame.Normal(Widen(TriangleTextureNormal(SceneData, triangle,
+                    {surface.TexCoord[0], surface.TexCoord[1]}, float(bary[0]), float(bary[1]), float(bary[2])))));
+            }
             surface.HasTexCoord = 1;
             surface.Area = area;
             surface.Radius = std::sqrt(area / Pi);
@@ -249,6 +262,12 @@ struct Builder
             Surface surface{};
             surface.Position = Narrow(frame.Position(Add(Widen(sphere.Center), Scale(unit, sphere.Radius))));
             surface.Geometry = surface.Normal = Narrow(frame.Normal(unit));
+            const Float3 localNormal{float(unit[0]), float(unit[1]), float(unit[2])};
+            const Float2 uv = SphereTextureCoordinates(localNormal);
+            surface.TexCoord[0] = uv.X;
+            surface.TexCoord[1] = uv.Y;
+            surface.HasTexCoord = 1;
+            surface.Normal = Narrow(frame.Normal(Widen(SphereTextureNormal(SceneData, sphere, uv, localNormal))));
             surface.Color = {1, 1, 1};
             surface.Material = sphere.MaterialIndex;
             surface.Primitive = uint32_t(Primitive);
@@ -262,7 +281,7 @@ struct Builder
     }
     bool AddObject(const SceneGeometry& object, const Frame& frame)
     {
-        for (const auto& triangle : object.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : object.Triangles)
         {
             if (Primitive >= Invalid || triangle.MaterialIndex >= SceneData.Materials.size())
             {
@@ -273,7 +292,7 @@ struct Builder
                 return false;
             ++Primitive;
         }
-        for (const auto& sphere : object.Spheres)
+        for (const Arvo::RayTracing::Sphere& sphere : object.Spheres)
         {
             if (Primitive >= Invalid || sphere.MaterialIndex >= SceneData.Materials.size())
             {
@@ -347,7 +366,7 @@ bool BuildGeometry(const Scene& scene, const PointGiOptions& options,
     Builder builder{scene, options, cancelled, error};
     if (!builder.AddObject(scene, Frame{}))
         return false;
-    for (const auto& instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
         if (!builder.AddObject(*scene.Geometries[instance.GeometryIndex], MakeFrame(instance.ObjectToWorld)))
             return false;
     builder.Output.Indices.resize(builder.Output.Surfaces.size());

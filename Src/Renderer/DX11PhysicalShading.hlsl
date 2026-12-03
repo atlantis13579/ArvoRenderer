@@ -26,15 +26,18 @@ struct RasterMaterial
     float3 ConductorIndex;
     float3 ConductorExtinction;
     float3 Reflectance;
+    float SubsurfaceThickness;
 };
 
 float RasterDielectricFresnel(float cosine, float incidentIndex, float transmittedIndex)
 {
-    if (incidentIndex == transmittedIndex) return 0;
+    if (incidentIndex == transmittedIndex)
+        return 0;
     float c = clamp(abs(cosine), 0.0f, 1.0f);
     float ratio = incidentIndex / transmittedIndex;
     float sineSquared = ratio * ratio * max(0.0f, 1 - c * c);
-    if (sineSquared >= 1) return 1;
+    if (sineSquared >= 1)
+        return 1;
     float transmittedCosine = sqrt(1 - sineSquared);
     float perpendicular = (incidentIndex * c - transmittedIndex * transmittedCosine) /
                           (incidentIndex * c + transmittedIndex * transmittedCosine);
@@ -46,8 +49,10 @@ float RasterDielectricFresnel(float cosine, float incidentIndex, float transmitt
 float RasterConductorFresnel(float cosine, float eta, float extinction)
 {
     float c = clamp(abs(cosine), 0.0f, 1.0f);
-    if (eta == 1 && extinction == 0) return 0;
-    if (c == 0) return 1;
+    if (eta == 1 && extinction == 0)
+        return 0;
+    if (c == 0)
+        return 1;
     float cSquared = c * c;
     float sineSquared = 1 - cSquared;
     float opticalDifference = eta * eta - extinction * extinction - sineSquared;
@@ -99,7 +104,8 @@ float RasterGgxLambda(float normalCosine, float slope)
 
 float RasterGgxGeometry(float viewCosine, float lightCosine, float slope)
 {
-    if (viewCosine == 0 || lightCosine == 0) return 0;
+    if (viewCosine == 0 || lightCosine == 0)
+        return 0;
     return 1 / (1 + RasterGgxLambda(viewCosine, slope) + RasterGgxLambda(lightCosine, slope));
 }
 
@@ -107,22 +113,29 @@ float3 RasterEvaluateBsdf(RasterMaterial material, float3 normal, float3 view, f
                           bool opaqueInterior = false)
 {
     float viewCosine = dot(normal, view), lightCosine = dot(normal, light);
-    if (viewCosine <= 0 || lightCosine == 0) return float3(0, 0, 0);
+    if (viewCosine <= 0 || lightCosine == 0)
+        return float3(0, 0, 0);
     if (material.Model == RasterDiffuse)
         return lightCosine > 0 ? material.Reflectance / RasterPi : float3(0, 0, 0);
     bool matched = material.Model == RasterDielectric && material.IncidentIndex == material.TransmittedIndex;
-    if (material.Model == RasterLegacy || material.Slope == 0 || matched) return float3(0, 0, 0);
+    if (material.Model == RasterLegacy || material.Slope == 0 || matched)
+        return float3(0, 0, 0);
     bool reflection = lightCosine > 0;
-    if (opaqueInterior && !reflection) return float3(0, 0, 0);
-    if (!reflection && material.Model != RasterDielectric) return float3(0, 0, 0);
+    if (opaqueInterior && !reflection)
+        return float3(0, 0, 0);
+    if (!reflection && material.Model != RasterDielectric)
+        return float3(0, 0, 0);
     float ratio = material.IncidentIndex / material.TransmittedIndex;
     float3 halfVector = reflection ? view + light : view * ratio + light;
     float halfLengthSquared = dot(halfVector, halfVector);
-    if (halfLengthSquared <= 0) return float3(0, 0, 0);
+    if (halfLengthSquared <= 0)
+        return float3(0, 0, 0);
     float3 facet = halfVector / sqrt(halfLengthSquared);
-    if (dot(normal, facet) < 0) facet = -facet;
+    if (dot(normal, facet) < 0)
+        facet = -facet;
     float viewFacet = dot(view, facet), lightFacet = dot(light, facet);
-    if (viewFacet <= 0 || (!reflection && lightFacet >= 0)) return float3(0, 0, 0);
+    if (viewFacet <= 0 || (!reflection && lightFacet >= 0))
+        return float3(0, 0, 0);
     float distributionGeometry = RasterGgxDistribution(normal, facet, material.Slope) *
                                  RasterGgxGeometry(viewCosine, lightCosine, material.Slope);
     if (reflection)
@@ -146,7 +159,8 @@ float3 RasterRefract(float3 view, float3 facet, float indexRatio)
 {
     float cosine = dot(view, facet);
     float sineSquared = indexRatio * indexRatio * max(0.0f, 1 - cosine * cosine);
-    if (sineSquared >= 1) return float3(0, 0, 0);
+    if (sineSquared >= 1)
+        return float3(0, 0, 0);
     return -view * indexRatio + facet * (indexRatio * cosine - sqrt(1 - sineSquared));
 }
 
@@ -215,7 +229,8 @@ float3 RasterEnvironmentLighting(RasterMaterial material, float3 normal, float3 
     }
     else if (material.Model == RasterDielectric && material.IncidentIndex == material.TransmittedIndex)
     {
-        if (!opaqueInterior) result = RasterEnvironmentPath(medium, position, -view, top, bottom);
+        if (!opaqueInterior)
+            result = RasterEnvironmentPath(medium, position, -view, top, bottom);
     }
     else if (material.Slope == 0)
     {
@@ -289,11 +304,14 @@ float RasterRectangleRadianceWeight(float3 origin, float3 direction, float3 posi
     static const float ParallelTolerance = 1.0e-7f;
     static const float MinimumEmitterDistance = 1.0e-4f;
     float denominator = dot(emissionDirection, direction);
-    if (denominator >= -ParallelTolerance) return 0;
+    if (denominator >= -ParallelTolerance)
+        return 0;
     float distance = dot(position - origin, emissionDirection) / denominator;
-    if (distance <= MinimumEmitterDistance) return 0;
+    if (distance <= MinimumEmitterDistance)
+        return 0;
     float3 offset = origin + direction * distance - position;
-    if (abs(dot(offset, tangent)) > size.x / 2 || abs(dot(offset, bitangent)) > size.y / 2) return 0;
+    if (abs(dot(offset, tangent)) > size.x / 2 || abs(dot(offset, bitangent)) > size.y / 2)
+        return 0;
     float area = size.x * size.y;
     return area > 0 ? 1 / area : 0;
 }

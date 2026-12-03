@@ -1,4 +1,5 @@
 #include "RayTracer/Backends/CPU/CpuTransport.h"
+#include "SurfaceTextures.h"
 #include <algorithm>
 #include <cmath>
 
@@ -9,7 +10,7 @@ namespace Arvo::RayTracing::Cpu
 // must remain unnormalized so their t agrees with world-space traversal.
 // https://pbr-book.org/4ed/Shapes/Triangle_Meshes
 constexpr float MinimumTriangleDeterminant = 1.0e-8f;
-bool IntersectTriangle(const Triangle &triangle, uint32_t primitiveIndex, const Ray &ray, SurfaceHit &hit)
+bool IntersectTriangle(const Scene& scene, const Triangle &triangle, uint32_t primitiveIndex, const Ray &ray, SurfaceHit &hit)
 {
     const Float3 edge1 = triangle.Position1 - triangle.Position0;
     const Float3 edge2 = triangle.Position2 - triangle.Position0;
@@ -47,6 +48,25 @@ bool IntersectTriangle(const Triangle &triangle, uint32_t primitiveIndex, const 
             normal = Normalize(smoothNormal);
     }
     const float barycentric0 = 1.0f - barycentric1 - barycentric2;
+    const Float2 uv{triangle.TexCoord0.X * barycentric0 + triangle.TexCoord1.X * barycentric1 + triangle.TexCoord2.X * barycentric2,
+                    triangle.TexCoord0.Y * barycentric0 + triangle.TexCoord1.Y * barycentric1 + triangle.TexCoord2.Y * barycentric2};
+    if (triangle.MaterialIndex < scene.Materials.size())
+    {
+        const Material& material = scene.Materials[triangle.MaterialIndex];
+        if (!AcceptSurfaceOpacity(scene, material, uv, ray, distance))
+        {
+            return false;
+        }
+        const Float2 uv1{triangle.TexCoord1.X - triangle.TexCoord0.X, triangle.TexCoord1.Y - triangle.TexCoord0.Y};
+        const Float2 uv2{triangle.TexCoord2.X - triangle.TexCoord0.X, triangle.TexCoord2.Y - triangle.TexCoord0.Y};
+        const float uvDeterminant = uv1.X * uv2.Y - uv1.Y * uv2.X;
+        if (std::abs(uvDeterminant) > 1.0e-20f)
+        {
+            normal = TextureNormal(scene, material, uv, normal,
+                (edge1 * uv2.Y - edge2 * uv1.Y) / uvDeterminant,
+                (edge2 * uv1.X - edge1 * uv2.X) / uvDeterminant);
+        }
+    }
     if (Dot(normal, ray.Direction) > 0.0f)
         normal = -normal;
     hit.Distance = distance;
@@ -56,10 +76,7 @@ bool IntersectTriangle(const Triangle &triangle, uint32_t primitiveIndex, const 
     hit.FrontFace = Dot(geometricNormal, direction) < 0.0f;
     hit.Color =
         triangle.Color0 * barycentric0 + triangle.Color1 * barycentric1 + triangle.Color2 * barycentric2;
-    hit.TexCoord = {triangle.TexCoord0.X * barycentric0 + triangle.TexCoord1.X * barycentric1 +
-                        triangle.TexCoord2.X * barycentric2,
-                    triangle.TexCoord0.Y * barycentric0 + triangle.TexCoord1.Y * barycentric1 +
-                        triangle.TexCoord2.Y * barycentric2};
+    hit.TexCoord = uv;
     hit.MaterialIndex = triangle.MaterialIndex;
     hit.SourceTriangle = &triangle;
     hit.Barycentric = {barycentric1, barycentric2};

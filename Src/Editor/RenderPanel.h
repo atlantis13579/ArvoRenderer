@@ -4,10 +4,13 @@
 #include "Distributed/LocalWorkers.h"
 #include "Editor/Editor.hpp"
 #include <atomic>
+#include <functional>
 #include <future>
 
 namespace Arvo::Editor
 {
+void DrawPreviewFrameRate(const EditorCore& editor, const Rect& viewport, int clientHeight);
+
 class RenderPanel
 {
 public:
@@ -17,6 +20,7 @@ public:
     void Cancel();
     void Start(EditorCore& editor);
     void StartLocalWorkers();
+    void SetModelFilePicker(std::function<std::string()> picker);
     void StopLocalWorkers();
     void SetAdaptiveSampling(RayTracing::AdaptiveOptions options, std::uint32_t previewLimit);
     void SetAcceleration(RayTracing::AccelerationType type);
@@ -28,6 +32,7 @@ public:
 private:
     void PollPreparation();
     void DrawMaterials(EditorCore& editor);
+    void DrawEnvironment(EditorCore& editor);
     void DrawCamera(EditorCore& editor);
     void DrawObjectMotion(EditorCore& editor);
     struct PreparedRender
@@ -43,6 +48,7 @@ private:
     std::vector<std::string> Servers_{"http://127.0.0.1:7831", "http://127.0.0.1:7832"};
     std::string Token_;
     std::string OutputDirectory_;
+    int OutputFormat_ = 0;
     std::string Error_;
     int Scroll_ = 0;
     int Backend_ = 0;
@@ -54,6 +60,13 @@ private:
     int Acceleration_ = 0;
     int BvhPolicy_ = 0;
     int Geometry_ = 0;
+    std::function<std::string()> ModelFilePicker_;
+    bool EnvironmentOpen_ = false;
+    std::string EnvironmentPath_;
+    float EnvironmentIntensity_ = 1;
+    float EnvironmentRotation_ = 0;
+    DemoId EnvironmentDemo_ = DemoId::CornellBox;
+    std::string EnvironmentModelPath_;
     bool MaterialsOpen_ = false;
     bool CameraOpen_ = false;
     bool ObjectMotionOpen_ = false;

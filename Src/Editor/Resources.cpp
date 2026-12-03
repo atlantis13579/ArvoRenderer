@@ -1,4 +1,7 @@
 #include "Editor/Resources.hpp"
+#include "Editor/HdrImage.hpp"
+#include "Editor/Displacement.hpp"
+#include "Renderer/EnvironmentData.h"
 
 #include <algorithm>
 #include <cctype>
@@ -30,25 +33,25 @@ namespace
 
 [[nodiscard]] std::string_view Trim(std::string_view value) noexcept
 {
-    const auto first = value.find_first_not_of(" \t\r\n");
+    const std::string_view::size_type first = value.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos)
     {
         return {};
     }
-    const auto last = value.find_last_not_of(" \t\r\n");
+    const std::string_view::size_type last = value.find_last_not_of(" \t\r\n");
     return value.substr(first, last - first + 1);
 }
 
 [[nodiscard]] std::string_view StripComment(std::string_view value) noexcept
 {
-    const auto comment = value.find('#');
+    const std::string_view::size_type comment = value.find('#');
     return Trim(value.substr(0, comment));
 }
 
 [[nodiscard]] std::pair<std::string_view, std::string_view> SplitCommand(std::string_view line) noexcept
 {
     line = StripComment(line);
-    const auto separator = line.find_first_of(" \t");
+    const std::string_view::size_type separator = line.find_first_of(" \t");
     if (separator == std::string_view::npos)
     {
         return {line, {}};
@@ -73,7 +76,7 @@ namespace
     int result = 0;
     const char* begin = value.data();
     const char* end = begin + value.size();
-    const auto parsed = std::from_chars(begin, end, result);
+    const std::from_chars_result parsed = std::from_chars(begin, end, result);
     if (parsed.ec != std::errc() || parsed.ptr != end)
     {
         throw ResourceParseError(line, "Invalid integer value: " + std::string(value));
@@ -86,13 +89,13 @@ namespace
     std::vector<std::string_view> words;
     while (!value.empty())
     {
-        const auto first = value.find_first_not_of(" \t");
+        const std::string_view::size_type first = value.find_first_not_of(" \t");
         if (first == std::string_view::npos)
         {
             break;
         }
         value.remove_prefix(first);
-        const auto end = value.find_first_of(" \t");
+        const std::string_view::size_type end = value.find_first_of(" \t");
         words.push_back(value.substr(0, end));
         if (end == std::string_view::npos)
         {
@@ -105,7 +108,7 @@ namespace
 
 [[nodiscard]] Float3 ParseFloat3(std::string_view arguments, std::size_t line)
 {
-    const auto words = Words(arguments);
+    const std::vector<std::string_view> words = Words(arguments);
     if (words.size() < 3)
     {
         throw ResourceParseError(line, "Expected three floating-point components");
@@ -115,7 +118,7 @@ namespace
 
 [[nodiscard]] Float2 ParseFloat2(std::string_view arguments, std::size_t line)
 {
-    const auto words = Words(arguments);
+    const std::vector<std::string_view> words = Words(arguments);
     if (words.size() < 2)
     {
         throw ResourceParseError(line, "Expected two floating-point components");
@@ -125,7 +128,7 @@ namespace
 
 [[nodiscard]] float ParseScalar(std::string_view arguments, std::size_t line)
 {
-    const auto words = Words(arguments);
+    const std::vector<std::string_view> words = Words(arguments);
     if (words.empty())
     {
         throw ResourceParseError(line, "Expected a floating-point value");
@@ -195,8 +198,8 @@ struct FaceCorner
     std::size_t line)
 {
     FaceCorner result;
-    const auto firstSlash = value.find('/');
-    const auto secondSlash = firstSlash == std::string_view::npos
+    const std::string_view::size_type firstSlash = value.find('/');
+    const size_t secondSlash = firstSlash == std::string_view::npos
                                  ? std::string_view::npos
                                  : value.find('/', firstSlash + 1);
 
@@ -277,7 +280,7 @@ void AppendTriangle(
 
 [[nodiscard]] std::string LastWord(std::string_view arguments)
 {
-    const auto words = Words(arguments);
+    const std::vector<std::string_view> words = Words(arguments);
     return words.empty() ? std::string() : std::string(words.back());
 }
 
@@ -354,7 +357,7 @@ void AppendTriangle(
         throw std::runtime_error("TGA pixel data is truncated: " + path.string());
     }
 
-    auto result = std::make_shared<ImageAsset>();
+    std::shared_ptr<ImageAsset> result = std::make_shared<ImageAsset>();
     result->Width = width;
     result->Height = height;
     result->PixelsRGBA8.resize(pixelCount * 4U);
@@ -410,8 +413,10 @@ void AppendTriangle(
             WICDecodeMetadataCacheOnLoad,
             decoder.GetAddressOf());
     }
-    if (SUCCEEDED(result)) result = decoder->GetFrame(0, frame.GetAddressOf());
-    if (SUCCEEDED(result)) result = factory->CreateFormatConverter(converter.GetAddressOf());
+    if (SUCCEEDED(result))
+        result = decoder->GetFrame(0, frame.GetAddressOf());
+    if (SUCCEEDED(result))
+        result = factory->CreateFormatConverter(converter.GetAddressOf());
     if (SUCCEEDED(result))
     {
         result = converter->Initialize(
@@ -425,8 +430,9 @@ void AppendTriangle(
 
     UINT width = 0;
     UINT height = 0;
-    if (SUCCEEDED(result)) result = converter->GetSize(&width, &height);
-    auto image = std::make_shared<ImageAsset>();
+    if (SUCCEEDED(result))
+        result = converter->GetSize(&width, &height);
+    std::shared_ptr<ImageAsset> image = std::make_shared<ImageAsset>();
     const std::uint64_t byteCount =
         static_cast<std::uint64_t>(width) * height * 4U;
     if (SUCCEEDED(result) && width > 0 && height > 0 &&
@@ -452,7 +458,8 @@ void AppendTriangle(
     frame.Reset();
     decoder.Reset();
     factory.Reset();
-    if (uninitialize) CoUninitialize();
+    if (uninitialize)
+        CoUninitialize();
     if (FAILED(result) || !image->IsValid())
     {
         throw std::runtime_error("Failed to decode image resource: " + path.string());
@@ -477,15 +484,18 @@ void AppendTriangle(
     CGImageRef sourceImage = source
         ? CGImageSourceCreateImageAtIndex(source, 0, nullptr)
         : nullptr;
-    if (pathString) CFRelease(pathString);
-    if (url) CFRelease(url);
-    if (source) CFRelease(source);
+    if (pathString)
+        CFRelease(pathString);
+    if (url)
+        CFRelease(url);
+    if (source)
+        CFRelease(source);
     if (!sourceImage)
     {
         throw std::runtime_error("Failed to decode image resource: " + path.string());
     }
 
-    auto image = std::make_shared<ImageAsset>();
+    std::shared_ptr<ImageAsset> image = std::make_shared<ImageAsset>();
     image->Width = static_cast<std::uint32_t>(CGImageGetWidth(sourceImage));
     image->Height = static_cast<std::uint32_t>(CGImageGetHeight(sourceImage));
     image->PixelsRGBA8.resize(
@@ -508,8 +518,10 @@ void AppendTriangle(
             CGRectMake(0.0, 0.0, image->Width, image->Height),
             sourceImage);
     }
-    if (context) CGContextRelease(context);
-    if (colorSpace) CGColorSpaceRelease(colorSpace);
+    if (context)
+        CGContextRelease(context);
+    if (colorSpace)
+        CGColorSpaceRelease(colorSpace);
     CGImageRelease(sourceImage);
     if (!context || !image->IsValid())
     {
@@ -543,7 +555,9 @@ ObjDocument ResourceParser::ParseObj(std::string_view source)
     while (std::getline(stream, ownedLine))
     {
         ++lineNumber;
-        const auto [command, arguments] = SplitCommand(ownedLine);
+        const std::pair<std::string_view, std::string_view> split = SplitCommand(ownedLine);
+        const std::string_view command = split.first;
+        const std::string_view arguments = split.second;
         if (command.empty())
         {
             continue;
@@ -587,7 +601,7 @@ ObjDocument ResourceParser::ParseObj(std::string_view source)
         }
         else if (command == "f")
         {
-            const auto faceWords = Words(arguments);
+            const std::vector<std::string_view> faceWords = Words(arguments);
             if (faceWords.size() < 3)
             {
                 throw ResourceParseError(lineNumber, "A face must contain at least three corners");
@@ -638,13 +652,16 @@ std::vector<Material> ResourceParser::ParseMtl(std::string_view source)
 {
     std::vector<Material> materials;
     Material* current = nullptr;
+    bool authoredEmission = false;
     std::istringstream stream{std::string(source)};
     std::string ownedLine;
     std::size_t lineNumber = 0;
     while (std::getline(stream, ownedLine))
     {
         ++lineNumber;
-        const auto [command, arguments] = SplitCommand(ownedLine);
+        const std::pair<std::string_view, std::string_view> split = SplitCommand(ownedLine);
+        const std::string_view command = split.first;
+        const std::string_view arguments = split.second;
         if (command.empty())
         {
             continue;
@@ -657,6 +674,7 @@ std::vector<Material> ResourceParser::ParseMtl(std::string_view source)
             }
             materials.push_back({});
             current = &materials.back();
+            authoredEmission = false;
             current->Name = std::string(arguments);
             continue;
         }
@@ -680,6 +698,7 @@ std::vector<Material> ResourceParser::ParseMtl(std::string_view source)
         else if (command == "Ke")
         {
             current->Emissive = ToColor(ParseFloat3(arguments, lineNumber));
+            authoredEmission = true;
         }
         else if (command == "Ns")
         {
@@ -703,6 +722,42 @@ std::vector<Material> ResourceParser::ParseMtl(std::string_view source)
                  command == "norm" || command == "map_Disp")
         {
             current->NormalTexture = LastWord(arguments);
+        }
+        else if (command == "disp")
+        {
+            const std::vector<std::string_view> words = Words(arguments);
+            if (words.empty())
+            {
+                throw ResourceParseError(lineNumber, "Displacement requires a texture path");
+            }
+            for (std::size_t index = 0; index < words.size(); ++index)
+            {
+                if (words[index] == "-bm")
+                {
+                    if (index + 2 >= words.size())
+                    {
+                        throw ResourceParseError(lineNumber, "Displacement -bm requires scale and texture path");
+                    }
+                    current->DisplacementScale = ParseFloat(words[++index], lineNumber);
+                }
+            }
+            current->DisplacementTexture = std::string(words.back());
+            if (std::abs(current->DisplacementScale) > 1)
+            {
+                throw ResourceParseError(lineNumber, "Displacement scale must be in [-1,1]");
+            }
+        }
+        else if (command == "map_Ke")
+        {
+            current->EmissionTexture = LastWord(arguments);
+            if (!authoredEmission)
+            {
+                current->Emissive = Color{1, 1, 1, 1};
+            }
+        }
+        else if (command == "map_Pr")
+        {
+            current->RoughnessTexture = LastWord(arguments);
         }
         else if (command == "map_d")
         {
@@ -738,6 +793,34 @@ std::string FileResourceLoader::ReadTextFile(const std::filesystem::path& path)
     return result;
 }
 
+RayTracing::EnvironmentLight FileResourceLoader::LoadEnvironment(
+    const std::filesystem::path& path, float intensity, float rotationRadians)
+{
+    const std::shared_ptr<const ImageAsset> image = LoadImage(path);
+    if (!image)
+    {
+        throw std::runtime_error("Cannot load environment image: " + path.string());
+    }
+    RayTracing::EnvironmentLight light;
+    light.Intensity = intensity;
+    light.RotationRadians = rotationRadians;
+    light.Image.Width = image->Width;
+    light.Image.Height = image->Height;
+    if (!image->PixelsRGBA32F.empty())
+    {
+        light.Image.PixelsRGBA32F = std::shared_ptr<const std::vector<float>>(image, &image->PixelsRGBA32F);
+    }
+    else
+    {
+        light.Image.PixelsRGBA8 = std::shared_ptr<const std::vector<uint8_t>>(image, &image->PixelsRGBA8);
+    }
+    if (!light.Image.IsValid())
+    {
+        throw std::runtime_error("Incomplete environment image");
+    }
+    return RayTracing::PrepareEnvironmentDistribution(light).Light;
+}
+
 std::shared_ptr<const ImageAsset> FileResourceLoader::LoadImage(
     const std::filesystem::path& path)
 {
@@ -750,6 +833,10 @@ std::shared_ptr<const ImageAsset> FileResourceLoader::LoadImage(
     if (extension == ".tga")
     {
         return LoadTga(path);
+    }
+    if (extension == ".hdr" || extension == ".rgbe" || extension == ".pic" || extension == ".pfm")
+    {
+        return LoadFloatingPointImage(path);
     }
 #if defined(_WIN32)
     return LoadWindowsImage(path);
@@ -769,33 +856,45 @@ LoadedModel FileResourceLoader::LoadObj(const std::filesystem::path& path)
     std::unordered_map<std::string, std::shared_ptr<const ImageAsset>> imageCache;
     for (const std::string& library : model.Geometry.MaterialLibraries)
     {
-        const auto libraryPath = path.parent_path() / std::filesystem::path(library);
+        const std::filesystem::path libraryPath = path.parent_path() / std::filesystem::path(library);
         std::vector<Material> loadedMaterials = ResourceParser::ParseMtl(ReadTextFile(libraryPath));
         for (Material& material : loadedMaterials)
         {
-            const auto resolveTexture = [&libraryPath, &imageCache](
-                std::string& textureName,
-                std::shared_ptr<const ImageAsset>& image,
-                bool decode)
+            struct ResolveTextureCallable
             {
-                if (textureName.empty()) return;
-                const std::filesystem::path resolved =
-                    (libraryPath.parent_path() / std::filesystem::path(textureName))
-                        .lexically_normal();
-                textureName = resolved.string();
-                if (!decode) return;
-                const auto found = imageCache.find(textureName);
-                if (found != imageCache.end())
+                const std::filesystem::path& libraryPath;
+                std::unordered_map<std::string, std::shared_ptr<const ImageAsset>>& imageCache;
+
+                void operator()(
+                    std::string& textureName,
+                    std::shared_ptr<const ImageAsset>& image,
+                    bool decode) const
                 {
-                    image = found->second;
-                    return;
+                    if (textureName.empty())
+                        return;
+                    const std::filesystem::path resolved =
+                        (libraryPath.parent_path() / std::filesystem::path(textureName))
+                            .lexically_normal();
+                    textureName = resolved.string();
+                    if (!decode)
+                        return;
+                    const auto found = imageCache.find(textureName);
+                    if (found != imageCache.end())
+                    {
+                        image = found->second;
+                        return;
+                    }
+                    image = FileResourceLoader::LoadImage(resolved);
+                    imageCache.emplace(textureName, image);
                 }
-                image = FileResourceLoader::LoadImage(resolved);
-                imageCache.emplace(textureName, image);
             };
+            const ResolveTextureCallable resolveTexture{libraryPath, imageCache};
             resolveTexture(material.DiffuseTexture, material.DiffuseImage, true);
             resolveTexture(material.OpacityTexture, material.OpacityImage, true);
+            resolveTexture(material.RoughnessTexture, material.RoughnessImage, true);
+            resolveTexture(material.EmissionTexture, material.EmissionImage, true);
             resolveTexture(material.NormalTexture, material.NormalImage, true);
+            resolveTexture(material.DisplacementTexture, material.DisplacementImage, true);
 
             const auto existing = materialIndices.find(material.Name);
             if (existing == materialIndices.end())
@@ -809,7 +908,24 @@ LoadedModel FileResourceLoader::LoadObj(const std::filesystem::path& path)
             }
         }
     }
+    ApplyHeightDisplacement(model);
     return model;
+}
+
+LoadedModel FileResourceLoader::LoadModel(const std::filesystem::path& path)
+{
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    if (extension == ".obj")
+    {
+        return LoadObj(path);
+    }
+    if (extension == ".ply")
+    {
+        return LoadPly(path);
+    }
+    throw std::runtime_error("Unsupported mesh format: " + path.string());
 }
 
 } // namespace Arvo::Editor

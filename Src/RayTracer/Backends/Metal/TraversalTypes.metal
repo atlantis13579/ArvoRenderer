@@ -28,6 +28,13 @@ struct InstanceNode
     packed_uint3 Maximum;
     uint Count;
 };
+struct SurfaceTextureView
+{
+    device const PackedMaterial* Materials;
+    device const PackedTextureDescriptor* Textures;
+    device const uint* TextureTexels;
+    uint MaterialCount, TextureCount;
+};
 struct ObjectGeometry
 {
     device const PackedAccelerationNode *Nodes;
@@ -37,6 +44,7 @@ struct ObjectGeometry
     uint NodeCount, TriangleCount, Acceleration;
     // Per-path observation time, independent of the affine ray parameter.
     float SceneTime;
+    SurfaceTextureView Surface;
 };
 struct SceneGeometryBuffers
 {

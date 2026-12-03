@@ -15,4 +15,14 @@ bool ValidateCameraLens(const CameraLens& lens, std::string& error)
     }
     return true;
 }
+
+bool ValidateCameraPixelAspect(float pixelAspect, std::string& error)
+{
+    if (!std::isfinite(pixelAspect) || pixelAspect < 0.1f || pixelAspect > 10.0f)
+    {
+        error = "Camera pixel aspect ratio must be in [0.1,10].";
+        return false;
+    }
+    return true;
+}
 } // namespace Arvo::RayTracing

@@ -34,7 +34,7 @@ cbuffer TemporalControls : register(b0)
     float3 Eye;
     float Fov;
     float3 Target;
-    float ReservedTarget;
+    float PixelAspectRatio;
     float3 Up;
     float ReservedUp;
 };
@@ -108,7 +108,7 @@ uint TemporalDisplay(float3 color)
     if (HasHistory && projectedDepth > 0 && isfinite(projectedDepth))
     {
         float halfHeight = tan(Fov * Pi / (2 * HalfTurnDegrees));
-        float halfWidth = halfHeight * float(Width) / float(Height);
+        float halfWidth = halfHeight * float(Width) / float(Height) * PixelAspectRatio;
         float projectedX = (dot(offset, right) / projectedDepth / halfWidth + 1) * Width / 2 - PixelCenter;
         float projectedY =
             (1 - dot(offset, vertical) / projectedDepth / halfHeight) * Height / 2 - PixelCenter;

@@ -59,10 +59,11 @@ namespace Arvo::RayTracing::MetalKd
                 root.Upper.fill(std::numeric_limits<float>::lowest());
                 for (std::size_t index = 0; index < Source_.size(); ++index)
                 {
-                    if (Check(index)) return Abort(error);
+                    if (Check(index))
+                        return Abort(error);
                     for (std::uint32_t axis = 0; axis < LeafAxis; ++axis)
                     {
-                        const auto& bound = Source_[index];
+                        const Arvo::RayTracing::MetalKd::PrimitiveBounds& bound = Source_[index];
                         if (!std::isfinite(bound.Lower[axis]) || !std::isfinite(bound.Upper[axis]))
                         {
                             error = "Metal kd-tree encountered a non-finite primitive bound.";
@@ -74,7 +75,8 @@ namespace Arvo::RayTracing::MetalKd
                 }
                 std::vector<std::uint32_t> members(Source_.size());
                 std::iota(members.begin(), members.end(), 0u);
-                if (!Emit(root, members, 0)) return Abort(error);
+                if (!Emit(root, members, 0))
+                    return Abort(error);
                 return true;
             }
 
@@ -94,7 +96,8 @@ namespace Arvo::RayTracing::MetalKd
             {
                 PlaneChoice choice;
                 const double area = Surface(cell);
-                if (!(area > 0.0)) return choice;
+                if (!(area > 0.0))
+                    return choice;
                 double winningCost = static_cast<double>(members.size());
                 for (std::uint32_t axis = 0; axis < LeafAxis; ++axis)
                 {
@@ -108,8 +111,9 @@ namespace Arvo::RayTracing::MetalKd
                     std::array<std::size_t, CandidateCount + 1> lowerStarts{}, upperEnds{};
                     for (std::size_t member = 0; member < members.size(); ++member)
                     {
-                        if (Check(member)) return {};
-                        const auto& primitive = Source_[members[member]];
+                        if (Check(member))
+                            return {};
+                        const Arvo::RayTracing::MetalKd::PrimitiveBounds& primitive = Source_[members[member]];
                         const auto firstLower = std::lower_bound(planes.begin(), planes.end(), primitive.Lower[axis]);
                         const auto afterUpper = std::upper_bound(planes.begin(), planes.end(), primitive.Upper[axis]);
                         ++lowerStarts[static_cast<std::size_t>(firstLower - planes.begin())];
@@ -121,10 +125,13 @@ namespace Arvo::RayTracing::MetalKd
                         lowerCount += lowerStarts[candidate];
                         upperCount -= upperEnds[candidate];
                         const float plane = planes[candidate];
-                        if (!(cell.Lower[axis] < plane && plane < cell.Upper[axis])) continue;
-                        if (lowerCount == members.size() && upperCount == members.size()) continue;
-                        const auto addedReferences = lowerCount + upperCount - members.size();
-                        if (addedReferences > ReferenceBudget_ - PlannedReferences_) continue;
+                        if (!(cell.Lower[axis] < plane && plane < cell.Upper[axis]))
+                            continue;
+                        if (lowerCount == members.size() && upperCount == members.size())
+                            continue;
+                        const std::size_t addedReferences = lowerCount + upperCount - members.size();
+                        if (addedReferences > ReferenceBudget_ - PlannedReferences_)
+                            continue;
                         SpatialNode lowerCell = cell, upperCell = cell;
                         lowerCell.Upper[axis] = plane;
                         upperCell.Lower[axis] = plane;
@@ -142,20 +149,23 @@ namespace Arvo::RayTracing::MetalKd
 
             bool Emit(SpatialNode cell, const std::vector<std::uint32_t>& members, std::uint32_t depth)
             {
-                if (Check()) return false;
+                if (Check())
+                    return false;
                 const std::size_t destination = Nodes_.size();
                 Nodes_.push_back(cell);
                 PlaneChoice choice;
                 if (members.size() > LeafTarget && depth < DepthLimit && PlannedNodes_ + 2 <= NodeBudget_)
                     choice = FindPlane(cell, members);
-                if (Check()) return false;
+                if (Check())
+                    return false;
                 if (choice.Axis == LeafAxis)
                 {
                     Nodes_[destination].ReferenceBegin = static_cast<std::uint32_t>(References_.size());
                     Nodes_[destination].ReferenceCount = static_cast<std::uint32_t>(members.size());
                     for (std::size_t index = 0; index < members.size(); ++index)
                     {
-                        if (Check(index)) return false;
+                        if (Check(index))
+                            return false;
                         References_.push_back(Source_[members[index]].EncodedIndex);
                     }
                     return true;
@@ -167,17 +177,21 @@ namespace Arvo::RayTracing::MetalKd
                 upperMembers.reserve(choice.UpperCount);
                 for (std::size_t index = 0; index < members.size(); ++index)
                 {
-                    if (Check(index)) return false;
+                    if (Check(index))
+                        return false;
                     const std::uint32_t member = members[index];
-                    if (Source_[member].Lower[choice.Axis] <= choice.Position) lowerMembers.push_back(member);
-                    if (Source_[member].Upper[choice.Axis] >= choice.Position) upperMembers.push_back(member);
+                    if (Source_[member].Lower[choice.Axis] <= choice.Position)
+                        lowerMembers.push_back(member);
+                    if (Source_[member].Upper[choice.Axis] >= choice.Position)
+                        upperMembers.push_back(member);
                 }
                 Nodes_[destination].Axis = choice.Axis;
                 Nodes_[destination].Plane = choice.Position;
                 SpatialNode lowerCell = cell, upperCell = cell;
                 lowerCell.Upper[choice.Axis] = choice.Position;
                 upperCell.Lower[choice.Axis] = choice.Position;
-                if (!Emit(lowerCell, lowerMembers, depth + 1)) return false;
+                if (!Emit(lowerCell, lowerMembers, depth + 1))
+                    return false;
                 Nodes_[destination].UpperChild = static_cast<std::uint32_t>(Nodes_.size());
                 return Emit(upperCell, upperMembers, depth + 1);
             }
@@ -199,9 +213,11 @@ namespace Arvo::RayTracing::MetalKd
     {
         nodes.clear();
         references.clear();
-        if (primitives.empty()) return true;
+        if (primitives.empty())
+            return true;
         Construction construction(primitives, cancelled, nodes, references);
-        if (construction.Execute(error)) return true;
+        if (construction.Execute(error))
+            return true;
         nodes.clear();
         references.clear();
         return false;

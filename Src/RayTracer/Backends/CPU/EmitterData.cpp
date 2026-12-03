@@ -47,6 +47,7 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
 {
     const EmissionCatalog catalog = BuildEmissionCatalog(scene);
     PreparedEmissionScene prepared{catalog.Center, catalog.Radius, {}};
+    prepared.Environment = std::make_shared<const EnvironmentDistribution>(PrepareEnvironmentDistribution(scene.Environment));
     prepared.Sources.reserve(catalog.Sources.size());
     for (const EmitterReference& reference : catalog.Sources)
     {
@@ -58,21 +59,21 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
         switch (reference.Kind)
         {
         case EmitterKind::Directional: {
-            const auto& light = scene.DirectionalLights[reference.Index];
+            const Arvo::RayTracing::DirectionalLight& light = scene.DirectionalLights[reference.Index];
             emitter.Direction = Unit(light.DirectionToLight);
             emitter.Strength = Strength(light.Color, light.Intensity);
             emitter.Flags = light.CastShadows ? EmitterCastsShadows : 0;
             break;
         }
         case EmitterKind::Point: {
-            const auto& light = scene.PointLights[reference.Index];
+            const Arvo::RayTracing::PointLight& light = scene.PointLights[reference.Index];
             emitter.Origin = light.Position;
             emitter.Strength = Strength(light.Color, light.Intensity);
             emitter.Flags = light.CastShadows ? EmitterCastsShadows : 0;
             break;
         }
         case EmitterKind::Rectangle: {
-            const auto& light = scene.RectAreaLights[reference.Index];
+            const Arvo::RayTracing::RectAreaLight& light = scene.RectAreaLights[reference.Index];
             emitter.Origin = light.Position;
             emitter.Direction = Unit(light.Direction);
             emitter.Strength = Strength(light.Color, light.Intensity);
@@ -92,15 +93,18 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
             const Matrix* matrix = &Identity;
             if (reference.Instance != InvalidEmitterIndex)
             {
-                const auto& instance = scene.Instances[reference.Instance];
+                const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[reference.Instance];
                 geometry = scene.Geometries[instance.GeometryIndex].get();
                 matrix = &instance.ObjectToWorld;
             }
             uint32_t material;
             if (reference.Kind == EmitterKind::Triangle)
             {
-                const auto& triangle = geometry->Triangles[reference.Index];
+                const Arvo::RayTracing::Triangle& triangle = geometry->Triangles[reference.Index];
                 material = triangle.MaterialIndex;
+                emitter.TexCoord0 = triangle.TexCoord0;
+                emitter.TexCoord1 = triangle.TexCoord1;
+                emitter.TexCoord2 = triangle.TexCoord2;
                 emitter.Origin = Transform(
                     *matrix, {triangle.Position0.X, triangle.Position0.Y, triangle.Position0.Z}, true);
                 emitter.AxisX = Transform(*matrix,
@@ -116,7 +120,7 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
             }
             else
             {
-                const auto& sphere = geometry->Spheres[reference.Index];
+                const Arvo::RayTracing::Sphere& sphere = geometry->Spheres[reference.Index];
                 material = sphere.MaterialIndex;
                 emitter.Origin =
                     Transform(*matrix, {sphere.Center.X, sphere.Center.Y, sphere.Center.Z}, true);
@@ -124,6 +128,7 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
                 emitter.AxisY = Transform(*matrix, {0, sphere.Radius, 0}, false);
                 emitter.AxisZ = Transform(*matrix, {0, 0, sphere.Radius}, false);
             }
+            emitter.MaterialIndex = material;
             emitter.Strength = scene.Materials[material].Emission;
             emitter.Flags = EmitterCastsShadows | EmitterTwoSided;
             break;
@@ -131,6 +136,7 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
         }
         prepared.Sources.push_back(emitter);
     }
+    PrepareEmitterDistribution(scene, prepared);
     return prepared;
 }
 } // namespace Arvo::RayTracing::Cpu

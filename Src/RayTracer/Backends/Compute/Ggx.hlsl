@@ -11,7 +11,8 @@ float GgxProjectedLength(float3 direction, float2 alpha)
 }
 float GgxDistribution(float3 normal, float2 alpha)
 {
-    if (normal.z <= 0.0f) return 0.0f;
+    if (normal.z <= 0.0f)
+        return 0.0f;
     float3 scaled = float3(normal.xy / alpha, normal.z);
     float quadratic = dot(scaled, scaled);
     return 1.0f / (MicrofacetPi * alpha.x * alpha.y * quadratic * quadratic);
@@ -24,12 +25,14 @@ float GgxMasking(float3 direction, float2 alpha)
 float GgxMaskingShadowing(float3 view, float3 light, float2 alpha)
 {
     float v = abs(view.z), l = abs(light.z);
-    if (v == 0.0f || l == 0.0f) return 0.0f;
+    if (v == 0.0f || l == 0.0f)
+        return 0.0f;
     return 2.0f * v * l / (l * GgxProjectedLength(view, alpha) + v * GgxProjectedLength(light, alpha));
 }
 float GgxVisibleNormalPdf(float3 view, float3 normal, float2 alpha)
 {
-    if (view.z <= 0.0f) return 0.0f;
+    if (view.z <= 0.0f)
+        return 0.0f;
     return GgxDistribution(normal, alpha) * max(0.0f, dot(view, normal)) * 2.0f /
         (view.z + GgxProjectedLength(view, alpha));
 }
@@ -50,13 +53,15 @@ float3 SampleGgxVisibleNormal(float3 view, float2 alpha, float2 variates)
 }
 float GgxReflectionPdf(float3 view, float3 light, float2 alpha)
 {
-    if (view.z <= 0.0f || light.z <= 0.0f) return 0.0f;
+    if (view.z <= 0.0f || light.z <= 0.0f)
+        return 0.0f;
     float3 normal = normalize(view + light);
     return GgxDistribution(normal, alpha) / (2.0f * (view.z + GgxProjectedLength(view, alpha)));
 }
 float GgxReflectionFactor(float3 view, float3 light, float2 alpha)
 {
-    if (view.z <= 0.0f || light.z <= 0.0f) return 0.0f;
+    if (view.z <= 0.0f || light.z <= 0.0f)
+        return 0.0f;
     return GgxDistribution(normalize(view + light), alpha) / (2.0f *
         (light.z * GgxProjectedLength(view, alpha) + view.z * GgxProjectedLength(light, alpha)));
 }

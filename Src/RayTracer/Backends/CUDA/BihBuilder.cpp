@@ -98,14 +98,16 @@ namespace Arvo::RayTracing::CudaBih
 
             bool Emit(std::uint32_t begin, std::uint32_t end, std::uint32_t depth)
             {
-                if (Stop()) return false;
+                if (Stop())
+                    return false;
                 Bounds box;
                 std::array<double, 3> minimumCenter, maximumCenter;
                 minimumCenter.fill(std::numeric_limits<double>::max());
                 maximumCenter.fill(std::numeric_limits<double>::lowest());
                 for (std::uint32_t offset = begin; offset < end; ++offset)
                 {
-                    if (Stop(offset)) return false;
+                    if (Stop(offset))
+                        return false;
                     const Primitive& primitive = Primitives[Indices[offset]];
                     box.Include(primitive);
                     for (std::uint32_t axis = 0; axis < LeafAxis; ++axis)
@@ -115,7 +117,7 @@ namespace Arvo::RayTracing::CudaBih
                         maximumCenter[axis] = std::max(maximumCenter[axis], center);
                     }
                 }
-                const auto destination = static_cast<std::uint32_t>(Nodes.size());
+                const std::uint32_t destination = static_cast<std::uint32_t>(Nodes.size());
                 Node node;
                 node.Minimum = box.Minimum;
                 node.Maximum = box.Maximum;
@@ -128,12 +130,14 @@ namespace Arvo::RayTracing::CudaBih
                 {
                     for (std::uint32_t axis = 0; axis < LeafAxis; ++axis)
                     {
-                        if (!(maximumCenter[axis] > minimumCenter[axis])) continue;
+                        if (!(maximumCenter[axis] > minimumCenter[axis]))
+                            continue;
                         std::array<Bin, BinCount> bins;
                         for (std::uint32_t offset = begin; offset < end; ++offset)
                         {
-                            if (Stop(offset)) return false;
-                            const auto& primitive = Primitives[Indices[offset]];
+                            if (Stop(offset))
+                                return false;
+                            const Arvo::RayTracing::CudaBih::Primitive& primitive = Primitives[Indices[offset]];
                             Bin& bin = bins[BinIndex(Center(primitive, axis), minimumCenter[axis], maximumCenter[axis])];
                             ++bin.Count;
                             bin.Box.Include(primitive);
@@ -144,7 +148,8 @@ namespace Arvo::RayTracing::CudaBih
                         std::uint32_t accumulated = 0;
                         for (std::uint32_t index = BinCount; index-- > 0;)
                         {
-                            if (bins[index].Count != 0) right.Include(bins[index].Box);
+                            if (bins[index].Count != 0)
+                                right.Include(bins[index].Box);
                             accumulated += bins[index].Count;
                             rightCount[index] = accumulated;
                             rightArea[index] = accumulated == 0 ? 0.0 : right.Area();
@@ -153,9 +158,11 @@ namespace Arvo::RayTracing::CudaBih
                         accumulated = 0;
                         for (std::uint32_t index = 0; index + 1 < BinCount; ++index)
                         {
-                            if (bins[index].Count != 0) left.Include(bins[index].Box);
+                            if (bins[index].Count != 0)
+                                left.Include(bins[index].Box);
                             accumulated += bins[index].Count;
-                            if (accumulated == 0 || rightCount[index + 1] == 0) continue;
+                            if (accumulated == 0 || rightCount[index + 1] == 0)
+                                continue;
                             const double cost = RelativeTraversalCost
                                 + (accumulated * left.Area() + rightCount[index + 1] * rightArea[index + 1]) / area;
                             if (cost < bestCost)
@@ -173,7 +180,8 @@ namespace Arvo::RayTracing::CudaBih
                     Nodes[destination].ReferenceCount = count;
                     for (std::uint32_t offset = begin; offset < end; ++offset)
                     {
-                        if (Stop(offset)) return false;
+                        if (Stop(offset))
+                            return false;
                         References.push_back(Primitives[Indices[offset]].Reference);
                     }
                     return true;
@@ -181,16 +189,19 @@ namespace Arvo::RayTracing::CudaBih
                 std::uint32_t middle = begin;
                 for (std::uint32_t offset = begin; offset < end; ++offset)
                 {
-                    if (Stop(offset)) return false;
-                    const auto& primitive = Primitives[Indices[offset]];
+                    if (Stop(offset))
+                        return false;
+                    const Arvo::RayTracing::CudaBih::Primitive& primitive = Primitives[Indices[offset]];
                     if (BinIndex(Center(primitive, chosenAxis), minimumCenter[chosenAxis], maximumCenter[chosenAxis]) <= chosenBin)
                         std::swap(Indices[middle++], Indices[offset]);
                 }
                 Nodes[destination].Axis = chosenAxis;
-                if (!Emit(begin, middle, depth + 1)) return false;
-                const auto above = static_cast<std::uint32_t>(Nodes.size());
+                if (!Emit(begin, middle, depth + 1))
+                    return false;
+                const std::uint32_t above = static_cast<std::uint32_t>(Nodes.size());
                 Nodes[destination].AboveChild = above;
-                if (!Emit(middle, end, depth + 1)) return false;
+                if (!Emit(middle, end, depth + 1))
+                    return false;
                 Nodes[destination].LeftMaximum = Nodes[destination + 1].Maximum[chosenAxis];
                 Nodes[destination].RightMinimum = Nodes[above].Minimum[chosenAxis];
                 return true;
@@ -210,7 +221,8 @@ namespace Arvo::RayTracing::CudaBih
     {
         nodes.clear();
         references.clear();
-        if (primitives.empty()) return true;
+        if (primitives.empty())
+            return true;
         // A binary object hierarchy has at most 2*N-1 nodes.
         constexpr std::size_t MaximumPrimitives = std::numeric_limits<std::uint32_t>::max() / 2;
         if (primitives.size() > MaximumPrimitives)
@@ -235,7 +247,8 @@ namespace Arvo::RayTracing::CudaBih
                 }
         }
         Construction construction(primitives, nodes, references, cancelled);
-        if (construction.Run()) return true;
+        if (construction.Run())
+            return true;
         nodes.clear();
         references.clear();
         error = "CUDA BIH construction was cancelled.";

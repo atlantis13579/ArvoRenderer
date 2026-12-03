@@ -11,7 +11,7 @@ struct alignas(16) TemporalControls
     unsigned Width, Height, Begin, Count, UseHistory, MaximumAge, Gamma, Reserved;
     float CurrentWeight, DepthAbsolute, DepthRelative, NormalCosine;
     float MinimumWeight, Expansion, ReservedScale[2];
-    float EyeX, EyeY, EyeZ, Fov, TargetX, TargetY, TargetZ, ReservedTarget;
+    float EyeX, EyeY, EyeZ, Fov, TargetX, TargetY, TargetZ, PixelAspectRatio;
     float UpX, UpY, UpZ, ReservedUp;
 };
 struct TemporalColor
@@ -142,7 +142,8 @@ extern "C" __global__ void ArvoTemporalDenoise(const TemporalColor* current, con
     const float z = DotTemporal(relative, forward);
     if (c.UseHistory && z > 0 && isfinite(z))
     {
-        const float halfY = tanf(c.Fov * Pi / (2 * HalfTurn)), halfX = halfY * c.Width / c.Height;
+        const float halfY = tanf(c.Fov * Pi / (2 * HalfTurn));
+        const float halfX = halfY * c.Width / c.Height * c.PixelAspectRatio;
         const float px = (DotTemporal(relative, right) / z / halfX + 1) * c.Width / 2 - Center;
         const float py = (1 - DotTemporal(relative, up) / z / halfY) * c.Height / 2 - Center;
         if (isfinite(px) && isfinite(py) && px > -1 && px < c.Width && py > -1 && py < c.Height)

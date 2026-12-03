@@ -47,15 +47,18 @@ void PackShape(const Scene& scene, const EmitterReference& ref, PackedEmitter& d
     const Matrix* matrix = &UnitTransform;
     if (ref.Instance != InvalidEmitterIndex)
     {
-        const auto& instance = scene.Instances[ref.Instance];
+        const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[ref.Instance];
         geometry = scene.Geometries[instance.GeometryIndex].get();
         matrix = &instance.ObjectToWorld;
     }
     uint32_t material;
     if (ref.Kind == EmitterKind::Triangle)
     {
-        const auto& t = geometry->Triangles[ref.Index];
+        const Arvo::RayTracing::Triangle& t = geometry->Triangles[ref.Index];
         material = t.MaterialIndex;
+        destination.TexCoord0 = t.TexCoord0;
+        destination.TexCoord1 = t.TexCoord1;
+        destination.TexCoord2 = t.TexCoord2;
         destination.Origin = TransformValue(*matrix, {t.Position0.X, t.Position0.Y, t.Position0.Z}, true);
         destination.AxisX =
             TransformValue(*matrix,
@@ -70,23 +73,24 @@ void PackShape(const Scene& scene, const EmitterReference& ref, PackedEmitter& d
     }
     else
     {
-        const auto& s = geometry->Spheres[ref.Index];
+        const Arvo::RayTracing::Sphere& s = geometry->Spheres[ref.Index];
         material = s.MaterialIndex;
         destination.Origin = TransformValue(*matrix, {s.Center.X, s.Center.Y, s.Center.Z}, true);
         destination.AxisX = TransformValue(*matrix, {s.Radius, 0, 0}, false);
         destination.AxisY = TransformValue(*matrix, {0, s.Radius, 0}, false);
         destination.AxisZ = TransformValue(*matrix, {0, 0, s.Radius}, false);
     }
+    destination.MaterialIndex = material;
     destination.Strength = scene.Materials[material].Emission;
     destination.Flags = EmitterCastsShadows | EmitterTwoSided;
 }
 } // namespace
 PreparedEmissionScene PrepareEmitters(const Scene& scene)
 {
-    const auto catalog = BuildCatalog(scene);
+    const Arvo::RayTracing::EmissionCatalog catalog = BuildCatalog(scene);
     PreparedEmissionScene upload{catalog.Center, catalog.Radius, {}};
     upload.Sources.reserve(catalog.Sources.size());
-    for (const auto& ref : catalog.Sources)
+    for (const Arvo::RayTracing::EmitterReference& ref : catalog.Sources)
     {
         PackedEmitter entry;
         entry.Kind = ref.Kind;
@@ -95,21 +99,21 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
         entry.Primitive = ref.Primitive;
         if (ref.Kind == EmitterKind::Directional)
         {
-            const auto& light = scene.DirectionalLights[ref.Index];
+            const Arvo::RayTracing::DirectionalLight& light = scene.DirectionalLights[ref.Index];
             entry.Direction = Unit(light.DirectionToLight);
             entry.Strength = Intensity(light.Color, light.Intensity);
             entry.Flags = light.CastShadows ? EmitterCastsShadows : 0;
         }
         else if (ref.Kind == EmitterKind::Point)
         {
-            const auto& light = scene.PointLights[ref.Index];
+            const Arvo::RayTracing::PointLight& light = scene.PointLights[ref.Index];
             entry.Origin = light.Position;
             entry.Strength = Intensity(light.Color, light.Intensity);
             entry.Flags = light.CastShadows ? EmitterCastsShadows : 0;
         }
         else if (ref.Kind == EmitterKind::Rectangle)
         {
-            const auto& light = scene.RectAreaLights[ref.Index];
+            const Arvo::RayTracing::RectAreaLight& light = scene.RectAreaLights[ref.Index];
             entry.Origin = light.Position;
             entry.Direction = Unit(light.Direction);
             entry.Strength = Intensity(light.Color, light.Intensity);
@@ -127,6 +131,7 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
             PackShape(scene, ref, entry);
         upload.Sources.push_back(entry);
     }
+    PrepareEmitterDistribution(scene, upload);
     return upload;
 }
 } // namespace Arvo::RayTracing::MetalEmission

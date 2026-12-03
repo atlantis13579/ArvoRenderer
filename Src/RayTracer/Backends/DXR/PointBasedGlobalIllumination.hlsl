@@ -36,6 +36,7 @@ static const uint PointBounceScramble = 0x9e3779b9u;
 #include "Select.hlsl"
 #include "FilmMoments.hlsl"
 #include "EmitterData.hlsl"
+#include "EmitterTextures.hlsl"
 struct PointSurface
 {
     float3 Position; uint Material;
@@ -51,13 +52,14 @@ struct PointNode
     double3 Maximum; uint Begin, Count;
 };
 struct PointRadiance { double3 Front, Back; };
-struct PointTexture { uint Offset, Width, Height, Reserved; };
+struct PointTexture { uint OffsetTexels, Width, Height, Format; };
 struct PointCounters { uint2 Primary, Shadow, Reflection; };
 struct PointReceiver { float3 Position, Normal, Geometry; double3 Reflectance; };
 struct PointRay { float3 Origin, Direction; float Minimum, Maximum; };
 StructuredBuffer<MaterialData> Materials : register(t3);
 StructuredBuffer<PointTexture> Textures : register(t5);
 StructuredBuffer<uint> TextureTexels : register(t6);
+#include "SurfaceTextures.hlsl"
 StructuredBuffer<PackedEmitter> Emitters : register(t13);
 StructuredBuffer<PointSurface> PointSurfaces : register(t14);
 StructuredBuffer<PointNode> PointHierarchy : register(t15);
@@ -114,7 +116,8 @@ bool PointWorkValid(uint population, uint samples)
         PointCount <= PointWorkLimit && PointBegin <= population && PointCount <= population - PointBegin &&
         PointSampleCount > 0 && PointSampleCount <= PointSampleLimit && PointSampleBegin < samples &&
         PointSampleCount <= samples - PointSampleBegin && PointSourceCount <= UniformEmitterLimit;
-    if (!valid) PointFail(PointControlError);
+    if (!valid)
+        PointFail(PointControlError);
     return valid;
 }
 float PointSrgb(uint channel)
@@ -128,25 +131,33 @@ float3 PointTexturePixel(PointTexture texture, int x, int y)
 {
     int width = int(texture.Width), height = int(texture.Height);
     x = (x % width + width) % width; y = (y % height + height) % height;
-    uint packed = TextureTexels[texture.Offset + uint(y) * texture.Width + uint(x)];
-    static const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(PointSrgb(packed & ByteMask), PointSrgb((packed >> GreenShift) & ByteMask),
-                  PointSrgb((packed >> BlueShift) & ByteMask));
+    return TextureReadReflectance(TextureTexels, texture.OffsetTexels +
+        (uint(y) * texture.Width + uint(x)) * TextureWordStride(texture.Format), texture.Format);
 }
 double3 PointAlbedo(uint materialIndex, float3 color, float2 uv, bool textured)
 {
-    if (materialIndex >= MaterialCount) { PointFail(PointBoundsError); return 0; }
+    if (materialIndex >= MaterialCount)
+    {
+        PointFail(PointBoundsError);
+        return 0;
+    }
     MaterialData material = Materials[materialIndex];
-    if (material.SampledEmitter != 0) return 0;
-    if (material.Model == MaterialDielectric && material.Optical.w > 0) return 0;
+    if (material.SampledEmitter != 0)
+        return 0;
+    if (material.Model == MaterialDielectric && material.Optical.w > 0)
+        return 0;
     bool diffuse = material.Model == MaterialDiffuse || (material.Model == MaterialLegacy &&
                     material.AlbedoReflectivity.w == 0 && all(material.Specular.xyz == 0));
-    if (!diffuse) { PointFail(PointControlError); return 0; }
+    if (!diffuse)
+    {
+        PointFail(PointControlError);
+        return 0;
+    }
     if (textured && material.DiffuseTextureIndex < TextureCount && all(isfinite(uv)))
     {
         PointTexture texture = Textures[material.DiffuseTextureIndex];
-        if (texture.Width > 0 && texture.Height > 0 && texture.Offset <= TextureTexelCount &&
-            texture.Height <= (TextureTexelCount - texture.Offset) / texture.Width)
+        if (texture.Width > 0 && texture.Height > 0 && texture.OffsetTexels <= TextureTexelCount &&
+            texture.Height <= ((TextureTexelCount - texture.OffsetTexels) / TextureWordStride(texture.Format)) / texture.Width)
         {
             float2 location = frac(float2(uv.x, 1 - uv.y)) * float2(texture.Width, texture.Height) - 0.5f;
             int2 corner = int2(floor(location)); float2 weight = frac(location);
@@ -158,7 +169,11 @@ double3 PointAlbedo(uint materialIndex, float3 color, float2 uv, bool textured)
         }
     }
     double3 value = double3(color) * double3(material.AlbedoReflectivity.xyz);
-    if (!PointColorValid(value)) { PointFail(PointArithmeticError); return 0; }
+    if (!PointColorValid(value))
+    {
+        PointFail(PointArithmeticError);
+        return 0;
+    }
     return clamp(value, 0.0L, 1.0L);
 }
 PointRay PointSpawn(PointReceiver receiver, float3 direction)
@@ -174,16 +189,21 @@ uint PointRectangle(PointRay ray, inout double nearest, out bool front)
     [loop] for (uint source = 0; source < PointSourceCount; ++source)
     {
         PackedEmitter light = Emitters[source];
-        if (light.Kind != PackedEmitterRectangle) continue;
+        if (light.Kind != PackedEmitterRectangle)
+            continue;
         double denominator = PointDot(double3(ray.Direction), double3(light.Direction));
-        if (denominator == 0) continue;
+        if (denominator == 0)
+            continue;
         double distance = PointDot(double3(light.Origin) - double3(ray.Origin), double3(light.Direction)) / denominator;
-        if (!(distance >= ray.Minimum && distance <= nearest && distance <= ray.Maximum)) continue;
+        if (!(distance >= ray.Minimum && distance <= nearest && distance <= ray.Maximum))
+            continue;
         double3 offset = double3(ray.Origin) + double3(ray.Direction) * distance - double3(light.Origin);
         LightEmissionAxes axes = EmissionAxes(normalize(light.Direction));
         if (abs(PointDot(offset, double3(axes.Right))) > double(light.Width) / 2 ||
-            abs(PointDot(offset, double3(axes.Up))) > double(light.Height) / 2) continue;
-        if (distance == nearest && identity != PointInvalid) continue;
+            abs(PointDot(offset, double3(axes.Up))) > double(light.Height) / 2)
+            continue;
+        if (distance == nearest && identity != PointInvalid)
+            continue;
         identity = source; nearest = distance; front = denominator < 0;
     }
     return identity;
@@ -195,13 +215,17 @@ bool PointIntersectsNode(PointNode node, PointRay ray, double closest)
     {
         double direction = ray.Direction[component], origin = ray.Origin[component];
         if (direction == 0)
-        { if (origin < node.Minimum[component] || origin > node.Maximum[component]) return false; }
+        {
+            if (origin < node.Minimum[component] || origin > node.Maximum[component])
+                return false;
+        }
         else
         {
             double a = (node.Minimum[component] - origin) / direction;
             double b = (node.Maximum[component] - origin) / direction;
             lower = max(lower, min(a, b)); upper = min(upper, max(a, b));
-            if (lower > upper) return false;
+            if (lower > upper)
+                return false;
         }
     }
     return true;
@@ -209,39 +233,59 @@ bool PointIntersectsNode(PointNode node, PointRay ray, double closest)
 uint PointNearestDisk(PointRay ray, uint ignored, out bool front, out double distance)
 {
     distance = ray.Maximum; front = false;
-    if (PointNodeCount == 0) return PointInvalid;
+    if (PointNodeCount == 0)
+        return PointInvalid;
     uint stack[PointStackSize], pending = 1, visited = 0, nearest = PointInvalid;
     stack[0] = 0;
     [loop] while (pending > 0)
     {
         uint index = stack[--pending];
         if (index >= PointNodeCount || ++visited > PointNodeCount)
-        { PointFail(PointBoundsError); return PointInvalid; }
+        {
+            PointFail(PointBoundsError);
+            return PointInvalid;
+        }
         PointNode node = PointHierarchy[index];
-        if (!PointIntersectsNode(node, ray, distance)) continue;
+        if (!PointIntersectsNode(node, ray, distance))
+            continue;
         if (node.Count == 0)
         {
             if (pending + 2 > PointStackSize || node.Left <= index || node.Right <= index)
-            { PointFail(PointBoundsError); return PointInvalid; }
+            {
+                PointFail(PointBoundsError);
+                return PointInvalid;
+            }
             stack[pending++] = node.Right; stack[pending++] = node.Left;
             continue;
         }
         if (node.Begin > PointSurfaceCount || node.Count > PointSurfaceCount - node.Begin)
-        { PointFail(PointBoundsError); return PointInvalid; }
+        {
+            PointFail(PointBoundsError);
+            return PointInvalid;
+        }
         [loop] for (uint item = 0; item < node.Count; ++item)
         {
             uint identity = PointIndices[node.Begin + item];
-            if (identity >= PointSurfaceCount) { PointFail(PointBoundsError); return PointInvalid; }
-            if (identity == ignored) continue;
+            if (identity >= PointSurfaceCount)
+            {
+                PointFail(PointBoundsError);
+                return PointInvalid;
+            }
+            if (identity == ignored)
+                continue;
             PointSurface surface = PointSurfaces[identity];
             double3 normal = double3(surface.Geometry);
             double denominator = PointDot(normal, double3(ray.Direction));
-            if (denominator == 0) continue;
+            if (denominator == 0)
+                continue;
             double candidate = PointDot(normal, double3(surface.Position) - double3(ray.Origin)) / denominator;
-            if (!(candidate >= ray.Minimum && candidate <= distance)) continue;
+            if (!(candidate >= ray.Minimum && candidate <= distance))
+                continue;
             double3 residual = double3(ray.Origin) + double3(ray.Direction) * candidate - double3(surface.Position);
-            if (PointDot(residual, residual) > surface.RadiusSquared) continue;
-            if (candidate == distance && nearest != PointInvalid && identity > nearest) continue;
+            if (PointDot(residual, residual) > surface.RadiusSquared)
+                continue;
+            if (candidate == distance && nearest != PointInvalid && identity > nearest)
+                continue;
             distance = candidate; nearest = identity; front = denominator < 0;
         }
     }
@@ -249,8 +293,9 @@ uint PointNearestDisk(PointRay ray, uint ignored, out bool front, out double dis
 }
 double3 PointDirectLight(PointReceiver receiver, SampleContext random, inout PointCounters counters)
 {
-    EmitterSelection selected = SelectEmitter(PointSourceCount, Sample2D(random, PointSelectDimension).x);
-    if (selected.Index == InvalidEmitterSelection) return 0;
+    EmitterSelection selected = SelectEmitter(Emitters, PointSourceCount, Sample2D(random, PointSelectDimension).x);
+    if (selected.Index == InvalidEmitterSelection)
+        return 0;
     PackedEmitter emitter = Emitters[selected.Index];
     float2 u = Sample2D(random, PointEndpointDimension);
     double3 radiance = 0;
@@ -262,15 +307,30 @@ double3 PointDirectLight(PointReceiver receiver, SampleContext random, inout Poi
     case PackedEmitterDirectional:
         direction = normalize(emitter.Direction); radiance = double3(emitter.Strength); break;
     case PackedEmitterEnvironment:
-        direction = SampleDiffuseDirection(receiver.Normal, u);
-        probability *= double(DiffusePdf(dot(receiver.Normal, direction)));
-        radiance = double3(lerp(emitter.BackgroundBottom, emitter.BackgroundTop, saturate((direction.y + 1) / 2)));
+    {
+        float environmentPdf = 0;
+        if (HasEnvironmentMap())
+        {
+            direction = SampleEnvironmentMap(u, environmentPdf);
+        }
+        else
+        {
+            direction = SampleDiffuseDirection(receiver.Normal, u);
+            environmentPdf = DiffusePdf(dot(receiver.Normal, direction));
+        }
+        probability *= double(environmentPdf);
+        radiance = double3(EnvironmentRadiance(emitter.BackgroundBottom, emitter.BackgroundTop, direction));
         break;
+    }
     case PackedEmitterPoint:
         finite = true; endpoint = emitter.Origin; radiance = double3(emitter.Strength); break;
     case PackedEmitterRectangle:
     {
-        if (!(emitter.Width > 0 && emitter.Height > 0)) { PointFail(PointControlError); return 0; }
+        if (!(emitter.Width > 0 && emitter.Height > 0))
+        {
+            PointFail(PointControlError);
+            return 0;
+        }
         emitterNormal = normalize(emitter.Direction);
         LightEmissionAxes axes = EmissionAxes(emitterNormal);
         endpoint = emitter.Origin + axes.Right * ((u.x - 0.5f) * emitter.Width) +
@@ -287,9 +347,10 @@ double3 PointDirectLight(PointReceiver receiver, SampleContext random, inout Poi
         source.Origin = emitter.Origin; source.AxisX = emitter.AxisX; source.AxisY = emitter.AxisY;
         source.AxisZ = emitter.AxisZ; source.Radiance = emitter.Strength;
         SurfaceEmissionSample sample = SampleSurfaceEmission(source, u, float2(0.25f, 0.5f));
-        if ((sample.Flags & SurfaceEmitterValid) == 0) return 0;
+        if ((sample.Flags & SurfaceEmitterValid) == 0)
+            return 0;
         endpoint = sample.Origin; emitterNormal = sample.Normal; areaDensity = sample.PositionPdf;
-        radiance = double3(sample.Value); finite = true;
+        radiance = double3(sample.Value * EmitterTextureScale(emitter, u)) * EmitterOpacity(emitter, u); finite = true;
         break;
     }
     default: PointFail(PointControlError); return 0;
@@ -298,32 +359,40 @@ double3 PointDirectLight(PointReceiver receiver, SampleContext random, inout Poi
     {
         float3 segment = endpoint - receiver.Position;
         float segmentLength = length(segment);
-        if (!(segmentLength > RayEpsilon)) return 0;
+        if (!(segmentLength > RayEpsilon))
+            return 0;
         direction = segment / segmentLength;
         double distanceSquared = PointDot(double3(segment), double3(segment));
-        if (emitter.Kind == PackedEmitterPoint) radiance /= distanceSquared;
+        if (emitter.Kind == PackedEmitterPoint)
+            radiance /= distanceSquared;
         else
         {
             double sourceCosine = PointDot(double3(emitterNormal), -double3(direction));
-            if (!oneSided) sourceCosine = abs(sourceCosine);
-            if (!(sourceCosine > 0 && areaDensity > 0)) return 0;
+            if (!oneSided)
+                sourceCosine = abs(sourceCosine);
+            if (!(sourceCosine > 0 && areaDensity > 0))
+                return 0;
             probability *= distanceSquared * areaDensity / sourceCosine;
         }
     }
     double receiverCosine = dot(receiver.Normal, direction);
-    if (!(probability > 0 && receiverCosine > 0 && dot(receiver.Geometry, direction) > 0)) return 0;
+    if (!(probability > 0 && receiverCosine > 0 && dot(receiver.Geometry, direction) > 0))
+        return 0;
     PointRay shadow = PointSpawn(receiver, direction);
     if (finite)
     {
         float3 segment = endpoint - shadow.Origin; float distance = length(segment);
-        if (!(distance > 2 * RayEpsilon)) return 0;
+        if (!(distance > 2 * RayEpsilon))
+            return 0;
         shadow.Direction = segment / distance; shadow.Maximum = distance - RayEpsilon;
     }
     IncrementLocalCounter(counters.Shadow);
     Payload blocker = CastRay(shadow.Origin, shadow.Direction, shadow.Minimum, shadow.Maximum);
-    if ((blocker.Flags & SurfaceHitFlag) != 0) return 0;
+    if ((blocker.Flags & SurfaceHitFlag) != 0)
+        return 0;
     double nearest = shadow.Maximum; bool front;
-    if (PointRectangle(shadow, nearest, front) != PointInvalid) return 0;
+    if (PointRectangle(shadow, nearest, front) != PointInvalid)
+        return 0;
     return radiance * (receiverCosine / probability);
 }
 double3 PointIndirectLight(PointReceiver receiver, uint ignored, SampleContext random, bool camera,
@@ -331,16 +400,22 @@ double3 PointIndirectLight(PointReceiver receiver, uint ignored, SampleContext r
 {
     float3 direction = SampleDiffuseDirection(receiver.Normal, Sample2D(random, PointGatherDimension));
     double cosine = dot(receiver.Normal, direction), pdf = DiffusePdf(float(cosine));
-    if (!(pdf > 0 && dot(receiver.Geometry, direction) > 0)) return 0;
+    if (!(pdf > 0 && dot(receiver.Geometry, direction) > 0))
+        return 0;
     PointRay ray = PointSpawn(receiver, direction);
     IncrementLocalCounter(counters.Reflection);
     bool front; double distance;
     uint identity = PointNearestDisk(ray, ignored, front, distance);
-    if (identity == PointInvalid) return 0;
+    if (identity == PointInvalid)
+        return 0;
     bool rectangleFront;
-    if (PointRectangle(ray, distance, rectangleFront) != PointInvalid) return 0;
+    if (PointRectangle(ray, distance, rectangleFront) != PointInvalid)
+        return 0;
     PointRadiance light;
-    if (camera) light = PointTotal[identity]; else light = PointPrevious[identity];
+    if (camera)
+        light = PointTotal[identity];
+    else
+        light = PointPrevious[identity];
     return (front ? light.Front : light.Back) * (cosine / pdf);
 }
 struct PointSubsurfaceExit
@@ -354,7 +429,11 @@ PointSubsurfaceExit PointSubsurfaceWalk(PointRay ray, Payload entry, float3 entr
                                         inout PointCounters counters)
 {
     PointSubsurfaceExit result = (PointSubsurfaceExit)0;
-    if (entry.MaterialIndex >= MaterialCount) { PointFail(PointBoundsError); return result; }
+    if (entry.MaterialIndex >= MaterialCount)
+    {
+        PointFail(PointBoundsError);
+        return result;
+    }
     const MaterialData material = Materials[entry.MaterialIndex];
     double3 throughput = double3(1, 1, 1);
     if (!cameraInside)
@@ -363,7 +442,8 @@ PointSubsurfaceExit PointSubsurfaceWalk(PointRay ray, Payload entry, float3 entr
                                                       entry.Color, TransportRadiance);
         const SurfaceSample launch = SampleSurface(boundary,
             Sample2D(random, PointInterfaceDimension), Sample2D(random, PointBranchDimension).x);
-        if ((launch.Event & ScatteringTransmission) == 0 || !(launch.Pdf > 0)) return result;
+        if ((launch.Event & ScatteringTransmission) == 0 || !(launch.Pdf > 0))
+            return result;
         throughput *= double3(launch.Weight);
         ray.Origin = SurfaceOffset(boundary, entryPosition, launch.Direction);
         ray.Direction = launch.Direction;
@@ -381,13 +461,15 @@ PointSubsurfaceExit PointSubsurfaceWalk(PointRay ray, Payload entry, float3 entr
             ray.Direction, asfloat(hit.DistanceBits),
             Sample2D(random, dimension ^ PointFlightDimension).x);
         throughput *= double3(flight.Weight);
-        if (!PointColorValid(throughput) || !any(throughput > 0)) return result;
+        if (!PointColorValid(throughput) || !any(throughput > 0))
+            return result;
         if (flight.Scattered != 0)
         {
             const SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                 material.ConductorIndex.w, Sample2D(random, dimension ^ PointPhaseDimension),
                 (TransportFlags & ImportanceBit) != 0);
-            if (!(phase.Pdf > 0)) return result;
+            if (!(phase.Pdf > 0))
+                return result;
             throughput *= double(phase.Weight);
             ray.Origin += ray.Direction * flight.Distance;
             ray.Direction = phase.Direction;
@@ -399,9 +481,11 @@ PointSubsurfaceExit PointSubsurfaceWalk(PointRay ray, Payload entry, float3 entr
         const SurfaceSample event = SampleSurface(boundary,
             Sample2D(random, dimension ^ PointInterfaceDimension),
             Sample2D(random, dimension ^ PointBranchDimension).x);
-        if (!event.Event || !(event.Pdf > 0)) return result;
+        if (!event.Event || !(event.Pdf > 0))
+            return result;
         throughput *= double3(event.Weight);
-        if (!PointColorValid(throughput) || !any(throughput > 0)) return result;
+        if (!PointColorValid(throughput) || !any(throughput > 0))
+            return result;
         if ((event.Event & ScatteringTransmission) == 0)
         {
             ray.Origin = SurfaceOffset(boundary, position, event.Direction);
@@ -442,7 +526,8 @@ double3 PointSubsurfaceBake(PointSurface surfel, SampleContext random,
     ray.Minimum = RayEpsilon; ray.Maximum = MaximumRayDistance;
     const PointSubsurfaceExit exit = PointSubsurfaceWalk(ray, PointSurfelHit(surfel), surfel.Position,
                                                          false, random, counters);
-    if (exit.Reached == 0) return 0;
+    if (exit.Reached == 0)
+        return 0;
     const double3 incident = PointOrder == 0
         ? PointDirectLight(exit.Receiver, random, counters)
         : PointIndirectLight(exit.Receiver, PointInvalid, random, false, counters);
@@ -488,17 +573,30 @@ void PointBakeSurface(uint identity)
                 }
             }
         }
-        if (side == 0) increment.Front = reflected; else increment.Back = reflected;
+        if (side == 0)
+            increment.Front = reflected;
+        else
+            increment.Back = reflected;
     }
     PointRadiance next = increment, total;
     if (PointSampleBegin > 0)
-    { PointRadiance old = PointNext[identity]; next.Front += old.Front; next.Back += old.Back; }
-    if (PointOrder == 0) total = next;
+    {
+        PointRadiance old = PointNext[identity];
+        next.Front += old.Front;
+        next.Back += old.Back;
+    }
+    if (PointOrder == 0)
+        total = next;
     else
     { total = PointTotal[identity]; total.Front += increment.Front; total.Back += increment.Back; }
     if (!PointColorValid(next.Front) || !PointColorValid(next.Back) ||
-        !PointColorValid(total.Front) || !PointColorValid(total.Back)) PointFail(PointArithmeticError);
-    else { PointNext[identity] = next; PointTotal[identity] = total; }
+        !PointColorValid(total.Front) || !PointColorValid(total.Back))
+        PointFail(PointArithmeticError);
+    else
+    {
+        PointNext[identity] = next;
+        PointTotal[identity] = total;
+    }
     PointPublishCounters(counters);
 }
 double3 PointCameraRadiance(uint pixel, uint sampleIndex, inout PointCounters counters)
@@ -528,16 +626,24 @@ double3 PointCameraRadiance(uint pixel, uint sampleIndex, inout PointCounters co
         PackedEmitter light = Emitters[rectangle];
         return front ? double3(light.Strength) / (double(light.Width) * double(light.Height)) : double3(0, 0, 0);
     }
-    if (!found) return double3(lerp(BackgroundBottom, BackgroundTop, saturate((ray.Direction.y + 1) / 2)));
-    if (hit.MaterialIndex >= MaterialCount) { PointFail(PointBoundsError); return 0; }
+    if (!found)
+        return double3(EnvironmentRadiance(BackgroundBottom, BackgroundTop, ray.Direction));
+    if (hit.MaterialIndex >= MaterialCount)
+    {
+        PointFail(PointBoundsError);
+        return 0;
+    }
     PointReceiver receiver;
     receiver.Position = ray.Origin + ray.Direction * asfloat(hit.DistanceBits);
     receiver.Geometry = normalize(hit.GeometricNormal);
-    if (dot(receiver.Geometry, ray.Direction) > 0) receiver.Geometry = -receiver.Geometry;
+    if (dot(receiver.Geometry, ray.Direction) > 0)
+        receiver.Geometry = -receiver.Geometry;
     receiver.Normal = normalize(hit.Normal);
-    if (dot(receiver.Normal, receiver.Geometry) < 0) receiver.Normal = -receiver.Normal;
-    if (dot(receiver.Normal, -ray.Direction) <= 0) receiver.Normal = receiver.Geometry;
-    double3 radiance = double3(Materials[hit.MaterialIndex].Emission.xyz);
+    if (dot(receiver.Normal, receiver.Geometry) < 0)
+        receiver.Normal = -receiver.Normal;
+    if (dot(receiver.Normal, -ray.Direction) <= 0)
+        receiver.Normal = receiver.Geometry;
+    double3 radiance = double3(SurfaceEmissionValue(Materials[hit.MaterialIndex], hit.TexCoord, hit.Flags & SurfaceTexCoordFlag));
     const MaterialData material = Materials[hit.MaterialIndex];
     if (material.Model == MaterialDielectric && material.Optical.w > 0)
     {
@@ -582,16 +688,27 @@ uint PointDisplay(float3 radiance)
 void PointCameraPixel(uint pixel)
 {
     LinearFilmPixel film = LinearFilm[pixel];
-    if (film.SampleCount != PointSampleBegin) { PointFail(PointControlError); return; }
+    if (film.SampleCount != PointSampleBegin)
+    {
+        PointFail(PointControlError);
+        return;
+    }
     PointCounters counters = (PointCounters)0;
     [loop] for (uint sample = PointSampleBegin; sample < PointSampleBegin + PointSampleCount; ++sample)
     {
         double3 radiance = PointCameraRadiance(pixel, sample, counters);
         float3 value = float3(radiance);
-        if (!PointColorValid(radiance) || !all(isfinite(value))) { PointFail(PointArithmeticError); return; }
+        if (!PointColorValid(radiance) || !all(isfinite(value)))
+        {
+            PointFail(PointArithmeticError);
+            return;
+        }
         AccumulateFilmSample(film, value);
         if (!all(isfinite(film.MeanRadiance)) || !isfinite(film.LuminanceM2))
-        { PointFail(PointArithmeticError); return; }
+        {
+            PointFail(PointArithmeticError);
+            return;
+        }
     }
     LinearFilm[pixel] = film;
     if (film.SampleCount == SamplesPerPixel)
@@ -605,24 +722,34 @@ void PointCameraPixel(uint pixel)
 void RayGen()
 {
     uint lane = DispatchRaysIndex().x;
-    if (lane >= PointCount) return;
+    if (lane >= PointCount)
+        return;
     uint identity = PointBegin + lane;
     if (PointStage == PointInitialize)
     {
-        if (identity >= Width * Height) return;
-        if (identity == 0) PointErrors.Store(0, 0);
+        if (identity >= Width * Height)
+            return;
+        if (identity == 0)
+            PointErrors.Store(0, 0);
         LinearFilm[identity] = (LinearFilmPixel)0; OutputPixels[identity] = 0;
         return;
     }
     if (PointStage == PointBake)
     {
-        if (!PointWorkValid(PointSurfaceCount, PointOrder == 0 ? PointDirectSamples : PointGatherSamples)) return;
-        if (PointOrder >= MaxReflectionBounces) { PointFail(PointControlError); return; }
+        if (!PointWorkValid(PointSurfaceCount, PointOrder == 0 ? PointDirectSamples : PointGatherSamples))
+            return;
+        if (PointOrder >= MaxReflectionBounces)
+        {
+            PointFail(PointControlError);
+            return;
+        }
         PointBakeSurface(identity);
     }
     else if (PointStage == PointCamera)
     {
-        if (PointWorkValid(Width * Height, SamplesPerPixel)) PointCameraPixel(identity);
+        if (PointWorkValid(Width * Height, SamplesPerPixel))
+            PointCameraPixel(identity);
     }
-    else PointFail(PointControlError);
+    else
+        PointFail(PointControlError);
 }

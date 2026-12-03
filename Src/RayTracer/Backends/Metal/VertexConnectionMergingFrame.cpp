@@ -30,7 +30,7 @@ bool PrepareFrame(const FrameRequest& r, FramePlan& output, std::string& error)
     output = {};
     if (!ValidateVertexConnectionMergingOptions(r.Options, error))
         return false;
-    const auto& c = r.Scene;
+    const Arvo::RayTracing::MetalVcm::SceneControls& c = r.Scene;
     constexpr uint64_t IndexLimit = std::numeric_limits<uint32_t>::max();
     if (!c.FullWidth || !c.FullHeight || uint64_t(c.FullWidth) * c.FullHeight > IndexLimit || !r.Width ||
         !r.Height || r.TileX > c.FullWidth || r.Width > c.FullWidth - r.TileX || r.TileY > c.FullHeight ||
@@ -52,7 +52,7 @@ bool PrepareFrame(const FrameRequest& r, FramePlan& output, std::string& error)
     // The radius derives from the entire emission domain, never a camera crop.
     plan.InitialRadius =
         (c.EmissionRadius > 0 ? double(c.EmissionRadius) : EmptyDomainRadius) * r.Options.InitialRadiusScale;
-    auto& f = plan.Frame;
+    Arvo::RayTracing::MetalVcm::FrameControls& f = plan.Frame;
     f.TileX = r.TileX;
     f.TileY = r.TileY;
     f.Width = r.Width;
@@ -73,7 +73,7 @@ bool PrepareFrame(const FrameRequest& r, FramePlan& output, std::string& error)
     }
     f.SplatCapacity = uint32_t(splats);
     f.IndexCapacity = uint32_t(index);
-    auto& coupling = plan.Coupling;
+    Arvo::RayTracing::MetalVcm::CouplingControls& coupling = plan.Coupling;
     coupling.PathCapacity = uint32_t(paths);
     coupling.VertexCapacity = uint32_t(vertices);
     coupling.SourceCapacity = c.SourceCount;
@@ -112,90 +112,135 @@ bool ExecuteFrame(const FramePlan& plan, const FrameCallbacks& callbacks, std::s
     Dispatch command;
     command.Frame = plan.Frame;
     command.Coupling = plan.Coupling;
-    auto cancelled = [&] {
-        if (callbacks.Cancelled && callbacks.Cancelled())
+    struct CancelledCallable
+    {
+        const FrameCallbacks& callbacks;
+        std::string& error;
+
+        bool operator()() const
         {
-            error = "Metal VCM frame was cancelled.";
+            if (callbacks.Cancelled && callbacks.Cancelled())
+            {
+                error = "Metal VCM frame was cancelled.";
+                return true;
+            }
+            return false;
+        }
+    };
+    CancelledCallable cancelled{callbacks, error};
+    struct InvokeCallable
+    {
+        CancelledCallable& cancelled;
+        Dispatch& command;
+        const FrameCallbacks& callbacks;
+        std::string& error;
+
+        bool operator()(Stage stage, uint32_t lanes, uint32_t statistics, uint32_t& pending) const
+        {
+            if (cancelled())
+                return false;
+            command.Kernel = stage;
+            command.Lanes = lanes;
+            command.StatisticsRows = statistics;
+            pending = 0;
+            if (!callbacks.Execute(command, pending, error) || cancelled())
+                return false;
+            uint32_t allowed = stage == Stage::CameraFrame  ? PendingCamera
+                               : stage == Stage::CommitFilm ? PendingFilm
+                                                            : 0;
+            if (pending & ~allowed)
+            {
+                error = "Metal VCM returned an unexpected continuation flag.";
+                return false;
+            }
             return true;
         }
-        return false;
     };
-    auto invoke = [&](Stage stage, uint32_t lanes, uint32_t statistics, uint32_t& pending) {
-        if (cancelled())
-            return false;
-        command.Kernel = stage;
-        command.Lanes = lanes;
-        command.StatisticsRows = statistics;
-        pending = 0;
-        if (!callbacks.Execute(command, pending, error) || cancelled())
-            return false;
-        uint32_t allowed = stage == Stage::CameraFrame  ? PendingCamera
-                           : stage == Stage::CommitFilm ? PendingFilm
-                                                        : 0;
-        if (pending & ~allowed)
+    InvokeCallable invoke{cancelled, command, callbacks, error};
+    struct LinearCallable
+    {
+        Dispatch& command;
+        InvokeCallable& invoke;
+        std::string& error;
+
+        bool operator()(Stage stage, uint32_t count, uint32_t limit) const
         {
-            error = "Metal VCM returned an unexpected continuation flag.";
-            return false;
-        }
-        return true;
-    };
-    auto linear = [&](Stage stage, uint32_t count, uint32_t limit) {
-        for (uint32_t first = 0; first < count;)
-        {
-            auto& f = command.Frame;
-            f.WorkBegin = first;
-            f.WorkCount = std::min(limit, count - first);
-            uint32_t pending = 0;
-            // One pixel can receive every lens splat. A finite worst-case bound
-            // detects a stuck continuation without truncating a dense bucket.
-            uint64_t maximum = (uint64_t(f.SplatCapacity) + 1 + FrameWorkBudget - 1) / FrameWorkBudget + 1;
-            do
+            for (uint32_t first = 0; first < count;)
             {
-                if (!invoke(stage, f.WorkCount, stage == Stage::ProjectLightPaths ? f.WorkCount : 0, pending))
-                    return false;
-                if (pending && !--maximum)
+                Arvo::RayTracing::MetalVcm::FrameControls& f = command.Frame;
+                f.WorkBegin = first;
+                f.WorkCount = std::min(limit, count - first);
+                uint32_t pending = 0;
+                // One pixel can receive every lens splat. A finite worst-case bound
+                // detects a stuck continuation without truncating a dense bucket.
+                uint64_t maximum = (uint64_t(f.SplatCapacity) + 1 + FrameWorkBudget - 1) / FrameWorkBudget + 1;
+                do
                 {
-                    error = "Metal VCM film continuation did not finish.";
-                    return false;
-                }
-            } while (pending);
-            first += f.WorkCount;
+                    if (!invoke(stage, f.WorkCount, stage == Stage::ProjectLightPaths ? f.WorkCount : 0, pending))
+                        return false;
+                    if (pending && !--maximum)
+                    {
+                        error = "Metal VCM film continuation did not finish.";
+                        return false;
+                    }
+                } while (pending);
+                first += f.WorkCount;
+            }
+            return true;
         }
-        return true;
     };
-    auto sort = [&](uint32_t kind) {
-        auto& f = command.Frame;
-        f.SortKind = kind;
-        for (uint64_t width = 2; width <= f.IndexCapacity; width *= 2)
+    LinearCallable linear{command, invoke, error};
+    struct SortCallable
+    {
+        Dispatch& command;
+        LinearCallable& linear;
+        const FramePlan& plan;
+
+        bool operator()(uint32_t kind) const
         {
-            f.SortWidth = uint32_t(width);
-            for (f.SortStride = f.SortWidth / 2; f.SortStride; f.SortStride /= 2)
-                if (!linear(Stage::SortIndex, f.IndexCapacity, plan.LinearLimit))
-                    return false;
+            Arvo::RayTracing::MetalVcm::FrameControls& f = command.Frame;
+            f.SortKind = kind;
+            for (uint64_t width = 2; width <= f.IndexCapacity; width *= 2)
+            {
+                f.SortWidth = uint32_t(width);
+                for (f.SortStride = f.SortWidth / 2; f.SortStride; f.SortStride /= 2)
+                    if (!linear(Stage::SortIndex, f.IndexCapacity, plan.LinearLimit))
+                        return false;
+            }
+            return true;
         }
-        return true;
     };
-    auto walks = [&](Stage stage, uint32_t identity, uint32_t count, uint32_t begin) {
-        command.Walks = {identity,
-                         count,
-                         command.Frame.Pass,
-                         begin,
-                         begin * plan.VertexStride,
-                         plan.VertexStride,
-                         plan.Coupling.PathCapacity,
-                         plan.Coupling.VertexCapacity,
-                         plan.TransportLimit,
-                         plan.Scene.SourceCount,
-                         plan.Frame.LightCount,
-                         0};
-        uint32_t pending = 0;
-        return invoke(stage, count, count, pending);
+    SortCallable sort{command, linear, plan};
+    struct WalksCallable
+    {
+        Dispatch& command;
+        const FramePlan& plan;
+        InvokeCallable& invoke;
+
+        bool operator()(Stage stage, uint32_t identity, uint32_t count, uint32_t begin) const
+        {
+            command.Walks = {identity,
+                             count,
+                             command.Frame.Pass,
+                             begin,
+                             begin * plan.VertexStride,
+                             plan.VertexStride,
+                             plan.Coupling.PathCapacity,
+                             plan.Coupling.VertexCapacity,
+                             plan.TransportLimit,
+                             plan.Scene.SourceCount,
+                             plan.Frame.LightCount,
+                             0};
+            uint32_t pending = 0;
+            return invoke(stage, count, count, pending);
+        }
     };
+    WalksCallable walks{command, plan, invoke};
     if (!linear(Stage::ClearFilm, plan.Frame.PixelCapacity, plan.LinearLimit))
         return false;
     for (uint32_t pass = 0; pass < plan.Scene.TotalSamples; ++pass)
     {
-        auto& f = command.Frame;
+        Arvo::RayTracing::MetalVcm::FrameControls& f = command.Frame;
         f.Pass = pass;
         f.CameraCount = 0;
         command.Coupling.Radius =

@@ -44,6 +44,8 @@ struct VcmPathVertex
     float RelativeIndex;
     uint Reserved0, Reserved1;
     VcmDensity Arrival, PreviousArrival;
+    float2 TexCoord;
+    uint HasTexCoord, TexturePadding;
 };
 struct VcmPath
 {
@@ -72,6 +74,8 @@ struct VcmArrival
 {
     float3 Position, ShadingNormal, GeometricNormal, Color;
     uint Kind, Material, Primitive, Emitter, FrontFace, Interior;
+    float2 TexCoord;
+    uint HasTexCoord;
 };
 struct VcmScattering
 {
@@ -153,6 +157,8 @@ VcmPathVertex VcmEmptyVertex()
     vertex.Reserved0 = VcmInvalid;
     vertex.ForwardPdf = vertex.ReversePdf = 0;
     vertex.RelativeIndex = 1;
+    vertex.TexCoord = 0;
+    vertex.HasTexCoord = vertex.TexturePadding = 0;
     vertex.Arrival = vertex.PreviousArrival = VcmLogDensity(0, 0);
     return vertex;
 }
@@ -181,14 +187,17 @@ VcmWalkResult VcmEmptyWalk(VcmPath path)
 }
 float3 VcmOffset(VcmPathVertex vertex, float3 direction)
 {
-    if (vertex.Kind == VcmVolume) return vertex.Position;
+    if (vertex.Kind == VcmVolume)
+        return vertex.Position;
     float side = dot(vertex.GeometricNormal, direction) >= 0 ? 1.0f : -1.0f;
     return vertex.Position + vertex.GeometricNormal * (RayEpsilon * side);
 }
 uint VcmSegmentInterior(VcmPathVertex source, VcmPathVertex target)
 {
-    if (source.Kind == VcmVolume) return source.Material;
-    if (target.Kind == VcmVolume) return target.Material;
+    if (source.Kind == VcmVolume)
+        return source.Material;
+    if (target.Kind == VcmVolume)
+        return target.Material;
     if (source.Kind == VcmEmitter && source.Reserved0 != VcmInvalid && VcmMeanFreePath(source.Reserved0) > 0)
         return source.Reserved0;
     if (target.Kind == VcmEmitter && target.Reserved0 != VcmInvalid && VcmMeanFreePath(target.Reserved0) > 0)
@@ -211,20 +220,24 @@ double VcmSegmentLogTransmittance(VcmPathVertex source, VcmPathVertex target)
 }
 VcmDensity VcmEdgeArrival(VcmDensity angular, VcmPathVertex source, VcmPathVertex target)
 {
-    if (!VcmHasDensity(angular)) return VcmLogDensity(0, 0);
+    if (!VcmHasDensity(angular))
+        return VcmLogDensity(0, 0);
     const float3 edge = target.Position - source.Position;
     const double squared = VcmSquaredDistance(source.Position, target.Position);
-    if (!(squared > 0) || !VcmFinite(squared)) return VcmLogDensity(0, 0);
+    if (!(squared > 0) || !VcmFinite(squared))
+        return VcmLogDensity(0, 0);
     VcmDensity density = VcmLogDensity(0, 0);
     if (target.Kind == VcmVolume)
         density = VcmLogDensity(angular.Log2Value - VcmLog2Positive(squared), 1);
     else
         density = VcmSurfaceArrival(angular, edge, target.GeometricNormal);
-    if (!VcmHasDensity(density)) return density;
+    if (!VcmHasDensity(density))
+        return density;
     const uint material = VcmSegmentInterior(source, target);
     if (material == VcmInvalid)
     {
-        if (target.Kind == VcmVolume) return VcmLogDensity(0, 0);
+        if (target.Kind == VcmVolume)
+            return VcmLogDensity(0, 0);
         return density;
     }
     const double meanFreePath = double(VcmMeanFreePath(material));
@@ -287,6 +300,8 @@ VcmWalkResult VcmContinueWalk(VcmPath path, SampleContext context, float3 origin
             vertex.ShadingNormal = arrival.ShadingNormal;
             vertex.GeometricNormal = arrival.GeometricNormal;
             vertex.Color = arrival.Color;
+            vertex.TexCoord = arrival.TexCoord;
+            vertex.HasTexCoord = arrival.HasTexCoord;
             vertex.Material = arrival.Material;
             vertex.Primitive = arrival.Primitive;
             vertex.FrontFace = arrival.FrontFace;
@@ -508,7 +523,8 @@ static const float VcmMergeNormalAgreement = 0.9f;
 static const double VcmMergePlaneFraction = 0.1L;
 VcmEvaluation VcmEvaluate(VcmPathVertex vertex, float3 incoming, float3 outgoing, uint mode);
 EmitterEndpointDensity VcmSourceDensity(uint emitter, float3 normal, float3 direction);
-float3 VcmSourceValue(uint emitter, float3 direction);
+float3 VcmSourceValue(uint emitter, float3 direction, float2 uv = float2(0, 0), uint hasTexCoord = 0);
+bool VcmSurfaceSource(uint emitter);
 bool VcmVisible(VcmPathVertex from, VcmPathVertex to, float3 direction, bool infinite);
 
 // A merge has two original positions. Forward edges end at the photon-side
@@ -816,14 +832,15 @@ VcmContribution VcmCouple(VcmPath light, uint s, VcmPath eye, uint t, uint merge
         b = cameraEnd.Throughput;
         c = scattering.Value;
         VcmDensity measure = VcmDiskArea(options.Radius);
-        if (volume) measure = VcmSphereVolume(options.Radius);
+        if (volume)
+            measure = VcmSphereVolume(options.Radius);
         logScale = VcmLog2Positive(shading) - VcmLog2Positive(geometry) - measure.Log2Value -
                    VcmLog2Positive(options.MergingSamples);
     }
     else if (s == 0)
     {
         a = cameraEnd.Throughput;
-        b = VcmSourceValue(join.Source.Emitter, join.EmissionDirection);
+        b = VcmSourceValue(join.Source.Emitter, join.EmissionDirection, join.Source.TexCoord, join.Source.HasTexCoord);
     }
     else if (t == 1)
     {
@@ -857,7 +874,7 @@ VcmContribution VcmCouple(VcmPath light, uint s, VcmPath eye, uint t, uint merge
             return result;
         a = cameraEnd.Throughput;
         b = scattering.Value;
-        c = VcmSourceValue(join.Source.Emitter, join.EmissionDirection);
+        c = VcmSurfaceSource(join.Source.Emitter) ? light.EndpointValue : VcmSourceValue(join.Source.Emitter, join.EmissionDirection);
         logScale = VcmLog2Positive(cosine) + VcmLog2Positive(sourceCosine) - VcmLog2Positive(endpoint) -
                    VcmLog2Positive(join.SourcePdf.SelectionProbability);
         if (!infinite)
@@ -1232,11 +1249,12 @@ VcmFramePixel VcmCommitFrame(VcmFramePixel pixel, uint fullPixel, uint capacity,
 
 struct VcmTexture
 {
-    uint OffsetTexels, Width, Height, Reserved;
+    uint OffsetTexels, Width, Height, Format;
 };
 StructuredBuffer<MaterialData> Materials : register(t3);
 StructuredBuffer<VcmTexture> Textures : register(t5);
 StructuredBuffer<uint> TextureTexels : register(t6);
+#include "SurfaceTextures.hlsl"
 StructuredBuffer<PackedEmitter> Emitters : register(t13);
 RWStructuredBuffer<VcmPathVertex> VcmVertices : register(u5);
 RWStructuredBuffer<VcmPath> VcmPaths : register(u6);
@@ -1319,22 +1337,12 @@ float3 VcmInteriorAlbedo(uint material)
 }
 float VcmAnisotropy(uint material) { return Materials[material].ConductorIndex.w; }
 bool VcmImportanceSampling() { return (TransportFlags & ImportanceBit) != 0; }
-float VcmLinearChannel(uint value)
-{
-    static const float ByteMaximum = 255, Breakpoint = 0.04045f, LinearSlope = 12.92f;
-    static const float GammaOffset = 0.055f, GammaScale = 1.055f, GammaPower = 2.4f;
-    float encoded = value / ByteMaximum;
-    return encoded <= Breakpoint ? encoded / LinearSlope
-                                 : pow((encoded + GammaOffset) / GammaScale, GammaPower);
-}
 float3 VcmTextureValue(VcmTexture texture, int x, int y)
 {
     x = (x % int(texture.Width) + int(texture.Width)) % int(texture.Width);
     y = (y % int(texture.Height) + int(texture.Height)) % int(texture.Height);
-    uint packed = TextureTexels[texture.OffsetTexels + uint(y) * texture.Width + uint(x)];
-    static const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(VcmLinearChannel(packed & ByteMask), VcmLinearChannel((packed >> GreenShift) & ByteMask),
-                  VcmLinearChannel((packed >> BlueShift) & ByteMask));
+    return TextureReadReflectance(TextureTexels, texture.OffsetTexels +
+        (uint(y) * texture.Width + uint(x)) * TextureWordStride(texture.Format), texture.Format);
 }
 float3 VcmSurfaceColor(Payload hit)
 {
@@ -1344,7 +1352,7 @@ float3 VcmSurfaceColor(Payload hit)
         return hit.Color;
     VcmTexture texture = Textures[textureIndex];
     if (texture.Width == 0 || texture.Height == 0 || texture.OffsetTexels > TextureTexelCount ||
-        texture.Height > (TextureTexelCount - texture.OffsetTexels) / texture.Width)
+        texture.Height > ((TextureTexelCount - texture.OffsetTexels) / TextureWordStride(texture.Format)) / texture.Width)
         return hit.Color;
     float2 coordinate =
         frac(float2(hit.TexCoord.x, 1 - hit.TexCoord.y)) * float2(texture.Width, texture.Height) - 0.5f;
@@ -1411,6 +1419,8 @@ VcmArrival VcmSceneArrival(float3 origin, float3 direction, float maximum)
     result.ShadingNormal = hit.Normal;
     result.GeometricNormal = hit.GeometricNormal;
     result.Color = VcmSurfaceColor(hit);
+    result.TexCoord = hit.TexCoord;
+    result.HasTexCoord = uint((hit.Flags & SurfaceTexCoordFlag) != 0);
     result.Material = hit.MaterialIndex;
     result.Primitive = hit.PrimitiveIndex;
     result.FrontFace = (hit.Flags & SurfaceFrontFaceFlag) != 0 ? 1 : 0;
@@ -1430,7 +1440,9 @@ VcmScattering VcmScatter(VcmPathVertex vertex, uint mode, float2 variates, float
     Payload hit = MissPayload(0);
     hit.Normal = vertex.ShadingNormal;
     hit.GeometricNormal = vertex.GeometricNormal;
-    hit.Flags = vertex.FrontFace != 0 ? SurfaceFrontFaceFlag : 0;
+    hit.Flags = (vertex.FrontFace != 0 ? SurfaceFrontFaceFlag : 0) |
+        (vertex.HasTexCoord != 0 ? SurfaceTexCoordFlag : 0);
+    hit.TexCoord = vertex.TexCoord;
     SurfaceBsdf surface = MakeSurfaceBsdf(material, hit, vertex.Incoming, vertex.Color, mode);
     if (lobe < mirror)
     {
@@ -1472,7 +1484,9 @@ VcmEvaluation VcmEvaluate(VcmPathVertex vertex, float3 incoming, float3 outgoing
     // grazing direction falls below the interpolated normal's hemisphere.
     hit.Normal = front == (vertex.FrontFace != 0) ? vertex.ShadingNormal : -vertex.ShadingNormal;
     hit.GeometricNormal = vertex.GeometricNormal;
-    hit.Flags = front ? SurfaceFrontFaceFlag : 0;
+    hit.Flags = (front ? SurfaceFrontFaceFlag : 0) |
+        (vertex.HasTexCoord != 0 ? SurfaceTexCoordFlag : 0);
+    hit.TexCoord = vertex.TexCoord;
     SurfaceBsdf surface = MakeSurfaceBsdf(material, hit, incoming, vertex.Color, mode);
     SurfaceEvaluation value = EvaluateSurface(surface, outgoing);
     result.Value = value.Value * continuous;
@@ -1487,17 +1501,21 @@ EmitterEndpointDensity VcmSourceDensity(uint emitter, float3 normal, float3 dire
     domain.Radius = EmissionRadius;
     return EmitterEndpointPdf(Emitters, EmitterCount, domain, emitter, normal, direction);
 }
-float3 VcmSourceValue(uint emitter, float3 direction)
+bool VcmSurfaceSource(uint emitter)
+{
+    return emitter < EmitterCount && IsSurfaceEmitter(Emitters[emitter]);
+}
+float3 VcmSourceValue(uint emitter, float3 direction, float2 uv, uint hasTexCoord)
 {
     if (emitter >= EmitterCount)
         return float3(0, 0, 0);
     PackedEmitter source = Emitters[emitter];
     if (source.Kind == PackedEmitterEnvironment)
-        return lerp(source.BackgroundBottom, source.BackgroundTop, (1 - direction.y) / 2);
+        return EnvironmentRadiance(source.BackgroundBottom, source.BackgroundTop, -direction);
     if (source.Kind == PackedEmitterRectangle)
         return dot(source.Direction, direction) > 0 ? source.Strength / (source.Width * source.Height)
                                                     : float3(0, 0, 0);
-    return source.Strength;
+    return EmitterHitValue(source, uv, hasTexCoord);
 }
 bool VcmVisible(VcmPathVertex from, VcmPathVertex to, float3 direction, bool infinite)
 {

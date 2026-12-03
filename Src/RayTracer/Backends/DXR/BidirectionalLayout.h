@@ -29,6 +29,8 @@ struct Vertex
     float ForwardPdf;
     Vector Throughput;
     float ReversePdf;
+    float TexCoordX, TexCoordY;
+    uint32_t HasTexCoord, TexturePadding;
 };
 struct Controls
 {
@@ -36,5 +38,5 @@ struct Controls
     float Radius;
     uint32_t EmitterCount, FirstPath, SampleIndex, Stage;
 };
-static_assert(sizeof(Vertex) == 96 && sizeof(Controls) == 32);
+static_assert(sizeof(Vertex) == 112 && sizeof(Controls) == 32);
 } // namespace Arvo::RayTracing::DxrBdpt

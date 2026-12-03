@@ -4,14 +4,16 @@
 // the exact complex-index result expressed in real arithmetic, not Schlick.
 float DielectricFresnel(float cosine, float incidentIndex, float transmittedIndex)
 {
-    if (incidentIndex == transmittedIndex) return 0.0f;
+    if (incidentIndex == transmittedIndex)
+        return 0.0f;
     float c = clamp(cosine, 0.0f, 1.0f);
     float ratio = incidentIndex / transmittedIndex;
     // Keep the small index difference before squaring at grazing incidence.
     float difference = (transmittedIndex - incidentIndex) / transmittedIndex;
     float sum = (transmittedIndex + incidentIndex) / transmittedIndex;
     float transmittedCosineSquared = difference * sum + ratio * ratio * c * c;
-    if (transmittedCosineSquared <= 0.0f) return 1.0f;
+    if (transmittedCosineSquared <= 0.0f)
+        return 1.0f;
     float ct = sqrt(transmittedCosineSquared);
     float incidentNormal = incidentIndex * c, transmittedNormal = transmittedIndex * ct;
     float s = (incidentNormal - transmittedNormal) / (incidentNormal + transmittedNormal);
@@ -21,7 +23,8 @@ float DielectricFresnel(float cosine, float incidentIndex, float transmittedInde
 }
 float ConductorFresnel(float cosine, float relativeIndex, float relativeAbsorption)
 {
-    if (relativeAbsorption == 0.0f) return DielectricFresnel(cosine, 1.0f, relativeIndex);
+    if (relativeAbsorption == 0.0f)
+        return DielectricFresnel(cosine, 1.0f, relativeIndex);
     float c = clamp(cosine, 0.0f, 1.0f), sineSquared = 1.0f - c * c;
     float etaSquared = relativeIndex * relativeIndex, kSquared = relativeAbsorption * relativeAbsorption;
     float realPart = (relativeIndex - 1.0f) * (relativeIndex + 1.0f) + c * c - kSquared;
@@ -39,11 +42,17 @@ bool RefractDirection(float3 view, float3 normal, float indexRatio, thread float
 {
     direction = float3(0.0f);
     float cosine = dot(view, normal);
-    if (cosine < 0.0f) return false;
-    if (indexRatio == 1.0f) { direction = -view; return true; }
+    if (cosine < 0.0f)
+        return false;
+    if (indexRatio == 1.0f)
+    {
+        direction = -view;
+        return true;
+    }
     float projected = indexRatio * cosine;
     float transmittedCosineSquared = (1.0f - indexRatio) * (1.0f + indexRatio) + projected * projected;
-    if (transmittedCosineSquared <= 0.0f) return false;
+    if (transmittedCosineSquared <= 0.0f)
+        return false;
     float transmittedCosine = sqrt(transmittedCosineSquared);
     direction = normal * (indexRatio * cosine - transmittedCosine) - view * indexRatio;
     return true;

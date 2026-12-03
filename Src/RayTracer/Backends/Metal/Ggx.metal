@@ -13,7 +13,8 @@ float GgxProjectedLength(float3 direction, float2 alpha)
 }
 float GgxDistribution(float3 normal, float2 alpha)
 {
-    if (normal.z <= 0.0f) return 0.0f;
+    if (normal.z <= 0.0f)
+        return 0.0f;
     float x = normal.x / alpha.x, y = normal.y / alpha.y;
     float quadratic = x * x + y * y + normal.z * normal.z;
     return 1.0f / (MicrofacetPi * alpha.x * alpha.y * quadratic * quadratic);
@@ -21,19 +22,22 @@ float GgxDistribution(float3 normal, float2 alpha)
 float GgxMasking(float3 direction, float2 alpha)
 {
     float cosine = abs(direction.z);
-    if (cosine == 0.0f) return 0.0f;
+    if (cosine == 0.0f)
+        return 0.0f;
     return 2.0f * cosine / (cosine + GgxProjectedLength(direction, alpha));
 }
 float GgxMaskingShadowing(float3 view, float3 light, float2 alpha)
 {
     float viewCosine = abs(view.z), lightCosine = abs(light.z);
-    if (viewCosine == 0.0f || lightCosine == 0.0f) return 0.0f;
+    if (viewCosine == 0.0f || lightCosine == 0.0f)
+        return 0.0f;
     return 2.0f * viewCosine * lightCosine / (lightCosine * GgxProjectedLength(view, alpha)
         + viewCosine * GgxProjectedLength(light, alpha));
 }
 float GgxVisibleNormalPdf(float3 view, float3 normal, float2 alpha)
 {
-    if (view.z <= 0.0f) return 0.0f;
+    if (view.z <= 0.0f)
+        return 0.0f;
     return GgxDistribution(normal, alpha) * max(0.0f, dot(view, normal)) * 2.0f /
         (view.z + GgxProjectedLength(view, alpha));
 }
@@ -54,13 +58,15 @@ float3 SampleGgxVisibleNormal(float3 view, float2 alpha, float2 variates)
 }
 float GgxReflectionPdf(float3 view, float3 light, float2 alpha)
 {
-    if (view.z <= 0.0f || light.z <= 0.0f) return 0.0f;
+    if (view.z <= 0.0f || light.z <= 0.0f)
+        return 0.0f;
     float3 normal = normalize(view + light);
     return GgxDistribution(normal, alpha) / (2.0f * (view.z + GgxProjectedLength(view, alpha)));
 }
 float GgxReflectionFactor(float3 view, float3 light, float2 alpha)
 {
-    if (view.z <= 0.0f || light.z <= 0.0f) return 0.0f;
+    if (view.z <= 0.0f || light.z <= 0.0f)
+        return 0.0f;
     return GgxDistribution(normalize(view + light), alpha) / (2.0f *
         (light.z * GgxProjectedLength(view, alpha) + view.z * GgxProjectedLength(light, alpha)));
 }

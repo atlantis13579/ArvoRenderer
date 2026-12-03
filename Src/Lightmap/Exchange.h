@@ -17,6 +17,7 @@ struct Vec2 { float X=0,Y=0; };
 struct Vec3 { float X=0,Y=0,Z=0; };
 struct Vec4 { float X=0,Y=0,Z=0,W=0; };
 constexpr uint32_t Missing=0xffffffffu;
+enum LightKind : uint32_t { DirectionalLight=0,PointLight=1,RectangleLight=2,SpotLight=3 };
 struct Vertex { Vec3 Position,Normal; Vec2 UV; Vec4 Color; };
 struct Triangle { std::array<Vertex,3> Corners; uint32_t Material=0,CastShadow=1; };
 struct Material
@@ -28,11 +29,13 @@ struct Material
 struct Texture { uint32_t Width=0,Height=0; std::vector<uint8_t> Pixels; };
 struct Light
 {
-    uint32_t Type=0,CastShadow=1;
+    uint32_t Type=DirectionalLight,CastShadow=1;
     Vec3 Position,Direction,Color;
     float Intensity=1,Range=0;
+    // Rectangle dimensions, or spot inner/outer cone half-angle cosines.
     Vec2 Size={1,1};
-    // Rectangles carry emitted radiance, point lights radiant intensity,
+    // Spot Direction points from emitter to scene.
+    // Rectangles carry emitted radiance, point/spot lights radiant intensity,
     // directional lights perpendicular irradiance. All RGB values are linear.
 };
 struct Receiver { Triangle Surface; std::array<Vec2,3> UV; uint32_t Chart=Missing; };
@@ -64,6 +67,7 @@ struct Result
     std::vector<uint8_t> Kinds;
 };
 static_assert(sizeof(Vertex)==48 && sizeof(Triangle)==152 && sizeof(Material)==56 && sizeof(Settings)==44);
+static_assert(sizeof(Light)==60 && std::is_standard_layout_v<Light> && std::is_trivially_copyable_v<Light>);
 class Stream
 {
     std::fstream File;
@@ -73,22 +77,35 @@ public:
     Stream(const std::filesystem::path& path,bool reading,uint64_t magic):Reading(reading)
     {
         const uint32_t endian=1;
-        if (*reinterpret_cast<const uint8_t*>(&endian)!=1) throw std::runtime_error("Lightmap exchange requires little endian");
+        if (*reinterpret_cast<const uint8_t*>(&endian)!=1)
+            throw std::runtime_error("Lightmap exchange requires little endian");
         File.open(path,std::ios::binary|(reading?std::ios::in:std::ios::out|std::ios::trunc));
-        if (!File) throw std::runtime_error("Cannot open lightmap exchange: "+path.u8string());
-        if (reading) { File.seekg(0,std::ios::end); Remaining=static_cast<uint64_t>(File.tellg()); File.seekg(0); }
+        if (!File)
+            throw std::runtime_error("Cannot open lightmap exchange: "+path.u8string());
+        if (reading)
+        {
+            File.seekg(0, std::ios::end);
+            Remaining = static_cast<uint64_t>(File.tellg());
+            File.seekg(0);
+        }
         uint64_t header=magic; Scalar(header);
-        if (header!=magic) throw std::runtime_error("Unsupported lightmap exchange version");
+        if (header!=magic)
+            throw std::runtime_error("Unsupported lightmap exchange version");
     }
     void Bytes(void* data,size_t size)
     {
         if (Reading)
         {
-            if (size>Remaining) throw std::runtime_error("Truncated lightmap exchange");
-            if(size) File.read(static_cast<char*>(data),size); Remaining-=size;
+            if (size>Remaining)
+                throw std::runtime_error("Truncated lightmap exchange");
+            if (size)
+                File.read(static_cast<char *>(data), size);
+            Remaining -= size;
         }
-        else if(size) File.write(static_cast<const char*>(data),size);
-        if (!File) throw std::runtime_error("Lightmap exchange I/O failed");
+        else if (size)
+            File.write(static_cast<const char *>(data), size);
+        if (!File)
+            throw std::runtime_error("Lightmap exchange I/O failed");
     }
     template<class T> void Scalar(T& value) { static_assert(std::is_trivially_copyable_v<T>); Bytes(&value,sizeof(T)); }
     template<class T> void Vector(std::vector<T>& values)
@@ -97,19 +114,34 @@ public:
         uint64_t count=values.size(); Scalar(count);
         if(count>uint64_t(2)*1024*1024*1024/sizeof(T) || (Reading && count>Remaining/sizeof(T)))
             throw std::runtime_error("Invalid lightmap stream length");
-        if(Reading) values.resize(static_cast<size_t>(count));
+        if(Reading)
+            values.resize(static_cast<size_t>(count));
         Bytes(values.data(),values.size()*sizeof(T));
     }
-    void Finish() { if(Reading && Remaining) throw std::runtime_error("Trailing lightmap data"); File.flush(); if(!File) throw std::runtime_error("Lightmap write failed"); }
+    void Finish()
+    {
+        if (Reading && Remaining)
+            throw std::runtime_error("Trailing lightmap data");
+        File.flush();
+        if (!File)
+            throw std::runtime_error("Lightmap write failed");
+    }
 };
 inline void TransferJob(const std::filesystem::path& path,Job& job,bool reading)
 {
     Stream stream(path,reading,0x31424f4a4d4c5241ull);
     stream.Scalar(job.Options);
     uint32_t textures=static_cast<uint32_t>(job.Textures.size()); stream.Scalar(textures);
-    if(textures>65536) throw std::runtime_error("Too many lightmap textures");
-    if(reading) job.Textures.resize(textures);
-    for(auto& texture:job.Textures) { stream.Scalar(texture.Width); stream.Scalar(texture.Height); stream.Vector(texture.Pixels); }
+    if(textures>65536)
+        throw std::runtime_error("Too many lightmap textures");
+    if(reading)
+        job.Textures.resize(textures);
+    for(Texture& texture:job.Textures)
+    {
+        stream.Scalar(texture.Width);
+        stream.Scalar(texture.Height);
+        stream.Vector(texture.Pixels);
+    }
     stream.Vector(job.Materials); stream.Vector(job.Triangles);
     stream.Scalar(job.EnvironmentSide); stream.Vector(job.EnvironmentFaces); stream.Vector(job.Lights);
     stream.Vector(job.Receivers); stream.Vector(job.Charts); stream.Finish();

@@ -22,7 +22,7 @@ struct Request
 };
 struct Material
 {
-    uint32_t Albedo, Ambient, Specular, Emission, ConductorIndex, ConductorExtinction;
+    uint32_t Albedo, Ambient, Specular, Emission, ConductorIndex, ConductorExtinction, InteriorAbsorption;
 };
 struct Triangle
 {
@@ -32,6 +32,7 @@ struct Geometry
 {
     uint32_t FirstTriangle, TriangleCount;
 };
+// Reserved stores Role for native wavelength-space texture reconstruction.
 struct Texture
 {
     uint32_t FirstTexel = 0, Width = 0, Height = 0, Reserved = 0;
@@ -44,6 +45,7 @@ struct Scene
     // Slot zero is Scene's direct geometry; slot g+1 is Scene::Geometries[g].
     // Instances reference their original geometry; transforms do not alter color.
     std::vector<Geometry> Geometries;
+    // Ordinary textures, environment, then one emitted-radiance image per material.
     std::vector<Texture> Textures;
     std::vector<uint32_t> Texels;
     std::vector<uint32_t> DirectionalLights, PointLights, RectAreaLights;

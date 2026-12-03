@@ -44,6 +44,8 @@ struct alignas(16) PathVertex
     float RelativeIndex;
     unsigned Reserved[2];
     Density Arrival, ReturnToPrevious;
+    float TexCoordX, TexCoordY;
+    uint32_t HasTexCoord, TexturePadding;
 };
 // Vertices use a separate buffer: a complete 35-vertex path exceeds D3D12's
 // maximum structured-buffer stride. VertexBase names its fixed-capacity slot.
@@ -116,7 +118,7 @@ struct alignas(16) FrameControls
     unsigned SortSpan, SortStride, CameraPrefix, Reserved;
 };
 static_assert(sizeof(Density) == 16);
-static_assert(sizeof(PathVertex) == 160 && sizeof(Path) == 112 && sizeof(WalkControls) == 48);
+static_assert(sizeof(PathVertex) == 176 && sizeof(Path) == 112 && sizeof(WalkControls) == 48);
 static_assert(sizeof(Statistics) == 32 && offsetof(PathVertex, Arrival) == 128);
 static_assert(sizeof(CouplingQuery) == 32 && sizeof(CouplingControls) == 48 && sizeof(Contribution) == 32);
 static_assert(sizeof(IndexEntry) == 16 && sizeof(FilmPixel) == 64 && sizeof(Splat) == 16);

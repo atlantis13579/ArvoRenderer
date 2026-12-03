@@ -25,10 +25,12 @@ bool Normalize(const MotionData::Quaternion& source, Quaternion& result)
     double peak = 0;
     for (double value : result)
     {
-        if (!std::isfinite(value)) return false;
+        if (!std::isfinite(value))
+            return false;
         peak = std::max(peak, std::abs(value));
     }
-    if (peak < std::numeric_limits<float>::min()) return false;
+    if (peak < std::numeric_limits<float>::min())
+        return false;
     double square = 0;
     for (double& value : result)
     {
@@ -36,7 +38,8 @@ bool Normalize(const MotionData::Quaternion& source, Quaternion& result)
         square += value * value;
     }
     const double length = std::sqrt(square);
-    for (double& value : result) value /= length;
+    for (double& value : result)
+        value /= length;
     return true;
 }
 Vector Rotate(const Quaternion& rotation, const Vector& point)
@@ -72,7 +75,8 @@ bool SweptLocalBounds(const MotionData::RigidMotion& motion, const std::array<do
         cosine += from[component] * to[component];
     if (cosine < 0)
     {
-        for (double& value : to) value = -value;
+        for (double& value : to)
+            value = -value;
         cosine = -cosine;
     }
     const Vector startAxis{from[0], from[1], from[2]}, endAxis{to[0], to[1], to[2]};
@@ -82,7 +86,8 @@ bool SweptLocalBounds(const MotionData::RigidMotion& motion, const std::array<do
     const double sine = std::hypot(axis[0], axis[1], axis[2]);
     const double angle = 2 * std::atan2(sine, cosine);
     if (sine > 0)
-        for (double& coordinate : axis) coordinate /= sine;
+        for (double& coordinate : axis)
+            coordinate /= sine;
     double radius = 0;
     for (unsigned coordinate = 0; coordinate < low.size(); ++coordinate)
     {
@@ -109,7 +114,8 @@ bool SweptLocalBounds(const MotionData::RigidMotion& motion, const std::array<do
                 const double parallel = axis[coordinate] * projection;
                 const double radial = first[coordinate] - parallel;
                 double extremum = std::atan2(tangent[coordinate], radial);
-                if (extremum < 0) extremum += Pi;
+                if (extremum < 0)
+                    extremum += Pi;
                 if (extremum > 0 && extremum < angle)
                 {
                     const double value = parallel + radial * std::cos(extremum) +
@@ -122,14 +128,15 @@ bool SweptLocalBounds(const MotionData::RigidMotion& motion, const std::array<do
             resultHigh[coordinate] = std::max(resultHigh[coordinate], maximum);
         }
     }
-    const auto a = motion.Transform.Start.Translation, b = motion.Transform.End.Translation;
+    const Arvo::RayTracing::Float3 a = motion.Transform.Start.Translation, b = motion.Transform.End.Translation;
     const double start[]{a.X, a.Y, a.Z}, end[]{b.X, b.Y, b.Z};
     constexpr double FloatOperationBudget = 64;
     constexpr double ErrorProduct = FloatOperationBudget * std::numeric_limits<float>::epsilon();
     constexpr double RelativeMargin = ErrorProduct / (1 - ErrorProduct);
     for (unsigned coordinate = 0; coordinate < resultLow.size(); ++coordinate)
     {
-        if (!std::isfinite(start[coordinate]) || !std::isfinite(end[coordinate])) return false;
+        if (!std::isfinite(start[coordinate]) || !std::isfinite(end[coordinate]))
+            return false;
         const double motionMagnitude = std::max(std::abs(start[coordinate]), std::abs(end[coordinate]));
         const double margin = std::max((radius + motionMagnitude) * RelativeMargin,
                                       FloatOperationBudget * std::numeric_limits<float>::min());

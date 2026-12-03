@@ -32,17 +32,23 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
                       std::string &error, const DxrInstances::Hierarchy *instancePlan)
 {
     ID3D12Device5 *Device = services.Device;
-    const auto &CreateBuffer = services.Allocate;
-    const auto &CreateUploadBuffer = services.Upload;
-    const auto stopped = [&] {
-        if (!services.Cancelled || !services.Cancelled())
-            return false;
-        error = "DXR hardware instance construction was cancelled.";
-        return true;
+    struct StoppedCallable
+    {
+        const HardwareBvhServices& services;
+        std::string& error;
+
+        bool operator()() const
+        {
+            if (!services.Cancelled || !services.Cancelled())
+                return false;
+            error = "DXR hardware instance construction was cancelled.";
+            return true;
+        }
     };
+    const StoppedCallable stopped{services, error};
     if (stopped())
         return false;
-    if (!Device || !commandList || !CreateBuffer || !CreateUploadBuffer ||
+    if (!Device || !commandList || !services.Allocate || !services.Upload ||
         (vertexCount && (!vertices || vertexStride == 0)) || (sphereCount && !sphereBounds))
     {
         error = "DXR hardware BVH construction requires valid device, buffers and allocation services";
@@ -55,42 +61,53 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
     constexpr uint32_t TriangleGroup = 0;
     constexpr uint32_t SphereGroup = 1;
     constexpr uint64_t AccelerationAlignment = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
-    const auto buildBottom = [&](const D3D12_RAYTRACING_GEOMETRY_DESC& geometry,
-                                  Microsoft::WRL::ComPtr<ID3D12Resource>& scratch,
-                                  Microsoft::WRL::ComPtr<ID3D12Resource>& bottom) {
-            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
-            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
-            inputs.NumDescs = 1;
-            inputs.pGeometryDescs = &geometry;
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
-            Device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
-            if (info.ResultDataMaxSizeInBytes == 0)
-            {
-                error = "DXR returned an empty BLAS prebuild description.";
-                return false;
-            }
-            if (!CreateBuffer(AlignUp(info.ScratchDataSizeInBytes, AccelerationAlignment),
-                              D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                              scratch, error) ||
-                !CreateBuffer(AlignUp(info.ResultDataMaxSizeInBytes, AccelerationAlignment),
-                              D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                              bottom, error))
-                return false;
-            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
-            build.Inputs = inputs;
-            build.ScratchAccelerationStructureData =
-                scratch->GetGPUVirtualAddress();
-            build.DestAccelerationStructureData =
-                bottom->GetGPUVirtualAddress();
-            commandList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-            const D3D12_RESOURCE_BARRIER barrier = UavBarrier(bottom.Get());
-            commandList->ResourceBarrier(1, &barrier);
-            return true;
+    struct BuildBottomCallable
+    {
+        ID3D12Device5 *& Device;
+        std::string& error;
+        const HardwareBvhServices& services;
+        const uint64_t& AccelerationAlignment;
+        ID3D12GraphicsCommandList4 *& commandList;
+
+        bool operator()(const D3D12_RAYTRACING_GEOMETRY_DESC& geometry,
+                                      Microsoft::WRL::ComPtr<ID3D12Resource>& scratch,
+                                      Microsoft::WRL::ComPtr<ID3D12Resource>& bottom) const
+        {
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+                inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                inputs.NumDescs = 1;
+                inputs.pGeometryDescs = &geometry;
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+                Device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+                if (info.ResultDataMaxSizeInBytes == 0)
+                {
+                    error = "DXR returned an empty BLAS prebuild description.";
+                    return false;
+                }
+                if (!services.Allocate(AlignUp(info.ScratchDataSizeInBytes, AccelerationAlignment),
+                                  D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                  scratch, error) ||
+                    !services.Allocate(AlignUp(info.ResultDataMaxSizeInBytes, AccelerationAlignment),
+                                  D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                  bottom, error))
+                    return false;
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+                build.Inputs = inputs;
+                build.ScratchAccelerationStructureData =
+                    scratch->GetGPUVirtualAddress();
+                build.DestAccelerationStructureData =
+                    bottom->GetGPUVirtualAddress();
+                commandList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                const D3D12_RESOURCE_BARRIER barrier = UavBarrier(bottom.Get());
+                commandList->ResourceBarrier(1, &barrier);
+                return true;
+        }
     };
+    const BuildBottomCallable buildBottom{Device, error, services, AccelerationAlignment, commandList};
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
     const size_t objectCount = instancePlan ? instancePlan->Objects.size() : 1;
     resources.BottomLevel.resize(objectCount);
@@ -145,14 +162,14 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
         const size_t object = instancePlan ? instancePlan->Records[placement].Geometry.ObjectIndex : 0;
         for (uint32_t group : {TriangleGroup, SphereGroup})
         {
-            auto* bottom = resources.BottomLevel[object][group].Get();
+            ID3D12Resource* bottom = resources.BottomLevel[object][group].Get();
             if (!bottom)
                 continue;
             const bool moving = instancePlan && instancePlan->Records[placement].Motion.Enabled;
             if (moving)
             {
-                const auto& motion = instancePlan->Records[placement].Motion;
-                const auto& source = *instancePlan->Objects[object];
+                const Arvo::RayTracing::MotionData::RigidMotion& motion = instancePlan->Records[placement].Motion;
+                const Arvo::RayTracing::SceneGeometry& source = *instancePlan->Objects[object];
                 const size_t count = group == TriangleGroup ? source.Triangles.size() : source.Spheres.size();
                 std::vector<D3D12_RAYTRACING_AABB> swept(count);
                 constexpr size_t CancellationPeriod = 256;
@@ -163,11 +180,11 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
                     std::array<double, 3> low{}, high{};
                     if (group == TriangleGroup)
                     {
-                        const auto& triangle = source.Triangles[primitive];
+                        const Arvo::RayTracing::Triangle& triangle = source.Triangles[primitive];
                         const std::array<Float3, 3> corners{triangle.Position0, triangle.Position1, triangle.Position2};
                         low.fill(INFINITY);
                         high.fill(-INFINITY);
-                        for (const auto p : corners)
+                        for (const Arvo::RayTracing::Float3 p : corners)
                         {
                             const double coordinates[]{p.X, p.Y, p.Z};
                             for (size_t axis = 0; axis < low.size(); ++axis)
@@ -179,7 +196,7 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
                     }
                     else
                     {
-                        const auto& sphere = source.Spheres[primitive];
+                        const Arvo::RayTracing::Sphere& sphere = source.Spheres[primitive];
                         const double center[]{sphere.Center.X, sphere.Center.Y, sphere.Center.Z};
                         for (size_t axis = 0; axis < low.size(); ++axis)
                         {
@@ -206,7 +223,7 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
                     }
                     swept[primitive] = {minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]};
                 }
-                if (!CreateUploadBuffer(swept.data(), swept.size() * sizeof(swept.front()),
+                if (!services.Upload(swept.data(), swept.size() * sizeof(swept.front()),
                                         resources.MotionBounds[placement][group], error))
                     return false;
                 D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
@@ -237,7 +254,7 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
     }
     if (instances.empty())
         return true;
-    if (!CreateUploadBuffer(instances.data(), instances.size() * sizeof(instances.front()),
+    if (!services.Upload(instances.data(), instances.size() * sizeof(instances.front()),
                             resources.Instances, error))
         return false;
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
@@ -253,10 +270,10 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
         error = "DXR returned an empty TLAS prebuild description.";
         return false;
     }
-    if (!CreateBuffer(AlignUp(info.ScratchDataSizeInBytes, AccelerationAlignment), D3D12_HEAP_TYPE_DEFAULT,
+    if (!services.Allocate(AlignUp(info.ScratchDataSizeInBytes, AccelerationAlignment), D3D12_HEAP_TYPE_DEFAULT,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                       resources.TopScratch, error) ||
-        !CreateBuffer(AlignUp(info.ResultDataMaxSizeInBytes, AccelerationAlignment), D3D12_HEAP_TYPE_DEFAULT,
+        !services.Allocate(AlignUp(info.ResultDataMaxSizeInBytes, AccelerationAlignment), D3D12_HEAP_TYPE_DEFAULT,
                       D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, resources.TopLevel, error))
         return false;

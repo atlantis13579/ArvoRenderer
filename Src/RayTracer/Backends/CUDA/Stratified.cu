@@ -1,6 +1,11 @@
 __device__ unsigned int StratifiedGcd(unsigned int a, unsigned int b)
 {
-    while (b != 0u) { const unsigned int remainder = a % b; a = b; b = remainder; }
+    while (b != 0u)
+    {
+        const unsigned int remainder = a % b;
+        a = b;
+        b = remainder;
+    }
     return a;
 }
 
@@ -12,7 +17,8 @@ __device__ float2 StratifiedSample(SampleContext context, unsigned int dimension
     const unsigned int count = context.SampleCount;
     const unsigned int key = Hash(context.PixelSeed ^ dimension);
     unsigned int multiplier = key % count;
-    while (StratifiedGcd(multiplier, count) != 1u) multiplier = (multiplier + 1u) % count;
+    while (StratifiedGcd(multiplier, count) != 1u)
+        multiplier = (multiplier + 1u) % count;
     const unsigned int stratum = (context.SampleIndex * multiplier + Hash(key) % count) % count;
     const unsigned int rows = static_cast<unsigned int>(sqrtf(static_cast<float>(count)));
     const unsigned int columns = count / rows;

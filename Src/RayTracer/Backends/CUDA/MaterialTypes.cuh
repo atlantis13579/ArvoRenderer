@@ -11,12 +11,19 @@ struct alignas(16) PackedMaterial
     unsigned DiffuseTextureIndex;
     unsigned SampledEmitter;
     unsigned Model;
-    unsigned Padding;
+    float ExteriorAbbeNumber;
     Vec4 Optical; // GGX slope, exterior index, interior index, reserved.
     Vec4 ConductorIndex;
     Vec4 ConductorExtinction;
+    unsigned NormalTextureIndex, OpacityTextureIndex;
+    float Opacity, AlphaCutoff, NormalScale;
+    unsigned RoughnessTextureIndex;
+    unsigned EmissionTextureIndex;
+    float InteriorAbbeNumber;
+    Vec4 InteriorAbsorption;
 };
-static_assert(sizeof(PackedMaterial) == 128 && offsetof(PackedMaterial, Optical) == 80 &&
+static_assert(sizeof(PackedMaterial) == 176 && offsetof(PackedMaterial, Optical) == 80 &&
                   offsetof(PackedMaterial, ConductorIndex) == 96 &&
-                  offsetof(PackedMaterial, ConductorExtinction) == 112,
+                  offsetof(PackedMaterial, ConductorExtinction) == 112 &&
+                  offsetof(PackedMaterial, InteriorAbsorption) == 160,
               "CUDA material ABI mismatch.");

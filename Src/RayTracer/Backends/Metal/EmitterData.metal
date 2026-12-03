@@ -20,5 +20,8 @@ struct PackedEmitter
     packed_float3 AxisY;
     uint Flags;
     packed_float3 AxisZ;
-    uint Reserved;
+    float SelectionCdf;
+    float2 TexCoord0, TexCoord1, TexCoord2;
+    uint MaterialIndex;
+    float SelectionProbability;
 };

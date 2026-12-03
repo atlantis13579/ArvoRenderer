@@ -1,3 +1,4 @@
+#include "EnvironmentDeclarations.hlsl"
 // Independent compute emitted-ray sampler. PBRT 3e, section 16.1.2,
 // "The Path-Space Measurement Equation". Source selection is external.
 // Delta position/direction entries in a sample are probability masses; PDF()
@@ -51,7 +52,8 @@ float2 EmissionGradientWeights(EmissionSource source)
 {
     float3 largest = max(source.BackgroundTop,source.BackgroundBottom);
     float scale = max(largest.x,max(largest.y,largest.z));
-    if (!(scale > 0)) return float2(0,0);
+    if (!(scale > 0))
+        return float2(0, 0);
     float2 luminance = float2(dot(source.BackgroundBottom/scale,EmissionLuminance),
                              dot(source.BackgroundTop/scale,EmissionLuminance));
     return luminance/(luminance.x+luminance.y);
@@ -64,17 +66,21 @@ float EmissionGradientPdf(float2 weights, float outwardY)
 // direction points OUT of the emitter; directional direction points TO light.
 float2 LightEmissionPdf(EmissionSource source, EmissionDomain domain, float3 direction)
 {
-    if (source.Kind == EmissionPoint) return float2(0,1/(4*EmissionPi));
+    if (source.Kind == EmissionPoint)
+        return float2(0, 1 / (4 * EmissionPi));
     if (source.Kind == EmissionRectangle)
     {
-        if (!(source.Size.x > 0 && source.Size.y > 0)) return float2(0,0);
+        if (!(source.Size.x > 0 && source.Size.y > 0))
+            return float2(0, 0);
         return float2(1/(source.Size.x*source.Size.y),max(0,dot(normalize(source.Direction),direction))/EmissionPi);
     }
-    if (!(domain.Radius > 0)) return float2(0,0);
+    if (!(domain.Radius > 0))
+        return float2(0, 0);
     float areaPdf = 1/(EmissionPi*domain.Radius*domain.Radius);
-    if (source.Kind == EmissionDirectional) return float2(areaPdf,0);
+    if (source.Kind == EmissionDirectional)
+        return float2(areaPdf, 0);
     if (source.Kind == EmissionEnvironment)
-        return float2(areaPdf,EmissionGradientPdf(EmissionGradientWeights(source),-direction.y));
+        return float2(areaPdf,HasEnvironmentMap() ? EnvironmentMapPdf(-direction) : EmissionGradientPdf(EmissionGradientWeights(source),-direction.y));
     return float2(0,0);
 }
 // Finite/nonnegative scene inputs, nonzero axes, random pairs in [0,1).
@@ -95,7 +101,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
     }
     if (source.Kind == EmissionRectangle)
     {
-        if (!(source.Size.x > 0 && source.Size.y > 0)) return result;
+        if (!(source.Size.x > 0 && source.Size.y > 0))
+            return result;
         result.Normal = normalize(source.Direction);
         LightEmissionFrame frame=EmissionFrame(result.Normal);
         float3 tangent=frame.Tangent,bitangent=frame.Bitangent;
@@ -103,7 +110,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
         result.Origin = source.Position+tangent*offset.x+bitangent*offset.y;
         float2 disk = EmissionDisk(directionU);
         float cosine = sqrt(max(0,1-directionU.x));
-        if (!(cosine > 0)) return EmptyLightEmission();
+        if (!(cosine > 0))
+            return EmptyLightEmission();
         result.Direction = tangent*disk.x+bitangent*disk.y+result.Normal*cosine;
         result.PositionPdf = 1/(source.Size.x*source.Size.y); result.DirectionPdf = cosine/EmissionPi;
         result.Value = source.Strength*result.PositionPdf;
@@ -112,7 +120,8 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
         result.Flags = EmissionValid;
         return result;
     }
-    if (!(domain.Radius > 0)) return result;
+    if (!(domain.Radius > 0))
+        return result;
     float3 outward;
     if (source.Kind == EmissionDirectional)
     {
@@ -122,19 +131,30 @@ EmissionSample SampleLightEmission(EmissionSource source, EmissionDomain domain,
     }
     else if (source.Kind == EmissionEnvironment)
     {
-        float2 weights = EmissionGradientWeights(source);
-        if (!(weights.x+weights.y > 0)) return result;
-        float u = directionU.x;
-        // Rationalized inverse of the gradient CDF, including equal endpoint luminance.
-        float denominator = weights.x+sqrt((1-u)*weights.x*weights.x+u*weights.y*weights.y);
-        float q = denominator > 0 ? saturate(u/denominator) : 0;
-        outward = EmissionLatitude(2*q-1,directionU.y);
-        result.DirectionPdf = EmissionGradientPdf(weights,outward.y);
-        if (!(result.DirectionPdf > 0)) return EmptyLightEmission();
-        result.Value = (1-q)*source.BackgroundBottom+q*source.BackgroundTop;
+        if (HasEnvironmentMap())
+        {
+            outward = SampleEnvironmentMap(directionU, result.DirectionPdf);
+            result.Value = EnvironmentMapRadiance(outward);
+        }
+        else
+        {
+            float2 weights = EmissionGradientWeights(source);
+            if (!(weights.x + weights.y > 0))
+                return result;
+            float u = directionU.x;
+            // Rationalized inverse of the gradient CDF, including equal endpoint luminance.
+            float denominator = weights.x+sqrt((1-u)*weights.x*weights.x+u*weights.y*weights.y);
+            float q = denominator > 0 ? saturate(u/denominator) : 0;
+            outward = EmissionLatitude(2*q-1,directionU.y);
+            result.DirectionPdf = EmissionGradientPdf(weights,outward.y);
+            if (!(result.DirectionPdf > 0))
+                return EmptyLightEmission();
+            result.Value = (1-q)*source.BackgroundBottom+q*source.BackgroundTop;
+        }
         result.Flags = EmissionValid|EmissionInfinite;
     }
-    else return result;
+    else
+        return result;
     LightEmissionFrame frame=EmissionFrame(outward);
     float3 tangent=frame.Tangent,bitangent=frame.Bitangent;
     float2 disk = EmissionDisk(positionU);

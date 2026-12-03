@@ -8,6 +8,7 @@ namespace Arvo::Distributed
 struct FilmTile
 {
     RayTracing::LinearFilm Film;
+    std::vector<RayTracing::Float3> ReconstructedRadiance;
     RayTracing::GeometryGuideImage Geometry;
     uint32_t FullWidth = 0, FullHeight = 0, X = 0, Y = 0;
     RayTracing::BackendType Backend = RayTracing::BackendType::CPU;
@@ -21,7 +22,7 @@ struct FilmTile
 inline constexpr size_t FilmHeaderBytes = 76, FilmPixelBytes = 20, GuidePixelBytes = 56;
 inline constexpr uint32_t MaximumFilmTileSide = 1024;
 inline constexpr size_t MaximumFilmTileBytes =
-    FilmHeaderBytes + size_t(MaximumFilmTileSide) * MaximumFilmTileSide * (FilmPixelBytes + GuidePixelBytes);
+    FilmHeaderBytes + size_t(MaximumFilmTileSide) * MaximumFilmTileSide * (FilmPixelBytes + GuidePixelBytes + 24);
 uint64_t FilmRequestHash(const std::string& canonicalRequest);
 Http::Bytes EncodeFilmTile(const FilmTile& tile);
 FilmTile DecodeFilmTile(const Http::Bytes& bytes);

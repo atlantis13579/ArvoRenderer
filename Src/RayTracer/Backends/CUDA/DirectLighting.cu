@@ -19,22 +19,32 @@ struct PhysicalScene
 #endif
     float SceneTime = 0;
 };
+#include "EnvironmentLighting.cu"
+
 __device__ Vec3 PhysicalMediumBeam(const PhysicalScene& scene, const PhysicalSurface& surface,
-                                   Vec3 position, Vec3 direction, float distance, float currentInterior)
+                                   Vec3 position, Vec3 direction, float distance, float currentInterior,
+                                   Vec3 currentAbsorption)
 {
 #if defined(ARVO_PARTICIPATING_MEDIA)
     const float boundaryMeanFreePath = surface.Material.Optical.W;
     const float meanFreePath = boundaryMeanFreePath > 0
         ? (Dot(surface.Geometry, direction) < 0 ? boundaryMeanFreePath : 0) : currentInterior;
+    const Vec3 boundaryAbsorption = ToVec3(surface.Material.InteriorAbsorption);
+    const bool absorbing = boundaryAbsorption.X > 0 || boundaryAbsorption.Y > 0 || boundaryAbsorption.Z > 0;
+    const Vec3 absorption = absorbing ?
+        (Dot(surface.Geometry, direction) < 0 ? boundaryAbsorption : Vec3{}) : currentAbsorption;
+    const Vec3 beer{expf(-distance * absorption.X), expf(-distance * absorption.Y),
+                    expf(-distance * absorption.Z)};
     if (meanFreePath > 0)
     {
         const float attenuation = expf(-distance / meanFreePath);
-        return {attenuation, attenuation, attenuation};
+        return Multiply(beer, attenuation);
     }
     const float3 value = MediumTransmission(scene.Medium, make_float3(position.X, position.Y, position.Z),
         make_float3(direction.X, direction.Y, direction.Z), 0, distance);
-    return {value.x, value.y, value.z};
+    return Multiply(beer, Vec3{value.x, value.y, value.z});
 #else
+    (void)currentAbsorption;
     return {1, 1, 1};
 #endif
 }
@@ -69,7 +79,7 @@ __device__ Vec3 PhysicalDirectLighting(const PhysicalScene& scene, const PackedL
                                        const PhysicalSurface& surface, Vec3 position,
                                        const SampleContext& samples, unsigned bounce,
                                        unsigned long long& shadowRays, unsigned long long& primitiveTests,
-                                       float interiorMeanFreePath = 0)
+                                       float interiorMeanFreePath = 0, Vec3 interiorAbsorption = {})
 {
     const unsigned flags = scene.Frame->TransportFlags;
     const bool importance = (flags & ImportanceBit) != 0;
@@ -107,7 +117,8 @@ __device__ Vec3 PhysicalDirectLighting(const PhysicalScene& scene, const PackedL
             const float weight = intensity * fabsf(Dot(surface.Normal, direction)) * visibility;
             const float distance = endpoint ? sqrtf(Dot(Subtract(*endpoint, position), Subtract(*endpoint, position))) : MaximumRayDistance;
             result = Add(result, Multiply(Multiply(Multiply(evaluation.Value, light.Color),
-                PhysicalMediumBeam(scene, surface, position, direction, distance, interiorMeanFreePath)), weight));
+                PhysicalMediumBeam(scene, surface, position, direction, distance, interiorMeanFreePath,
+                                   interiorAbsorption)), weight));
             continue;
         }
         const float area = light.Width * light.Height;
@@ -145,7 +156,8 @@ __device__ Vec3 PhysicalDirectLighting(const PhysicalScene& scene, const PackedL
                                                         light.CastShadows != 0, shadowRays, primitiveTests);
             const float weight = fabsf(Dot(surface.Normal, direction)) * mis * visibility / countedPdf;
             result = Add(result, Multiply(Multiply(Multiply(evaluation.Value, emitted),
-                PhysicalMediumBeam(scene, surface, position, direction, sqrtf(distanceSquared), interiorMeanFreePath)), weight));
+                PhysicalMediumBeam(scene, surface, position, direction, sqrtf(distanceSquared),
+                                   interiorMeanFreePath, interiorAbsorption)), weight));
         }
         if (delta || !nee || ((flags >> MisShift) & MisMask) != NoMis)
         {
@@ -175,7 +187,44 @@ __device__ Vec3 PhysicalDirectLighting(const PhysicalScene& scene, const PackedL
             const float visibility = PhysicalVisibility(scene, surface, position, sample.Direction, &endpoint,
                                                         light.CastShadows != 0, shadowRays, primitiveTests);
             result = Add(result, Multiply(Multiply(Multiply(sample.Weight, emitted),
-                PhysicalMediumBeam(scene, surface, position, sample.Direction, distance, interiorMeanFreePath)), mis * visibility));
+                PhysicalMediumBeam(scene, surface, position, sample.Direction, distance,
+                                   interiorMeanFreePath, interiorAbsorption)), mis * visibility));
+        }
+    }
+    const ArvoCudaEnvironment::View environment = ArvoCudaEnvironment::Read(*scene.Frame);
+    if (ArvoCudaEnvironment::Has(environment))
+    {
+        const unsigned domain = (bounce + 1u) * BounceSeedMultiplier ^ 0x454e564cu;
+        if (nee && !delta)
+        {
+            float pdf = 0;
+            const Vec3 direction = EnvironmentVector(ArvoCudaEnvironment::Sample(environment, Sample2D(samples, domain), pdf));
+            if (pdf > 0)
+            {
+                const PhysicalEvaluation evaluation = EvaluatePhysical(surface, direction, importance);
+                const float weight = MisWeight(pdf, evaluation.Pdf, flags) * fabsf(Dot(surface.Normal, direction)) / pdf;
+                const float visible = PhysicalVisibility(scene, surface, position, direction, nullptr, true, shadowRays, primitiveTests);
+                const Vec3 emitted = Multiply(DirectEnvironmentRadiance(scene, direction),
+                    PhysicalMediumBeam(scene, surface, position, direction, MaximumRayDistance,
+                                       interiorMeanFreePath, interiorAbsorption));
+                result = Add(result, Multiply(Multiply(evaluation.Value, emitted), weight * visible));
+            }
+        }
+        if (delta || !nee || ((flags >> MisShift) & MisMask) != NoMis)
+        {
+            const unsigned dimension = domain ^ DirectBsdfScramble;
+            const PhysicalSample event = SamplePhysical(surface, Sample2D(samples, dimension),
+                Sample2D(samples, dimension ^ LobeSelectionScramble).x, importance);
+            if (event.Event != 0 && event.Pdf > 0)
+            {
+                const float weight = (event.Event & ArvoCuda::ScatteringDelta) != 0 || !nee ? 1 :
+                    MisWeight(event.Pdf, ArvoCudaEnvironment::Pdf(environment, EnvironmentDirection(event.Direction)), flags);
+                const float visible = PhysicalVisibility(scene, surface, position, event.Direction, nullptr, true, shadowRays, primitiveTests);
+                const Vec3 emitted = Multiply(DirectEnvironmentRadiance(scene, event.Direction),
+                    PhysicalMediumBeam(scene, surface, position, event.Direction, MaximumRayDistance,
+                                       interiorMeanFreePath, interiorAbsorption));
+                result = Add(result, Multiply(Multiply(event.Weight, emitted), weight * visible));
+            }
         }
     }
     return result;

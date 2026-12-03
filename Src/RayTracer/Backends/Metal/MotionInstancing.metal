@@ -6,8 +6,8 @@ void InverseMotionCoordinates(MotionPose pose, thread WideMath::Number* value)
     const WideMath::Number q[3] = {WideMath::FromFloat(-pose.Rotation.X),
         WideMath::FromFloat(-pose.Rotation.Y), WideMath::FromFloat(-pose.Rotation.Z)};
     WideMath::Number tangent[3];
-    const auto twice = WideMath::FromFloat(2);
-    const auto w = WideMath::FromFloat(pose.Rotation.W);
+    const WideMath::Number twice = WideMath::FromFloat(2);
+    const WideMath::Number w = WideMath::FromFloat(pose.Rotation.W);
     for (uint component = 0; component < 3; ++component)
     {
         const uint next = (component + 1) % 3, last = (component + 2) % 3;

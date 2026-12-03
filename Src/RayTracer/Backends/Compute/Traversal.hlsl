@@ -21,7 +21,8 @@ bool IntersectGeometry(RayData ray, GeometryRange geometry, bool anyHit, inout H
 #include "Instancing.hlsl"
 bool IntersectScene(RayData ray, bool anyHit, inout HitData hit, inout uint2 primitiveTests, float sceneTime = 0)
 {
-    if (InstanceNodeCount != 0u) return IntersectInstances(ray, anyHit, hit, primitiveTests, sceneTime);
+    if (InstanceNodeCount != 0u)
+        return IntersectInstances(ray, anyHit, hit, primitiveTests, sceneTime);
     GeometryRange geometry = (GeometryRange)0;
     geometry.NodeCount = NodeCount;
     geometry.TriangleCount = TriangleCount;

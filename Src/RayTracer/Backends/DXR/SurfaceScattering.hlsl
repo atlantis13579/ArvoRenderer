@@ -1,3 +1,4 @@
+float4 SurfaceDataTexture(uint index, float2 uv);
 // DXR world-space scattering. The payload's geometric side selects the medium;
 // interpolated normals orient the lobe, never the dielectric boundary itself.
 // Local BSDFs use unit directions pointing away from the surface and view.z > 0.
@@ -28,6 +29,11 @@ SurfaceBsdf MakeSurfaceBsdf(MaterialData material, Payload hit, float3 view, flo
 {
     SurfaceBsdf surface;
     surface.Material = material;
+    if ((hit.Flags & SurfaceTexCoordFlag) != 0 && material.RoughnessTextureIndex < TextureCount)
+    {
+        const float slope = material.Optical.x * saturate(SurfaceDataTexture(material.RoughnessTextureIndex, hit.TexCoord).x);
+        surface.Material.Optical.x = slope > 0 ? max(0.001f, slope) : 0;
+    }
     const bool front = (hit.Flags & SurfaceFrontFaceFlag) != 0u;
     surface.GeometricNormal = front ? hit.GeometricNormal : -hit.GeometricNormal;
     surface.Normal = hit.Normal;
@@ -84,7 +90,8 @@ float SurfaceAdjointCorrection(SurfaceBsdf surface, float3 direction)
 {
     // The adjoint is an energy correction; PDFs retain the original measure.
     // A zero geometric/view or shading/light cosine contributes no finite path.
-    if (surface.Mode == TransportRadiance) return 1;
+    if (surface.Mode == TransportRadiance)
+        return 1;
     const float denominator = surface.ViewGeometryCosine * abs(dot(surface.Normal, direction));
     return denominator > 0 ? abs(surface.View.z * dot(direction, surface.GeometricNormal)) / denominator : 0;
 }
@@ -92,7 +99,8 @@ SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 direction)
 {
     SurfaceEvaluation result = (SurfaceEvaluation)0;
     const float3 local = SurfaceLocal(surface, direction);
-    if (!SurfaceDirectionValid(surface, direction, local.z) || surface.View.z <= 0) return result;
+    if (!SurfaceDirectionValid(surface, direction, local.z) || surface.View.z <= 0)
+        return result;
     const bool importance = (TransportFlags & ImportanceBit) != 0u;
     const float2 alpha = surface.Material.Optical.xx;
     if (surface.Material.Model == MaterialDiffuse)
@@ -123,7 +131,8 @@ SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 direction)
 SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVariate)
 {
     SurfaceSample result = (SurfaceSample)0;
-    if (surface.View.z <= 0) return result;
+    if (surface.View.z <= 0)
+        return result;
     const bool importance = (TransportFlags & ImportanceBit) != 0u;
     const bool uniformProposal = !importance && !SurfaceDelta(surface) && surface.Material.Model != MaterialDiffuse;
     const float2 alpha = surface.Material.Optical.xx;
@@ -142,7 +151,8 @@ SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVari
         const float cosine = glass ? 1 - 2 * variates.x : 1 - variates.x;
         // A frame roundtrip must not turn this zero-measure horizon into a tiny
         // cosine that the adjoint then amplifies into finite sample energy.
-        if (cosine == 0) return result;
+        if (cosine == 0)
+            return result;
         const float radial = sqrt(max(0, 1 - cosine * cosine));
         const float azimuth = 2 * Pi * variates.y;
         event.Direction = float3(radial * cos(azimuth), radial * sin(azimuth), cosine);
@@ -175,9 +185,11 @@ SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobeVari
         // half-vector can lose its tiny refractive difference through cancellation.
         value = event.Value.xxx;
     }
-    if (event.Event == 0u || event.Pdf <= 0) return result;
+    if (event.Event == 0u || event.Pdf <= 0)
+        return result;
     const float3 world = SurfaceWorld(surface, event.Direction);
-    if (!SurfaceDirectionValid(surface, world, event.Direction.z)) return result;
+    if (!SurfaceDirectionValid(surface, world, event.Direction.z))
+        return result;
     result.Direction = world;
     const float correction = uniformProposal ? 1 : SurfaceAdjointCorrection(surface, world);
     result.Weight = value * (abs(event.Direction.z) / event.Pdf * correction);

@@ -15,7 +15,8 @@ struct alignas(16) GuideControls
 {
     unsigned Width, Height, FullWidth, FullHeight, TileX, TileY, Begin, Count;
     float Px, Py, Pz, Fov, Tx, Ty, Tz, Minimum, Ux, Uy, Uz, Maximum;
-    unsigned Reserved[4];
+    float PixelAspectRatio;
+    unsigned Reserved[3];
 };
 struct GuideRay
 {
@@ -89,7 +90,8 @@ extern "C" __global__ void ArvoGenerateGeometryGuideRays(GuideRay* rays, unsigne
     const float3 right = Unit(CrossGuide(forward, make_float3(controls.Ux, controls.Uy, controls.Uz)));
     const float3 up = CrossGuide(right, forward);
     const float halfHeight = tanf(controls.Fov * Pi / (2 * HalfTurnDegrees));
-    const float halfWidth = halfHeight * float(controls.FullWidth) / float(controls.FullHeight);
+    const float halfWidth = halfHeight * float(controls.FullWidth) / float(controls.FullHeight) *
+        controls.PixelAspectRatio;
     const float x = float(index % controls.Width + controls.TileX) + PixelMidpoint;
     const float y = float(index / controls.Width + controls.TileY) + PixelMidpoint;
     const float sx = (2 * x / controls.FullWidth - 1) * halfWidth;

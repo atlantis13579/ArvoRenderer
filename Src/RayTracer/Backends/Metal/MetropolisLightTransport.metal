@@ -167,6 +167,7 @@ void IncrementCounter(thread uint2& value)
         ++value.y;
 }
 #include "TraversalTypes.metal"
+#include "SurfaceTextures.metal"
 #include "Triangle.metal"
 #include "Sphere.metal"
 #include "Bvh.metal"
@@ -227,10 +228,8 @@ float3 TextureColor(CameraMap map, PackedTextureDescriptor image, int x, int y)
 {
     x = (x % int(image.Width) + int(image.Width)) % int(image.Width);
     y = (y % int(image.Height) + int(image.Height)) % int(image.Height);
-    uint texel = map.Texels[image.OffsetTexels + uint(y) * image.Width + uint(x)];
-    const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(LinearChannel(texel & ByteMask), LinearChannel((texel >> GreenShift) & ByteMask),
-                  LinearChannel((texel >> BlueShift) & ByteMask));
+    return TextureReadReflectance(map.Texels, image.OffsetTexels +
+        (uint(y) * image.Width + uint(x)) * TextureWordStride(image.Format), image.Format);
 }
 float3 SurfaceColor(CameraMap map, HitData hit)
 {
@@ -240,7 +239,7 @@ float3 SurfaceColor(CameraMap map, HitData hit)
         return hit.Color;
     PackedTextureDescriptor image = map.Textures[texture];
     if (!image.Width || !image.Height || image.OffsetTexels > map.Frame->TextureTexelCount ||
-        image.Height > (map.Frame->TextureTexelCount - image.OffsetTexels) / image.Width)
+        image.Height > (map.Frame->(TextureTexelCount - image.OffsetTexels) / TextureWordStride(image.Format)) / image.Width)
         return hit.Color;
     float x = fract(hit.TexCoord.x) * image.Width - 0.5f, y = fract(1 - hit.TexCoord.y) * image.Height - 0.5f;
     int column = int(floor(x)), row = int(floor(y));
@@ -277,11 +276,13 @@ uint SurfaceSource(CameraMap map, uint primitive, bool infinite)
             return index;
     return InvalidPrimitiveIndex;
 }
-float3 SourceRadiance(PackedEmitter source, float3 emittedDirection)
+float3 SourceRadiance(EnvironmentMapData environment, PackedEmitter source, float3 emittedDirection)
 {
     if (source.Kind == PackedEmitterEnvironment)
-        return mix(float3(source.BackgroundBottom), float3(source.BackgroundTop),
-                   (1 - emittedDirection.y) / 2);
+    {
+        return EnvironmentRadiance(environment, float3(source.BackgroundBottom),
+                                   float3(source.BackgroundTop), -emittedDirection);
+    }
     if (source.Kind == PackedEmitterRectangle)
         return dot(float3(source.Direction), emittedDirection) > 0
                    ? float3(source.Strength) / (source.Width * source.Height)
@@ -324,7 +325,7 @@ float3 DirectContribution(CameraMap map, thread const PrimaryVector& primary, ui
                           thread ThreadStatistics& statistics)
 {
     EmitterEndpoint sampled =
-        SampleEmitterEndpoint(map.Sources, map.Controls->Sources, WorldBounds(map),
+        SampleEmitterEndpoint(map.Geometry.Object.Surface, map.Sources, map.Controls->Sources, WorldBounds(map),
                               Coordinate(primary, dimensions + SourceDimension),
                               Coordinates(primary, dimensions + EmitterPositionDimension),
                               Coordinates(primary, dimensions + EmitterDirectionDimension));
@@ -357,12 +358,13 @@ float3 DirectContribution(CameraMap map, thread const PrimaryVector& primary, ui
     float weight =
         delta ? 1 : StrategyWeight(map.Frame->TransportFlags, angular, scattering.Pdf * continuous);
     float3 value =
-        scattering.Value * SourceRadiance(map.Sources[sampled.EmitterIndex], -connection.Direction) *
+        scattering.Value * (IsSurfaceEmitter(map.Sources[sampled.EmitterIndex]) ? light.Value : SourceRadiance(ReadEnvironmentMap(map.Textures, map.Texels, map.Frame->TextureCount), map.Sources[sampled.EmitterIndex], -connection.Direction)) *
         (abs(dot(surface.Normal, connection.Direction)) * continuous * geometry * weight / proposal);
     float connectionMeanFreePath = surface.Material.Optical.w > 0
         ? (dot(surface.GeometricNormal, connection.Direction) < 0 ? surface.Material.Optical.w : 0)
         : currentInterior;
-    if (connectionMeanFreePath > 0) value *= exp(float3(-beamDistance / connectionMeanFreePath));
+    if (connectionMeanFreePath > 0)
+        value *= exp(float3(-beamDistance / connectionMeanFreePath));
     if (!all(isfinite(value)) || !Nonzero(value))
         return value;
     connection.Origin = SurfaceOffset(surface, point, connection.Direction);
@@ -383,42 +385,48 @@ float3 InteriorContribution(CameraMap map, thread const PrimaryVector& primary, 
                             float3 point, float3 incoming, PackedMaterial interior,
                             thread ThreadStatistics& statistics)
 {
-    EmitterEndpoint sampled = SampleEmitterEndpoint(map.Sources, map.Controls->Sources, WorldBounds(map),
+    EmitterEndpoint sampled = SampleEmitterEndpoint(map.Geometry.Object.Surface, map.Sources, map.Controls->Sources, WorldBounds(map),
         Coordinate(primary, dimensions + SourceDimension),
         Coordinates(primary, dimensions + EmitterPositionDimension),
         Coordinates(primary, dimensions + EmitterDirectionDimension));
     EmissionSample light = sampled.Emission;
-    if (!(light.Flags & EmissionValid)) return float3(0);
+    if (!(light.Flags & EmissionValid))
+        return float3(0);
     bool infinite = (light.Flags & EmissionInfinite) != 0;
     bool pointSource = (light.Flags & EmissionDeltaPosition) != 0;
     bool delta = (light.Flags & (EmissionDeltaPosition | EmissionDeltaDirection)) != 0;
-    if (!delta && !(map.Frame->TransportFlags & NeeBit)) return float3(0);
+    if (!delta && !(map.Frame->TransportFlags & NeeBit))
+        return float3(0);
     RayData connection{point, -light.Direction, RayEpsilon, MaximumRayDistance};
     float distance = MaximumRayDistance, geometry = 1;
     if (!infinite)
     {
         float3 separation = light.Origin - point;
         float squared = dot(separation, separation);
-        if (!(squared > 0) || !isfinite(squared)) return float3(0);
+        if (!(squared > 0) || !isfinite(squared))
+            return float3(0);
         distance = sqrt(squared);
         connection.Direction = separation / distance;
         geometry = (pointSource ? 1 : abs(dot(light.Normal, connection.Direction))) / squared;
     }
     float proposal = sampled.SelectionProbability * (infinite ? light.DirectionPdf : light.PositionPdf);
-    if (!(proposal > 0) || !(geometry > 0)) return float3(0);
+    if (!(proposal > 0) || !(geometry > 0))
+        return float3(0);
     float angular = delta ? proposal : infinite ? proposal : proposal / geometry;
     float phase = SubsurfacePhase(dot(incoming, connection.Direction), interior.ConductorIndex.w);
     float phasePdf = (map.Frame->TransportFlags & ImportanceBit) != 0 ? phase : 1 / (4 * Pi);
     float weight = delta ? 1 : StrategyWeight(map.Frame->TransportFlags, angular, phasePdf);
-    float3 value = SourceRadiance(map.Sources[sampled.EmitterIndex], -connection.Direction)
+    float3 value = (IsSurfaceEmitter(map.Sources[sampled.EmitterIndex]) ? light.Value : SourceRadiance(ReadEnvironmentMap(map.Textures, map.Texels, map.Frame->TextureCount), map.Sources[sampled.EmitterIndex], -connection.Direction))
         * (phase * geometry * weight / proposal) * exp(float3(-distance / interior.Optical.w));
-    if (!all(isfinite(value)) || !Nonzero(value)) return value;
+    if (!all(isfinite(value)) || !Nonzero(value))
+        return value;
     if (!infinite)
     {
         float3 target = pointSource ? light.Origin : OffsetPoint(light.Origin, light.Normal, -connection.Direction);
         float3 separation = target - point;
         distance = length(separation);
-        if (!(distance > RayEpsilon)) return float3(0);
+        if (!(distance > RayEpsilon))
+            return float3(0);
         connection.Direction = separation / distance;
         connection.MaximumDistance = distance - RayEpsilon;
     }
@@ -432,8 +440,8 @@ float EmissionWeight(CameraMap map, uint source, float3 normal, float3 direction
         return 1;
     if (((flags >> MisShift) & MisMask) == 0)
         return 0;
-    auto pdf =
-        EmitterEndpointPdf(map.Sources, map.Controls->Sources, WorldBounds(map), source, normal, direction);
+    EmitterEndpointDensity pdf =
+        EmitterEndpointPdf(ReadEnvironmentMap(map.Textures, map.Texels, map.Frame->TextureCount), map.Sources, map.Controls->Sources, WorldBounds(map), source, normal, direction);
     float competing = pdf.SelectionProbability * pdf.Direction;
     if (!infinite)
     {
@@ -502,27 +510,40 @@ PathValue CameraPathValue(CameraMap map, thread const PrimaryVector& primary,
                 interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
                 ray.Direction, endpoint, Coordinate(primary, dimensions + InteriorFreeFlight));
             throughput *= flight.Weight;
-            if (!all(isfinite(throughput))) { Fail(map.Failure); return path; }
-            if (!Nonzero(throughput)) break;
+            if (!all(isfinite(throughput)))
+            {
+                Fail(map.Failure);
+                return path;
+            }
+            if (!Nonzero(throughput))
+                break;
             if (flight.Scattered)
             {
-                if (depth > frame.MaxReflectionBounces) break;
+                if (depth > frame.MaxReflectionBounces)
+                    break;
                 float3 point = ray.Origin + ray.Direction * flight.Distance;
                 radiance += throughput * InteriorContribution(map, primary, dimensions, point,
                     ray.Direction, interior, statistics);
                 SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                     interior.ConductorIndex.w, Coordinates(primary, dimensions + InteriorPhaseDirection),
                     (frame.TransportFlags & ImportanceBit) != 0);
-                if (!(phase.Pdf > 0)) break;
+                if (!(phase.Pdf > 0))
+                    break;
                 throughput *= phase.Weight;
-                if (!all(isfinite(throughput))) { Fail(map.Failure); return path; }
-                if (!Nonzero(throughput)) break;
+                if (!all(isfinite(throughput)))
+                {
+                    Fail(map.Failure);
+                    return path;
+                }
+                if (!Nonzero(throughput))
+                    break;
                 if ((frame.TransportFlags & RouletteBit) && depth + 1 >= frame.RouletteStartDepth)
                 {
                     const float SurvivalMinimum = 0.05f, SurvivalMaximum = 0.95f;
                     float survival = clamp(max(throughput.x, max(throughput.y, throughput.z)) * etaCompensation,
                         SurvivalMinimum, SurvivalMaximum);
-                    if (Coordinate(primary, dimensions + SurvivalDimension) >= survival) break;
+                    if (Coordinate(primary, dimensions + SurvivalDimension) >= survival)
+                        break;
                     throughput /= survival;
                 }
                 previousPosition = point;
@@ -542,7 +563,7 @@ PathValue CameraPathValue(CameraMap map, thread const PrimaryVector& primary,
         {
             float3 normal = rectangle != InvalidPrimitiveIndex ? float3(map.Sources[source].Direction)
                                                                : hit.GeometricNormal;
-            radiance += throughput * SourceRadiance(map.Sources[source], -ray.Direction) *
+            radiance += throughput * (IsSurfaceEmitter(map.Sources[source]) ? EmitterHitValue(map.Geometry.Object.Surface, map.Sources[source], hit.TexCoord, hit.HasTexCoord) : SourceRadiance(ReadEnvironmentMap(map.Textures, map.Texels, map.Frame->TextureCount), map.Sources[source], -ray.Direction)) *
                         EmissionWeight(map, source, normal, -ray.Direction, point - previousPosition,
                                        infinite, previousDelta, previousDensity);
         }
@@ -554,7 +575,7 @@ PathValue CameraPathValue(CameraMap map, thread const PrimaryVector& primary,
         if (material.Model == MaterialLegacy)
             material.Model = MaterialDiffuse;
         SurfaceBsdf surface =
-            MakeSurfaceBsdf(material, hit, -ray.Direction, SurfaceColor(map, hit), frame.TransportFlags);
+            MakeSurfaceBsdf(map.Geometry.Object.Surface, material, hit, -ray.Direction, SurfaceColor(map, hit), frame.TransportFlags);
         radiance +=
             throughput * DirectContribution(map, primary, dimensions, surface, point, 1 - mirror,
                 interiorMaterial == InvalidPrimitiveIndex ? 0 : map.Materials[interiorMaterial].Optical.w, statistics);
@@ -709,7 +730,8 @@ kernel void ArvoMetropolisBootstrap(
     if (local >= controls.Count || local + controls.First >= controls.BootstrapCount)
         return;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         traversalError,
@@ -800,7 +822,8 @@ kernel void ArvoMetropolisMutate(
     if (index >= controls.ChainCount)
         return;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         traversalError,

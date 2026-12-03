@@ -73,6 +73,8 @@ struct PathVertex
     float RelativeIndex;
     uint32_t Reserved0, Reserved1;
     Density Arrival, PreviousArrival;
+    float TexCoordX, TexCoordY;
+    uint32_t HasTexCoord, TexturePadding;
 };
 struct Path
 {
@@ -118,7 +120,7 @@ struct CouplingControls
     uint32_t QueryCapacity, ContributionCapacity, Reserved0, Reserved1;
 };
 static_assert(sizeof(Density) == 16);
-static_assert(sizeof(PathVertex) == 160 && offsetof(PathVertex, Arrival) == 128);
+static_assert(sizeof(PathVertex) == 176 && offsetof(PathVertex, Arrival) == 128);
 static_assert(sizeof(Path) == 112 && offsetof(Path, EndpointFlags) == 96);
 static_assert(sizeof(WalkControls) == 64 && offsetof(WalkControls, PathCapacity) == 48);
 static_assert(sizeof(WalkStatistics) == 32);

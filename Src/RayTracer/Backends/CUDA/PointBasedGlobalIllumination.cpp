@@ -1,3 +1,4 @@
+#include "PointGiTextures.h"
 #include "PointGiGeometry.h"
 #include "InstancingBuilder.h"
 #include <algorithm>
@@ -134,6 +135,11 @@ class GeometryBuilder
                 "CUDA Point GI surface budget is too small for the requested patch area.");
         if (!(point.Area > 0) || !std::isfinite(point.Area) || point.Material >= World.Materials.size())
             throw std::runtime_error("CUDA Point GI surface area or material is invalid.");
+        point.Area *= SurfaceOpacity(World, World.Materials[point.Material], {point.TexCoord[0], point.TexCoord[1]});
+        if (!(point.Area > 0))
+        {
+            return;
+        }
         point.Radius = std::sqrt(point.Area / Pi);
         Cache.Surfels.push_back(point);
     }
@@ -185,9 +191,16 @@ class GeometryBuilder
                 continue;
             }
             const D3 w = Scale(Add(Add(cell.Bary[0], cell.Bary[1]), cell.Bary[2]), 1.0 / Corners);
-            const auto blend = [&](Float3 x, Float3 y, Float3 z) {
-                return Add(Add(Scale(Load(x), w[0]), Scale(Load(y), w[1])), Scale(Load(z), w[2]));
+            struct BlendCallable
+            {
+                const D3& w;
+
+                D3 operator()(Float3 x, Float3 y, Float3 z) const
+                {
+                    return Add(Add(Scale(Load(x), w[0]), Scale(Load(y), w[1])), Scale(Load(z), w[2]));
+                }
             };
+            const BlendCallable blend{w};
             Surfel point{};
             point.Position = frame.Point(Add(base, Add(Scale(a, w[1]), Scale(b, w[2]))));
             point.GeometryNormal = point.ShadingNormal = ng;
@@ -206,6 +219,11 @@ class GeometryBuilder
                                       triangle.TexCoord2.Y * w[2]);
             if (!std::isfinite(point.TexCoord[0]) || !std::isfinite(point.TexCoord[1]))
                 throw std::runtime_error("CUDA Point GI texture coordinates are not finite.");
+            if (World.Materials[triangle.MaterialIndex].NormalTextureIndex != InvalidRayTextureIndex)
+            {
+                point.ShadingNormal = frame.OrientedNormal(Load(TriangleTextureNormal(World, triangle,
+                    {point.TexCoord[0], point.TexCoord[1]}, float(w[0]), float(w[1]), float(w[2]))));
+            }
             point.HasTexCoord = 1;
             point.Material = triangle.MaterialIndex;
             point.Primitive = primitive;
@@ -248,6 +266,12 @@ class GeometryBuilder
             Surfel point{};
             point.Position = frame.Point(Add(Load(sphere.Center), Scale(n, sphere.Radius)));
             point.GeometryNormal = point.ShadingNormal = frame.OrientedNormal(n);
+            const Float3 localNormal{float(n[0]), float(n[1]), float(n[2])};
+            const Float2 uv = SphereTextureCoordinates(localNormal);
+            point.TexCoord[0] = uv.X;
+            point.TexCoord[1] = uv.Y;
+            point.HasTexCoord = 1;
+            point.ShadingNormal = frame.OrientedNormal(Load(SphereTextureNormal(World, sphere, uv, localNormal)));
             point.Color = {1, 1, 1};
             point.Material = sphere.MaterialIndex;
             point.Primitive = primitive;
@@ -260,9 +284,9 @@ class GeometryBuilder
     {
         if (primitive + geometry.Triangles.size() + geometry.Spheres.size() >= Invalid)
             throw std::runtime_error("CUDA Point GI primitive identifiers exceed 32-bit storage.");
-        for (const auto& triangle : geometry.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
             TrianglePoints(triangle, frame, uint32_t(primitive++));
-        for (const auto& sphere : geometry.Spheres)
+        for (const Arvo::RayTracing::Sphere& sphere : geometry.Spheres)
             SpherePoints(sphere, frame, uint32_t(primitive++));
     }
     uint32_t Tree(uint32_t begin, uint32_t count)
@@ -281,7 +305,7 @@ class GeometryBuilder
         for (uint32_t i = begin; i < begin + count; ++i)
         {
             Poll();
-            const auto& point = Cache.Surfels[Cache.Order[i]];
+            const Arvo::RayTracing::CudaPointGi::Surfel& point = Cache.Surfels[Cache.Order[i]];
             const D3 p = Load(point.Position);
             for (uint32_t axis = 0; axis < Axes; ++axis)
             {
@@ -321,7 +345,7 @@ bool BuildGeometry(const Scene& scene, const PointGiOptions& options, GeometryCa
         GeometryBuilder builder(scene, options, cancelled);
         uint64_t primitive = 0;
         builder.AddGeometry(scene, Frame(GeometryInstance{}), primitive);
-        for (const auto& instance : scene.Instances)
+        for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
             builder.AddGeometry(*scene.Geometries[instance.GeometryIndex], Frame(instance), primitive);
         builder.Cache.Order.resize(builder.Cache.Surfels.size());
         std::iota(builder.Cache.Order.begin(), builder.Cache.Order.end(), 0u);

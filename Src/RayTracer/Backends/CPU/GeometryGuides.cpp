@@ -33,7 +33,7 @@ bool GenerateGeometryGuideRays(const GeometryGuideData::Controls& c,
     const Float3 forward = Forward(c), right = Unit(Cross(forward, {c.UpX, c.UpY, c.UpZ}));
     const Float3 up = Cross(right, forward);
     const double halfHeight = std::tan(double(c.FieldOfView) * Pi / (2 * DegreesPerHalfTurn));
-    const double halfWidth = halfHeight * c.FullWidth / c.FullHeight;
+    const double halfWidth = halfHeight * c.FullWidth / c.FullHeight * c.PixelAspectRatio;
     std::vector<GeometryGuideData::EncodedRay> rays(size_t(c.Width) * c.Height);
     for (uint32_t y = 0; y < c.Height; ++y)
         for (uint32_t x = 0; x < c.Width; ++x)
@@ -77,9 +77,9 @@ bool ResolveGeometryGuideHits(const GeometryGuideData::Controls& c,
             error = "CPU geometry guide resolve cancelled";
             return false;
         }
-        const auto& ray = rays[i];
-        const auto& hit = hits[i];
-        auto& guide = guides[i];
+        const Arvo::RayTracing::GeometryGuideData::EncodedRay& ray = rays[i];
+        const Arvo::RayTracing::RayQueryHit& hit = hits[i];
+        Arvo::RayTracing::GeometryGuide& guide = guides[i];
         guide.Direction = {ray.DirectionX, ray.DirectionY, ray.DirectionZ};
         guide.Flags = GeometryGuide::Background;
         if (!hit.HasHit())

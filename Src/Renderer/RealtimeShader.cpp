@@ -1049,29 +1049,36 @@ shader ArvoRealtime {
 		std::uint32_t maximumLights,
 		std::string& error)
 	{
-		const auto requireResource = [&program, &error](
-			const char* name,
-			RealtimeShaderResourceKind kind,
-			std::uint32_t binding,
-			std::uint32_t vulkanBinding,
-			const char* colorSpace)
+		struct RequireResourceCallable
 		{
-			const RealtimeShaderResource* resource =
-				program.FindResourceByName(name);
-			if (resource == nullptr ||
-				resource->Kind != kind ||
-				resource->Binding != binding ||
-				resource->VulkanBinding != vulkanBinding ||
-				(colorSpace != nullptr &&
-					resource->ColorSpace != colorSpace))
+			const RealtimeShaderProgram& program;
+			std::string& error;
+
+			bool operator()(
+				const char* name,
+				RealtimeShaderResourceKind kind,
+				std::uint32_t binding,
+				std::uint32_t vulkanBinding,
+				const char* colorSpace) const
 			{
-				error =
-					std::string("Realtime shader resource contract mismatch: ") +
-					name;
-				return false;
+				const RealtimeShaderResource* resource =
+					program.FindResourceByName(name);
+				if (resource == nullptr ||
+					resource->Kind != kind ||
+					resource->Binding != binding ||
+					resource->VulkanBinding != vulkanBinding ||
+					(colorSpace != nullptr &&
+						resource->ColorSpace != colorSpace))
+				{
+					error =
+						std::string("Realtime shader resource contract mismatch: ") +
+						name;
+					return false;
+				}
+				return true;
 			}
-			return true;
 		};
+		const RequireResourceCallable requireResource{program, error};
 		if (program.MaximumLights != maximumLights)
 		{
 			error =

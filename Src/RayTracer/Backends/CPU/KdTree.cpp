@@ -96,6 +96,7 @@ bool RootInterval(const Cell &bounds, const Ray &ray, float &near, float &far)
 struct KdTree::Impl
 {
     const SceneGeometry &Source;
+    const Scene& Appearance;
     CancellationProbe Cancellation;
     bool Cancelled = false;
     Cell Root;
@@ -106,11 +107,11 @@ struct KdTree::Impl
     size_t ReferenceBudget = 0;
     size_t NodeBudget = 0;
 
-    Impl(const SceneGeometry &scene, CancellationProbe cancellation)
-        : Source(scene), Cancellation(std::move(cancellation))
+    Impl(const SceneGeometry &scene, const Scene& appearance, CancellationProbe cancellation)
+        : Source(scene), Appearance(appearance), Cancellation(std::move(cancellation))
     {
         PrimitiveBounds.reserve(scene.Triangles.size() + scene.Spheres.size());
-        for (const auto &triangle : scene.Triangles)
+        for (const Arvo::RayTracing::Triangle &triangle : scene.Triangles)
         {
             if (PrimitiveBounds.size() % CancellationPollInterval == 0 && Stop())
                 return;
@@ -120,7 +121,7 @@ struct KdTree::Impl
             bounds.Include(triangle.Position2);
             PrimitiveBounds.push_back(bounds);
         }
-        for (const auto &sphere : scene.Spheres)
+        for (const Arvo::RayTracing::Sphere &sphere : scene.Spheres)
         {
             if (PrimitiveBounds.size() % CancellationPollInterval == 0 && Stop())
                 return;
@@ -132,7 +133,7 @@ struct KdTree::Impl
         }
         if (PrimitiveBounds.empty() || Stop())
             return;
-        for (const auto &bounds : PrimitiveBounds)
+        for (const Arvo::RayTracing::Cpu::Cell &bounds : PrimitiveBounds)
         {
             Root.Include(bounds.Minimum);
             Root.Include(bounds.Maximum);
@@ -190,7 +191,7 @@ struct KdTree::Impl
                 {
                     if (index % CancellationPollInterval == 0 && Stop())
                         return;
-                    const auto &bounds = PrimitiveBounds[indices[index]];
+                    const Arvo::RayTracing::Cpu::Cell &bounds = PrimitiveBounds[indices[index]];
                     below += Axis(bounds.Minimum, axis) <= split;
                     above += Axis(bounds.Maximum, axis) >= split;
                 }
@@ -263,8 +264,8 @@ struct KdTree::Impl
                     ++tests;
                     const bool accepted =
                         primitive < Source.Triangles.size()
-                            ? IntersectTriangle(Source.Triangles[primitive], primitive, ray, hit)
-                            : IntersectSphere(Source.Spheres[primitive - Source.Triangles.size()], primitive,
+                            ? IntersectTriangle(Appearance, Source.Triangles[primitive], primitive, ray, hit)
+                            : IntersectSphere(Appearance, Source.Spheres[primitive - Source.Triangles.size()], primitive,
                                               ray, hit);
                     if (accepted)
                     {
@@ -301,8 +302,8 @@ struct KdTree::Impl
     }
 };
 
-KdTree::KdTree(const SceneGeometry &scene, CancellationProbe cancellation)
-    : Implementation(std::make_unique<Impl>(scene, std::move(cancellation)))
+KdTree::KdTree(const SceneGeometry &scene, const Scene& appearance, CancellationProbe cancellation)
+    : Implementation(std::make_unique<Impl>(scene, appearance, std::move(cancellation)))
 {
 }
 KdTree::~KdTree() = default;

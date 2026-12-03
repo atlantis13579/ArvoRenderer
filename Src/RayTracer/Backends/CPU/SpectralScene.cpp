@@ -1,4 +1,6 @@
+#include "Renderer/EnvironmentData.h"
 #include "Renderer/SpectralSceneData.h"
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <stdexcept>
@@ -30,7 +32,7 @@ public:
             color.Y < 0 || color.Z < 0 ||
             (role == S::Role::Reflectance && (color.X > 1 || color.Y > 1 || color.Z > 1)))
             throw std::runtime_error("Spectral scene color is outside its physical input domain.");
-        const auto key = std::make_tuple(role, color.X, color.Y, color.Z);
+        const std::tuple<S::Role, float, float, float> key = std::make_tuple(role, color.X, color.Y, color.Z);
         const auto found = Colors_.find(key);
         if (found != Colors_.end())
             return found->second;
@@ -46,7 +48,7 @@ public:
         if (geometry.Triangles.size() > S::InvalidIndex - Data.Triangles.size())
             throw std::runtime_error("Spectral geometry exceeds 32-bit indexing.");
         Data.Geometries.push_back({uint32_t(Data.Triangles.size()), uint32_t(geometry.Triangles.size())});
-        for (const auto& triangle : geometry.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
         {
             CheckCancellation();
             Data.Triangles.push_back(
@@ -64,12 +66,20 @@ public:
             if (texelCount > S::InvalidIndex - Data.Texels.size())
                 throw std::runtime_error("Spectral texture atlas exceeds 32-bit indexing.");
             descriptor = {uint32_t(Data.Texels.size()), texture.Width, texture.Height, 0};
-            const auto& bytes = *texture.PixelsRGBA8;
             for (size_t texel = 0; texel < texelCount; ++texel)
             {
                 if (texel % CancellationBatch == 0)
                     CheckCancellation();
                 const size_t first = texel * PixelChannels;
+                if (texture.PixelsRGBA32F)
+                {
+                    const float* values = texture.PixelsRGBA32F->data() + first;
+                    const Float3 linear{std::clamp(values[0], 0.f, 1.f), std::clamp(values[1], 0.f, 1.f),
+                                        std::clamp(values[2], 0.f, 1.f)};
+                    Data.Texels.push_back(Color(linear, S::Role::Reflectance));
+                    continue;
+                }
+                const std::vector<unsigned char>& bytes = *texture.PixelsRGBA8;
                 const uint32_t key = bytes[first] | uint32_t(bytes[first + 1]) << ByteBits |
                                      uint32_t(bytes[first + 2]) << (ByteBits * 2);
                 auto found = ByteColors_.find(key);
@@ -109,9 +119,9 @@ RenderStatus BuildSpectralSceneInputs(const Scene& scene, const S::Cancellation&
     {
         InputBuilder builder(cancel);
         builder.CheckCancellation();
-        auto& data = builder.Data;
+        Arvo::RayTracing::SpectralSceneData::Scene& data = builder.Data;
         data.WhiteReflectance = builder.Color({1, 1, 1}, S::Role::Reflectance);
-        for (const auto& material : scene.Materials)
+        for (const Arvo::RayTracing::Material& material : scene.Materials)
         {
             builder.CheckCancellation();
             data.Materials.push_back({builder.Color(material.Albedo, S::Role::Reflectance),
@@ -119,28 +129,89 @@ RenderStatus BuildSpectralSceneInputs(const Scene& scene, const S::Cancellation&
                                       builder.Color(material.SpecularColor, S::Role::Reflectance),
                                       builder.Color(material.Emission, S::Role::Illuminant),
                                       builder.Color(material.ConductorIndex, S::Role::Nonnegative),
-                                      builder.Color(material.ConductorExtinction, S::Role::Nonnegative)});
+                                      builder.Color(material.ConductorExtinction, S::Role::Nonnegative),
+                                      builder.Color(material.InteriorAbsorption, S::Role::Nonnegative)});
         }
         builder.AddGeometry(scene);
-        for (const auto& geometry : scene.Geometries)
+        for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
         {
             if (!geometry)
                 throw std::runtime_error("Spectral scene contains null shared geometry.");
             builder.AddGeometry(*geometry);
         }
-        for (const auto& texture : scene.Textures)
+        for (const Arvo::RayTracing::RayTexture& texture : scene.Textures)
             builder.AddTexture(texture);
-        for (const auto& light : scene.DirectionalLights)
+        const RayTexture& environment = scene.Environment.Image;
+        if (environment.IsValid())
+        {
+            const size_t count = static_cast<size_t>(environment.Width) * environment.Height;
+            if (count > S::InvalidIndex - data.Texels.size())
+            {
+                throw std::overflow_error("Spectral environment indices exceed 32-bit range.");
+            }
+            data.Textures.push_back({static_cast<uint32_t>(data.Texels.size()), environment.Width, environment.Height, 1});
+            for (uint32_t y = 0; y < environment.Height; ++y)
+            {
+                for (uint32_t x = 0; x < environment.Width; ++x)
+                {
+                    if ((x & 1023u) == 0)
+                    {
+                        builder.CheckCancellation();
+                    }
+                    const Float3 rgb = EnvironmentImageTexel(environment, x, y);
+                    data.Texels.push_back(builder.Color(rgb, S::Role::Illuminant));
+                }
+            }
+        }
+        else
+        {
+            data.Textures.push_back({});
+        }
+        // Slots N+1+m store the emitted radiance of material m. Fit the final
+        // RGB product once; multiplying two illuminant spectra would square the white SPD.
+        for (const Arvo::RayTracing::Material& material : scene.Materials)
+        {
+            builder.CheckCancellation();
+            S::Texture descriptor;
+            if (material.EmissionTextureIndex < scene.Textures.size() &&
+                scene.Textures[material.EmissionTextureIndex].IsValid())
+            {
+                const RayTexture& image = scene.Textures[material.EmissionTextureIndex];
+                const size_t count = static_cast<size_t>(image.Width) * image.Height;
+                if (count > S::InvalidIndex - data.Texels.size())
+                {
+                    throw std::overflow_error("Spectral emission texture indices exceed 32-bit range.");
+                }
+                descriptor = {static_cast<uint32_t>(data.Texels.size()), image.Width, image.Height,
+                              static_cast<uint32_t>(S::Role::Illuminant)};
+                for (uint32_t y = 0; y < image.Height; ++y)
+                {
+                    for (uint32_t x = 0; x < image.Width; ++x)
+                    {
+                        if ((x & 1023u) == 0)
+                        {
+                            builder.CheckCancellation();
+                        }
+                        const Float3 texel = EnvironmentImageTexel(image, x, y);
+                        const Float3 rgb{material.Emission.X * texel.X, material.Emission.Y * texel.Y,
+                                         material.Emission.Z * texel.Z};
+                        data.Texels.push_back(builder.Color(rgb, S::Role::Illuminant));
+                    }
+                }
+            }
+            data.Textures.push_back(descriptor);
+        }
+        for (const Arvo::RayTracing::DirectionalLight& light : scene.DirectionalLights)
         {
             builder.CheckCancellation();
             data.DirectionalLights.push_back(builder.Color(light.Color, S::Role::Illuminant));
         }
-        for (const auto& light : scene.PointLights)
+        for (const Arvo::RayTracing::PointLight& light : scene.PointLights)
         {
             builder.CheckCancellation();
             data.PointLights.push_back(builder.Color(light.Color, S::Role::Illuminant));
         }
-        for (const auto& light : scene.RectAreaLights)
+        for (const Arvo::RayTracing::RectAreaLight& light : scene.RectAreaLights)
         {
             builder.CheckCancellation();
             data.RectAreaLights.push_back(builder.Color(light.Color, S::Role::Illuminant));

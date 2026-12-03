@@ -6,7 +6,8 @@
 constant uint LensSampleDimension = 0x4c454e53u; // "LENS", independent of raster/transport.
 void ApplyThinLens(thread RayData& ray, constant FrameConstants& frame, float2 sample)
 {
-    if (frame.LensRadius == 0) return;
+    if (frame.LensRadius == 0)
+        return;
     const float2 square = sample * 2 - 1;
     float2 disk = float2(0);
     if (square.x != 0 || square.y != 0)

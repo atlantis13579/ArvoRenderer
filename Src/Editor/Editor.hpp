@@ -4,9 +4,11 @@
 #include "Editor/RenderAdapter.hpp"
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,13 +31,16 @@ public:
     void SetPickHandler(PickHandler handler);
 
     void SelectDemo(DemoId demo);
+    void ImportModel(const std::string& path);
     void SelectBackend(const std::string& backendId);
     void SetFillMode(FillMode mode);
     void SetShadowsEnabled(bool enabled);
     void SetOutlineEnabled(bool enabled);
     void SetMaterialScattering(std::size_t index, const RayTracing::MaterialScattering& scattering);
     void SetSceneMaterialModel(RayTracing::MaterialModel model);
+    void SetEnvironment(const std::string& path, float intensity, float rotationRadians);
     void SetCameraLens(const RayTracing::CameraLens& lens);
+    void SetCameraPixelAspect(float pixelAspect);
     void SetCameraMotion(const RayTracing::MotionData::Exposure& motion);
     void SetNodeMotion(SceneNodeId node, const RayTracing::MotionData::RigidMotion& motion);
     void DisableObjectMotion();
@@ -69,14 +74,20 @@ public:
 
     [[nodiscard]] const SceneSnapshot& Scene() const noexcept { return Scene_; }
     [[nodiscard]] const ViewportSettings& Settings() const noexcept { return Settings_; }
-    [[nodiscard]] const Image& ViewportImage() const noexcept { return ViewportImage_; }
+    [[nodiscard]] const Image& ViewportImage() const noexcept
+    {
+        return ProgressImage_.IsValid() ? ProgressImage_ : ViewportImage_;
+    }
     [[nodiscard]] std::uint64_t ViewportRevision() const noexcept { return ViewportRevision_; }
+    [[nodiscard]] std::optional<float> PreviewFramesPerSecond() const noexcept;
     [[nodiscard]] const std::string& ViewportBackend() const noexcept { return ViewportBackend_; }
     [[nodiscard]] DemoId SelectedDemo() const noexcept { return SelectedDemo_; }
     [[nodiscard]] bool IsDemoLoading() const noexcept { return ActiveDemoLoad_ != nullptr; }
+    [[nodiscard]] bool IsSceneReady() const noexcept { return HasLoadedSelectedDemo(); }
     [[nodiscard]] bool IsPickInProgress() const noexcept { return ActivePickJob_ != nullptr; }
     [[nodiscard]] const std::string& SelectedBackend() const noexcept { return SelectedBackend_; }
     [[nodiscard]] const std::string& StatusText() const noexcept { return StatusText_; }
+    [[nodiscard]] bool HasPreviewInProgress() const noexcept;
     [[nodiscard]] std::uint64_t Generation() const noexcept { return Generation_; }
     [[nodiscard]] std::vector<BackendDescriptor> Backends() const;
 
@@ -87,6 +98,8 @@ private:
         std::string BackendId;
         RenderDomain Domain = RenderDomain::RealtimeRenderer;
         CancellationSource Cancellation;
+        std::shared_ptr<RayTracing::RenderProgress> Progress;
+        std::chrono::steady_clock::time_point StartedAt;
         std::future<RenderResult> Future;
     };
 
@@ -99,6 +112,8 @@ private:
     struct DemoLoadJob
     {
         DemoId Demo = DemoId::CornellBox;
+        std::uint64_t Request = 0;
+        std::chrono::steady_clock::time_point StartedAt;
         std::future<DemoLoadResult> Future;
     };
 
@@ -110,6 +125,8 @@ private:
     };
 
     void InvalidateAndRender();
+    void UpdateProgressText();
+    void UpdateProgressImage();
     void InvalidateCameraAndRender();
     [[nodiscard]] bool UpdateCameraMovement(float deltaSeconds);
     void StartRender();
@@ -120,31 +137,42 @@ private:
         const std::string& backendId,
         RenderDomain domain) const noexcept;
     void StartDemoLoad(DemoId demo);
+    void BeginSceneLoad(DemoId demo, bool force);
     void CollectFinishedDemoLoad();
     void RetirePickJob();
     void CollectFinishedPick();
     void CollectRetiredPicks();
-    void ApplyResult(RenderResult result, std::uint64_t generation, const std::string& backendId);
+    void ApplyResult(RenderResult result, const RenderJob& job);
     [[nodiscard]] bool HasLoadedSelectedDemo() const noexcept;
     [[nodiscard]] std::shared_ptr<IRenderAdapter> FindAdapter(const std::string& id) const;
     [[nodiscard]] BackendDescriptor FindDescriptor(const std::string& id) const;
+    std::filesystem::path ContentRoot_;
     DemoCatalog Demos_;
     SceneSnapshot Scene_;
     ViewportSettings Settings_;
     std::unordered_map<std::string, std::shared_ptr<IRenderAdapter>> Adapters_;
     PickHandler PickHandler_;
     DemoId SelectedDemo_ = DemoId::CornellBox;
+    std::string ImportedModelPath_;
     std::string SelectedBackend_ = "renderer.dxr";
     std::string StatusText_ = "No renderer adapter registered";
     Image ViewportImage_;
+    Image ProgressImage_;
+    std::string ProgressImageStatus_;
+    std::uint32_t ProgressImagePhase_ = 0;
+    bool ProgressImageActive_ = false;
     std::string ViewportBackend_;
+    std::uint64_t ViewportGeneration_ = 0;
     std::uint64_t ViewportRevision_ = 0;
+    std::chrono::steady_clock::time_point LastPreviewFrameAt_{};
+    float PreviewFrameSeconds_ = 0;
     std::uint64_t Generation_ = 1;
     std::uint64_t SceneRevision_ = 0;
     std::uint64_t DemoRequest_ = 1;
     std::uint64_t AppliedDemoRequest_ = 1;
     std::uint64_t PickRequest_ = 0;
     bool RenderDirty_ = false;
+    std::optional<std::chrono::steady_clock::time_point> NextAnimatedPreviewAt_;
     bool PendingRenderAfterLoad_ = false;
     std::array<bool, 4> CameraMovementKeys_{};
     bool CameraPointerActive_ = false;

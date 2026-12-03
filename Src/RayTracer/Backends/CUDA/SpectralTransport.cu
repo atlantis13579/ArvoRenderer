@@ -5,9 +5,10 @@ constexpr unsigned SpectralTransportBit = 1u << 5;
 constexpr unsigned WavelengthSampleDimension = 0x57415645u;
 constexpr unsigned MaterialLinks = 0, LightLinks = 1, TextureLinks = 2, TexelLinks = 3;
 constexpr unsigned SkyLink = 4, GroundLink = 5, AbsorptionLink = 6, ScatteringLink = 7;
-constexpr unsigned MaterialLinkStride = 6, TextureLinkStride = 4;
+constexpr unsigned MaterialLinkStride = 7, TextureLinkStride = 4;
 constexpr unsigned AlbedoSlot = 0, AmbientSlot = 1, SpecularSlot = 2;
 constexpr unsigned EmissionSlot = 3, ConductorIndexSlot = 4, ConductorExtinctionSlot = 5;
+constexpr unsigned InteriorAbsorptionSlot = 6;
 struct PathSpectra
 {
     const RgbSpectrum* Palette;
@@ -30,6 +31,17 @@ __device__ Vec3 SpectralScalar(float value)
 {
     return {value, value, value};
 }
+__device__ float DispersedIndex(float index, float abbe, float wavelength)
+{
+    if (abbe == 0)
+    {
+        return index;
+    }
+    const float d = 0.5875618f, f = 0.4861327f, c = 0.6562725f;
+    const float micrometers = wavelength * 0.001f;
+    const float coefficient = (index - 1) / (abbe * (1 / (f * f) - 1 / (c * c)));
+    return index + coefficient * (1 / (micrometers * micrometers) - 1 / (d * d));
+}
 __device__ void SpectralMaterialColor(Vec4& destination, const PathSpectra& path, unsigned entry,
                                       unsigned role)
 {
@@ -50,6 +62,38 @@ __device__ PackedMaterial PathMaterial(PackedMaterial material, unsigned index, 
     SpectralMaterialColor(material.ConductorIndex, path, fields[ConductorIndexSlot], SpectrumRoleNonnegative);
     SpectralMaterialColor(material.ConductorExtinction, path, fields[ConductorExtinctionSlot],
                           SpectrumRoleNonnegative);
+    SpectralMaterialColor(material.InteriorAbsorption, path, fields[InteriorAbsorptionSlot],
+                          SpectrumRoleNonnegative);
+    if (material.Model == DielectricMaterial)
+    {
+        material.Optical.Y = DispersedIndex(material.Optical.Y, material.ExteriorAbbeNumber, path.Wavelength);
+        material.Optical.Z = DispersedIndex(material.Optical.Z, material.InteriorAbbeNumber, path.Wavelength);
+    }
+    return material;
+}
+__device__ PackedMaterial PathSurfaceMaterial(const FrameConstants& scene, PackedMaterial material,
+                                               unsigned index, const Hit& hit, const PathSpectra& path)
+{
+    material = PathMaterial(material, index, path);
+    const float2 uv = make_float2(hit.TexCoordX, hit.TexCoordY);
+    if (path.Wavelength == 0)
+    {
+        return ApplyEmissionTexture(scene, material, uv, hit.HasTexCoord);
+    }
+    if (hit.HasTexCoord && isfinite(uv.x) && isfinite(uv.y) && material.EmissionTextureIndex < scene.TextureCount)
+    {
+        const unsigned* fields = path.Links + path.Links[TextureLinks] +
+            (scene.TextureCount + 1 + index) * TextureLinkStride;
+        const SpectralTextureDescriptor texture{path.Links[TexelLinks] + fields[0], fields[1], fields[2],
+                                                SpectrumRoleIlluminant};
+        if (texture.Width && texture.Height)
+        {
+            const float value = SampleSpectralTexture(texture, uv, path.Wavelength, path.Links, path.Palette);
+            material.Emission.X = value;
+            material.Emission.Y = value;
+            material.Emission.Z = value;
+        }
+    }
     return material;
 }
 __device__ Vec3 PathSurface(const Hit& hit, unsigned textureIndex, const PackedTexture* textures,
@@ -90,6 +134,27 @@ __device__ Vec3 PathEnvironment(const FrameConstants& frame, Vec3 direction, con
 {
     if (path.Wavelength == 0)
         return Background(frame, direction);
+    const ArvoCudaEnvironment::View map = ArvoCudaEnvironment::Read(frame);
+    if (ArvoCudaEnvironment::Has(map))
+    {
+        const unsigned first = path.Links[TexelLinks] + path.Links[path.Links[TextureLinks] + frame.TextureCount * TextureLinkStride];
+        const float2 uv = ArvoCudaEnvironment::Uv(make_float3(direction.X, direction.Y, direction.Z), map.Rotation);
+        const float x = uv.x * map.Width - 0.5f, y = uv.y * map.Height - 0.5f;
+        const int firstX = int(floorf(x)), firstY = int(floorf(y));
+        const float tx = x - floorf(x), ty = y - floorf(y);
+        float result = 0;
+        for (int row = 0; row < 2; ++row)
+        {
+            for (int column = 0; column < 2; ++column)
+            {
+                const unsigned px = unsigned((firstX + column + int(map.Width)) % int(map.Width));
+                const unsigned py = unsigned(min(max(firstY + row, 0), int(map.Height) - 1));
+                const float weight = (column ? tx : 1 - tx) * (row ? ty : 1 - ty);
+                result += PathSpectrum(path, path.Links[first + py * map.Width + px], SpectrumRoleIlluminant) * weight;
+            }
+        }
+        return SpectralScalar(result * map.Intensity);
+    }
     const float blend = fminf(1, fmaxf(0, direction.Y * 0.5f + 0.5f));
     const float lower = PathSpectrum(path, path.Links[GroundLink], SpectrumRoleIlluminant);
     const float upper = PathSpectrum(path, path.Links[SkyLink], SpectrumRoleIlluminant);

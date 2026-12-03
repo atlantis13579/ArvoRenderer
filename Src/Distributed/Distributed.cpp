@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <thread>
 #include <charconv>
+#include <cctype>
 
 namespace Arvo::Distributed
 {
@@ -39,7 +40,8 @@ double Utilization(const std::string& text)
 {
     std::size_t used = 0;
     const double value = std::stod(text, &used);
-    if (used != text.size() || !std::isfinite(value) || value < 0.0 || value > 100.0) return -1.0;
+    if (used != text.size() || !std::isfinite(value) || value < 0.0 || value > 100.0)
+        return -1.0;
     return value;
 }
 
@@ -49,6 +51,10 @@ std::string RequestBody(const RenderConfig& config, const std::string& id, const
         {"version", Protocol::Version},
         {"job", id},
         {"scene", config.Scene},
+        {"model", config.ModelPath},
+        {"environment", config.EnvironmentPath},
+        {"environment_intensity", Protocol::Number(config.EnvironmentIntensity)},
+        {"environment_rotation", Protocol::Number(config.EnvironmentRotation)},
         {"backend", config.Backend},
         {"output", RenderOutputKey(config.Output)},
         {"algorithm", RayTracing::FindIntegrator(config.Integrator)->Key},
@@ -132,7 +138,8 @@ std::string RequestBody(const RenderConfig& config, const std::string& id, const
         {"ux", Protocol::Number(config.Camera.Up.X)},
         {"uy", Protocol::Number(config.Camera.Up.Y)},
         {"uz", Protocol::Number(config.Camera.Up.Z)},
-        {"fov", Protocol::Number(config.Camera.VerticalFieldOfViewDegrees)}};
+        {"fov", Protocol::Number(config.Camera.VerticalFieldOfViewDegrees)},
+        {"pixel_aspect", Protocol::Number(config.Camera.PixelAspectRatio)}};
     if (config.Micropolygons.Enabled)
     {
         fields["micropolygons"] = EncodeMicropolygons(config.Micropolygons);
@@ -144,38 +151,69 @@ std::string RequestBody(const RenderConfig& config, const std::string& id, const
 
 void Validate(const RenderConfig& config)
 {
-    if (config.Servers.empty() || config.Servers.size() > 64) throw std::runtime_error("Configure between 1 and 64 worker URLs");
+    if (config.Servers.empty() || config.Servers.size() > 64)
+        throw std::runtime_error("Configure between 1 and 64 worker URLs");
     std::set<std::string> unique;
-    for (const auto& url : config.Servers)
+    for (const std::string& url : config.Servers)
     {
-        if (url.rfind("http://", 0) != 0) throw std::runtime_error("Worker URLs must start with http://");
-        if (!unique.insert(url).second) throw std::runtime_error("Duplicate worker URL: " + url);
+        if (url.rfind("http://", 0) != 0)
+            throw std::runtime_error("Worker URLs must start with http://");
+        if (!unique.insert(url).second)
+            throw std::runtime_error("Duplicate worker URL: " + url);
     }
     Editor::DemoId demo;
-    if (!Editor::ParseDemo(config.Scene, demo)) throw std::runtime_error("Unknown scene key");
+    if (!Editor::ParseDemo(config.Scene, demo))
+        throw std::runtime_error("Unknown scene key");
+    if (config.ModelPath.size() > 4096 ||
+        (demo == Editor::DemoId::ImportedModel) != !config.ModelPath.empty())
+    {
+        throw std::runtime_error("Imported scenes require one OBJ or PLY model path");
+    }
+    if (demo == Editor::DemoId::ImportedModel)
+    {
+        std::string extension = std::filesystem::u8path(config.ModelPath).extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+            [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+        if (extension != ".obj" && extension != ".ply")
+        {
+            throw std::runtime_error("Imported scenes require an OBJ or PLY model");
+        }
+    }
     if (config.Backend != "cpu" && config.Backend != "cuda" && config.Backend != "compute"
         && config.Backend != "metal" && config.Backend != "dxr" && config.Backend != "auto")
         throw std::runtime_error("Unknown worker backend");
     if (!config.Width || !config.Height || config.Width > 16384 || config.Height > 16384 ||
         std::uint64_t(config.Width) * config.Height > 67108864)
         throw std::runtime_error("Output dimensions must be positive and at most 64 megapixels / 16384 per side");
-    if (!config.TileSize || config.TileSize > 1024) throw std::runtime_error("Tile size must be between 1 and 1024");
+    if (!config.TileSize || config.TileSize > 1024)
+        throw std::runtime_error("Tile size must be between 1 and 1024");
     if (!config.SamplesPerPixel || config.SamplesPerPixel > 4096 || config.MaxBounces > 32 || config.MaxRetries > 16)
         throw std::runtime_error("Render samples, bounces or retries exceed the supported limits");
     if (!RayTracing::FindIntegrator(config.Integrator))
         throw std::runtime_error("Unknown render integrator");
-    if (!RayTracing::FindSampler(config.Sampling)) throw std::runtime_error("Unknown sampling sequence");
-    if (!RayTracing::GeometryModeKey(config.Geometry)) throw std::runtime_error("Unknown geometry mode");
+    if (!RayTracing::FindSampler(config.Sampling))
+        throw std::runtime_error("Unknown sampling sequence");
+    if (!RayTracing::GeometryModeKey(config.Geometry))
+        throw std::runtime_error("Unknown geometry mode");
     (void)Protocol::EncodeMaterials(config.Materials);
+    if (!std::isfinite(config.EnvironmentIntensity) || config.EnvironmentIntensity < 0 ||
+        config.EnvironmentIntensity > 1000000 || !std::isfinite(config.EnvironmentRotation) ||
+        std::abs(config.EnvironmentRotation) > 1000000 || config.EnvironmentPath.size() > 32768 ||
+        config.EnvironmentPath.find('\0') != std::string::npos)
+    {
+        throw std::invalid_argument("Invalid environment light settings");
+    }
     (void)Protocol::EncodeInstanceMotions(config.InstanceMotions);
     if (!config.InstanceMotions.empty() && config.Geometry != RayTracing::GeometryMode::Instanced)
         throw std::runtime_error("Instance motion requires instanced geometry");
     if (HasInstanceMotion(config) && !RayTracing::SupportsMotionBlur(config.Integrator))
         throw std::runtime_error("Instance motion requires Path or Distributed Ray Tracing");
     std::string accelerationError;
-    if (!RayTracing::ValidateAcceleration({config.Acceleration, config.BvhPolicy}, accelerationError)) throw std::runtime_error(accelerationError);
+    if (!RayTracing::ValidateAcceleration({config.Acceleration, config.BvhPolicy}, accelerationError))
+        throw std::runtime_error(accelerationError);
     std::string transportError;
     if (!RayTracing::ValidateCameraLens(config.Camera.Lens, transportError) ||
+        !RayTracing::ValidateCameraPixelAspect(config.Camera.PixelAspectRatio, transportError) ||
         !RayTracing::ValidateCameraMotionSupport(config.Integrator, config.Camera.Motion, transportError))
         throw std::runtime_error(transportError);
     if (!RayTracing::ValidateTransportOptions(config.Integrator, config.Transport, transportError))
@@ -184,13 +222,18 @@ void Validate(const RenderConfig& config)
         throw std::runtime_error(transportError);
     if (!RayTracing::ValidateAdaptiveOptions(config.Integrator, config.Adaptive, config.SamplesPerPixel, transportError))
         throw std::runtime_error(transportError);
-    if (!RayTracing::ValidateMetropolisOptions(config.Metropolis, transportError)) throw std::runtime_error(transportError);
-    if (!RayTracing::ValidatePhotonMappingOptions(config.Photons, transportError)) throw std::runtime_error(transportError);
-    if (!RayTracing::ValidateProgressivePhotonOptions(config.ProgressivePhotons, transportError)) throw std::runtime_error(transportError);
+    if (!RayTracing::ValidateMetropolisOptions(config.Metropolis, transportError))
+        throw std::runtime_error(transportError);
+    if (!RayTracing::ValidatePhotonMappingOptions(config.Photons, transportError))
+        throw std::runtime_error(transportError);
+    if (!RayTracing::ValidateProgressivePhotonOptions(config.ProgressivePhotons, transportError))
+        throw std::runtime_error(transportError);
     if (!RayTracing::ValidateVertexConnectionMergingOptions(config.Vcm, transportError))
         throw std::runtime_error(transportError);
-    if (!RayTracing::ValidatePointGiOptions(config.PointGi, transportError)) throw std::runtime_error(transportError);
-    if (!RayTracing::ValidateMediumOptions(config.Integrator, config.Medium, transportError)) throw std::runtime_error(transportError);
+    if (!RayTracing::ValidatePointGiOptions(config.PointGi, transportError))
+        throw std::runtime_error(transportError);
+    if (!RayTracing::ValidateMediumOptions(config.Integrator, config.Medium, transportError))
+        throw std::runtime_error(transportError);
     if (!RayTracing::ValidateMicropolygonOptions(config.Micropolygons, transportError))
         throw std::runtime_error(transportError);
     if (!RayTracing::ValidateReconstructionSupport(config.Camera, HasInstanceMotion(config),
@@ -200,11 +243,14 @@ void Validate(const RenderConfig& config)
         throw std::runtime_error("Denoiser-aware allocation requires spatial reconstruction");
     if (config.Integrator == RayTracing::Algorithm::MetropolisLightTransport && config.Sampling != RayTracing::SampleSequence::Independent)
         throw std::runtime_error("MLT requires independent primary samples");
-    if (!RenderOutputKey(config.Output)) throw std::runtime_error("Unknown worker output mode");
-    if (config.Output != RenderOutput::Png && config.Reconstruction.Filter != RayTracing::ReconstructionFilter::None &&
+    if (!RenderOutputKey(config.Output))
+        throw std::runtime_error("Unknown worker output mode");
+    if (config.Output != RenderOutput::Png && config.Output != RenderOutput::Exr &&
+        config.Reconstruction.Filter != RayTracing::ReconstructionFilter::None &&
         !config.Adaptive.DenoiserAware)
         throw std::runtime_error("Raw film jobs reconstruct only after full-frame assembly");
-    if (config.Output == RenderOutput::Png && config.OutputPath.empty()) throw std::runtime_error("Select a PNG output path");
+    if ((config.Output == RenderOutput::Png || config.Output == RenderOutput::Exr) && config.OutputPath.empty())
+        throw std::runtime_error("Select an image output path");
 }
 } // namespace
 
@@ -218,36 +264,36 @@ void PrepareRemoteMicropolygons(RenderConfig& config, const RayTracing::Cancella
     ValidateRenderConfig(config);
     // Planning has its own cancellation identity. A failed planning attempt
     // must not blacklist the later tile job on that worker.
-    const auto id = jobId.empty() ? JobIdentifier() : jobId + "-dicing";
-    const auto request = RequestBody(config, id, {0, 0, 1, 1, 0});
+    const std::string id = jobId.empty() ? JobIdentifier() : jobId + "-dicing";
+    const std::string request = RequestBody(config, id, {0, 0, 1, 1, 0});
     const Http::Bytes body(request.begin(), request.end());
     std::string lastError = "No micropolygon planning worker is available";
-    for (const auto& endpoint : config.Servers)
+    for (const std::string& endpoint : config.Servers)
     {
         if (cancellation.IsCancellationRequested())
             throw std::runtime_error("Micropolygon planning cancelled");
         try
         {
-            const auto status = Http::Request(endpoint, "GET", "/status", {}, config.Token, 2);
+            const Arvo::Distributed::Http::Response status = Http::Request(endpoint, "GET", "/status", {}, config.Token, 2);
             if (status.Status != 200)
                 throw std::runtime_error("Cannot inspect micropolygon worker");
             RequireMicropolygonWorker(Http::ParseFields(Http::Text(status.Body)));
-            const auto response = Http::RequestBinary(
+            const Arvo::Distributed::Http::Response response = Http::RequestBinary(
                 endpoint, "POST", "/micropolygon-plan", body, config.Token, 600,
                 [&] { return cancellation.IsCancellationRequested(); }, MaximumMicropolygonReplyBytes, id);
             if (response.Status != 200)
                 throw std::runtime_error(Http::Text(response.Body));
-            const auto fields = Http::ParseFields(Http::Text(response.Body));
+            const std::map<std::string, std::string> fields = Http::ParseFields(Http::Text(response.Body));
             if (fields.at("micropolygon_wire") != MicropolygonWireVersion)
                 throw std::runtime_error("Micropolygon plan wire mismatch");
-            const auto& identity = fields.at("scene_hash");
+            const std::string& identity = fields.at("scene_hash");
             uint64_t sceneHash = 0;
-            const auto parsed =
+            const std::from_chars_result parsed =
                 std::from_chars(identity.data(), identity.data() + identity.size(), sceneHash);
             if (parsed.ec != std::errc{} || parsed.ptr != identity.data() + identity.size() ||
                 (config.ExpectedSceneHash && config.ExpectedSceneHash != sceneHash))
                 throw std::runtime_error("Planning worker assets differ from the preview scene");
-            auto plan = ParseDicingPlan(fields.at("dicing_plan"));
+            std::shared_ptr<const RayTracing::MicropolygonPlan> plan = ParseDicingPlan(fields.at("dicing_plan"));
             if (cancellation.IsCancellationRequested())
                 throw std::runtime_error("Micropolygon planning cancelled");
             config.DicingPlan = std::move(plan);
@@ -287,7 +333,10 @@ struct RenderClient::Impl
 
     void Run()
     {
-        try { Render(); }
+        try
+        {
+            Render();
+        }
         catch (const std::exception& error)
         {
             std::lock_guard<std::mutex> lock(Mutex);
@@ -308,11 +357,13 @@ struct RenderClient::Impl
         for (std::uint32_t y = 0; y < Config.Height; y += Config.TileSize)
             for (std::uint32_t x = 0; x < Config.Width; x += Config.TileSize)
                 tiles.push_back({x, y, std::min(Config.TileSize, Config.Width - x), std::min(Config.TileSize, Config.Height - y), 0});
-        const bool rawFilm = Config.Output == RenderOutput::LinearFilm || Config.Output == RenderOutput::GuidedFilm;
+        const bool rawFilm = Config.Output != RenderOutput::Png;
         std::unique_ptr<FilmAssembly> assembly;
         std::vector<std::uint8_t> pixels;
-        if (rawFilm) assembly = std::make_unique<FilmAssembly>(Config);
-        else pixels.resize(static_cast<std::size_t>(Config.Width) * Config.Height * 4);
+        if (rawFilm)
+            assembly = std::make_unique<FilmAssembly>(Config);
+        else
+            pixels.resize(static_cast<std::size_t>(Config.Width) * Config.Height * 4);
         std::mutex queueMutex;
         std::condition_variable ready;
         std::uint32_t inFlight = 0;
@@ -330,25 +381,33 @@ struct RenderClient::Impl
             {
                 for (std::size_t index = 0; index < Config.Servers.size() && !stopMonitoring.load(); ++index)
                 {
-                    if (AbortRequests.load()) break;
+                    if (AbortRequests.load())
+                        break;
                     try
                     {
-                        const auto response = Http::Request(Config.Servers[index], "GET", "/status", {}, Config.Token, 2, &AbortRequests);
-                        if (response.Status != 200) continue;
-                        const auto fields = Http::ParseFields(Http::Text(response.Body));
-                        if (fields.at("version") != Protocol::Version) continue;
+                        const Arvo::Distributed::Http::Response response = Http::Request(Config.Servers[index], "GET", "/status", {}, Config.Token, 2, &AbortRequests);
+                        if (response.Status != 200)
+                            continue;
+                        const std::map<std::string, std::string> fields = Http::ParseFields(Http::Text(response.Body));
+                        if (fields.at("version") != Protocol::Version)
+                            continue;
                         std::lock_guard<std::mutex> lock(Mutex);
-                        auto& server = Current.Servers[index];
+                        Arvo::Distributed::ServerProgress& server = Current.Servers[index];
                         server.CpuPercent = Utilization(fields.at("cpu"));
                         server.GpuPercent = Utilization(fields.at("gpu"));
                         server.Backend = fields.at("backend");
                     }
-                    catch (...) {}
+                    catch (...)
+                    {
+                    }
                 }
                 for (int interval = 0; interval < 5 && !stopMonitoring.load(); ++interval)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-          } catch (...) {}
+          }
+          catch (...)
+          {
+          }
         });
 
         try
@@ -387,22 +446,22 @@ struct RenderClient::Impl
                       {
                           if (Config.Micropolygons.Enabled && !micropolygonReady)
                           {
-                              const auto status = Http::Request(Config.Servers[index], "GET", "/status", {},
+                              const Arvo::Distributed::Http::Response status = Http::Request(Config.Servers[index], "GET", "/status", {},
                                                                 Config.Token, 2, &AbortRequests);
                               if (status.Status != 200)
                                   throw std::runtime_error("Cannot inspect micropolygon worker");
                               RequireMicropolygonWorker(Http::ParseFields(Http::Text(status.Body)));
                               micropolygonReady = true;
                           }
-                          const auto request = RequestBody(Config, Id, tile);
+                          const std::string request = RequestBody(Config, Id, tile);
                           constexpr size_t DisplayResponseLimit = 16 * 1024 * 1024;
-                          const auto response = Http::Request(Config.Servers[index], "POST", "/render",
+                          const Arvo::Distributed::Http::Response response = Http::Request(Config.Servers[index], "POST", "/render",
                                                               request, Config.Token, 600, &AbortRequests,
                                                               rawFilm ? MaximumFilmTileBytes : DisplayResponseLimit);
                           if (response.Status != 200)
                               throw std::runtime_error("HTTP " + std::to_string(response.Status) + ": " +
                                                        Http::Text(response.Body));
-                          const auto& bytes = response.Body;
+                          const Arvo::Distributed::Http::Bytes& bytes = response.Body;
                           FilmTile film;
                           uint64_t hash = 0, milliseconds = 0;
                           if (rawFilm)
@@ -451,7 +510,7 @@ struct RenderClient::Impl
                           {
                               std::lock_guard<std::mutex> lock(Mutex);
                               ++Current.CompletedTiles;
-                              auto& server = Current.Servers[index];
+                              Arvo::Distributed::ServerProgress& server = Current.Servers[index];
                               ++server.CompletedTiles;
                               if (rawFilm)
                                   server.NativeBackend = film.Backend;
@@ -480,7 +539,7 @@ struct RenderClient::Impl
                           }
                           {
                               std::lock_guard<std::mutex> lock(Mutex);
-                              auto& server = Current.Servers[index];
+                              Arvo::Distributed::ServerProgress& server = Current.Servers[index];
                               ++server.FailedAttempts;
                               server.Status = CancelRequested.load() ? "Cancelled" : error.what();
                           }
@@ -488,25 +547,40 @@ struct RenderClient::Impl
                           // Cancellation runs on the corresponding endpoint thread, so many
                           // unreachable cloud workers do not serialize the shutdown timeout.
                           try
-                          { Http::Request(Config.Servers[index], "POST", "/cancel", Http::EncodeFields({{"job", Id}}), Config.Token, 2); }
-                        catch (...) {}
+                          {
+                              Http::Request(Config.Servers[index], "POST", "/cancel", Http::EncodeFields({{"job", Id}}),
+                                            Config.Token, 2);
+                          }
+                          catch (...)
+                          {
+                          }
                         // A failed endpoint is retired for this job. Other workers retry its tile.
                         return;
                     }
                 }
-              } catch (...) { fatal.store(true); AbortRequests.store(true); ready.notify_all(); }
+              }
+              catch (...)
+              {
+                  fatal.store(true);
+                  AbortRequests.store(true);
+                  ready.notify_all();
+              }
             });
         }
-        for (auto& worker : workers) worker.join();
+        for (std::thread& worker : workers)
+            worker.join();
         }
         catch (...)
         {
             AbortRequests.store(true);
             fatal.store(true);
             ready.notify_all();
-            for (auto& worker : workers) if (worker.joinable()) worker.join();
+            for (std::thread &worker : workers)
+                if (worker.joinable())
+                    worker.join();
             stopMonitoring.store(true);
-            if (monitor.joinable()) monitor.join();
+            if (monitor.joinable())
+                monitor.join();
             throw;
         }
         stopMonitoring.store(true);
@@ -523,10 +597,19 @@ struct RenderClient::Impl
                 throw std::runtime_error(lastError.empty() ? "All workers stopped before completing the image" : lastError);
         }
         std::shared_ptr<const FrameData> frame;
-        if (rawFilm) frame = assembly->Finish();
-        else WritePng(Config.OutputPath, Config.Width, Config.Height, pixels, [this] { return CancelRequested.load(); });
+        if (rawFilm)
+            frame = assembly->Finish();
+        else
+            WritePng(Config.OutputPath, Config.Width, Config.Height, pixels, [this] { return CancelRequested.load(); });
+        if (Config.Output == RenderOutput::Exr)
+            WriteExr(Config.OutputPath, *frame, frame->ReconstructedRadiance,
+                     [this] { return CancelRequested.load(); });
         std::lock_guard<std::mutex> lock(Mutex);
-        if (rawFilm && CancelRequested.load()) { Current.State = JobState::Cancelled; return; }
+        if (rawFilm && Config.Output != RenderOutput::Exr && CancelRequested.load())
+        {
+            Current.State = JobState::Cancelled;
+            return;
+        }
         Result = std::move(frame);
         Current.State = JobState::Completed;
     }
@@ -538,7 +621,8 @@ RenderClient::~RenderClient() { Cancel(); Wait(); }
 void RenderClient::Start(RenderConfig config)
 {
     Validate(config);
-    if (!Impl_->Finished.load()) throw std::runtime_error("An offline render is already running");
+    if (!Impl_->Finished.load())
+        throw std::runtime_error("An offline render is already running");
     Wait();
     Impl_->Config = std::move(config);
     Impl_->Id = JobIdentifier();
@@ -551,10 +635,11 @@ void RenderClient::Start(RenderConfig config)
         Impl_->Current = {};
         Impl_->Result.reset();
         Impl_->Current.State = JobState::Running;
-        if (Impl_->Config.Output == RenderOutput::Png) Impl_->Current.OutputPath = Impl_->Config.OutputPath;
+        if (Impl_->Config.Output == RenderOutput::Png || Impl_->Config.Output == RenderOutput::Exr)
+            Impl_->Current.OutputPath = Impl_->Config.OutputPath;
         Impl_->Current.TotalTiles = ((Impl_->Config.Width + Impl_->Config.TileSize - 1) / Impl_->Config.TileSize) *
                                    ((Impl_->Config.Height + Impl_->Config.TileSize - 1) / Impl_->Config.TileSize);
-        for (const auto& url : Impl_->Config.Servers)
+        for (const std::string& url : Impl_->Config.Servers)
         {
             ServerProgress server;
             server.Url = url;
@@ -563,7 +648,10 @@ void RenderClient::Start(RenderConfig config)
         }
     }
     Impl_->Finished.store(false);
-    try { Impl_->Coordinator = std::thread([this] { Impl_->Run(); }); }
+    try
+    {
+        Impl_->Coordinator = std::thread([this] { Impl_->Run(); });
+    }
     catch (...)
     {
         Impl_->Finished.store(true);
@@ -582,12 +670,16 @@ void RenderClient::Cancel()
     Impl_->PreparationCancellation.Cancel();
 }
 bool RenderClient::IsRunning() const { return !Impl_->Finished.load(); }
-void RenderClient::Wait() { if (Impl_->Coordinator.joinable()) Impl_->Coordinator.join(); }
+void RenderClient::Wait()
+{
+    if (Impl_->Coordinator.joinable())
+        Impl_->Coordinator.join();
+}
 
 Progress RenderClient::Snapshot() const
 {
     std::lock_guard<std::mutex> lock(Impl_->Mutex);
-    auto snapshot = Impl_->Current;
+    Arvo::Distributed::Progress snapshot = Impl_->Current;
     if (snapshot.State == JobState::Running)
         snapshot.ElapsedSeconds = std::chrono::duration<double>(Clock::now() - Impl_->Started).count();
     return snapshot;

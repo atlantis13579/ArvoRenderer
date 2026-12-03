@@ -184,18 +184,18 @@ bool IntersectInstances(RayData ray, bool anyHit, inout HitData hit, inout uint2
                 candidate.GeometricNormal = TransformMotionVector(pose, candidate.GeometricNormal);
             }
             double3 normal;
-            [unroll] for (uint axis = 0u; axis < 3u; ++axis) normal[axis] =
-                instance.InverseX[axis] * double(candidate.Normal.x) +
-                instance.InverseY[axis] * double(candidate.Normal.y) +
-                instance.InverseZ[axis] * double(candidate.Normal.z);
+            [unroll] for (uint axis = 0u; axis < 3u; ++axis)
+                normal[axis] = instance.InverseX[axis] * double(candidate.Normal.x) +
+                               instance.InverseY[axis] * double(candidate.Normal.y) +
+                               instance.InverseZ[axis] * double(candidate.Normal.z);
             const double normalScale =
                 InstanceMax(InstanceAbs(normal.x), InstanceMax(InstanceAbs(normal.y), InstanceAbs(normal.z)));
             candidate.Normal = normalize(float3(normal / normalScale));
             double3 geometric;
-            [unroll] for (uint component = 0u; component < 3u; ++component) geometric[component] =
-                instance.InverseX[component] * double(candidate.GeometricNormal.x) +
-                instance.InverseY[component] * double(candidate.GeometricNormal.y) +
-                instance.InverseZ[component] * double(candidate.GeometricNormal.z);
+            [unroll] for (uint component = 0u; component < 3u; ++component)
+                geometric[component] = instance.InverseX[component] * double(candidate.GeometricNormal.x) +
+                                       instance.InverseY[component] * double(candidate.GeometricNormal.y) +
+                                       instance.InverseZ[component] * double(candidate.GeometricNormal.z);
             const double geometricScale = InstanceMax(InstanceAbs(geometric.x),
                 InstanceMax(InstanceAbs(geometric.y), InstanceAbs(geometric.z)));
             candidate.GeometricNormal = normalize(float3(geometric / geometricScale));

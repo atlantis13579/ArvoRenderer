@@ -119,5 +119,38 @@ __device__ Vec3 VolumeDirectLighting(const PhysicalScene& scene, const PackedLig
                                           weight));
         }
     }
+    const ArvoCudaEnvironment::View environment = ArvoCudaEnvironment::Read(*scene.Frame);
+    if (ArvoCudaEnvironment::Has(environment))
+    {
+        const unsigned domain = (bounce + 1u) * BounceSeedMultiplier ^ 0x454e564cu;
+        for (unsigned proposal = 0; proposal < 2; ++proposal)
+        {
+            if ((proposal == 0 && !nee) || (proposal == 1 && nee && ((flags >> MisShift) & MisMask) == NoMis))
+            {
+                continue;
+            }
+            float pdf = 0;
+            const float2 variates = Sample2D(samples, domain ^ (proposal * PhaseDirectScramble));
+            Vec3 direction{};
+            if (proposal == 0)
+            {
+                direction = EnvironmentVector(ArvoCudaEnvironment::Sample(environment, variates, pdf));
+            }
+            else
+            {
+                direction = EnvironmentVector(MediumSampleDirection(EnvironmentDirection(incoming), scene.Medium.Anisotropy,
+                    variates, importance, pdf));
+            }
+            if (pdf > 0)
+            {
+                const float phase = MediumPhase(Dot(incoming, direction), scene.Medium.Anisotropy);
+                const float competitor = proposal == 0 ? (importance ? phase : 1 / (4 * Pi)) :
+                    ArvoCudaEnvironment::Pdf(environment, EnvironmentDirection(direction));
+                const float weight = (nee ? MisWeight(pdf, competitor, flags) : 1) * phase / pdf;
+                result = Add(result, Multiply(VolumeIncident(scene, position, direction, MaximumRayDistance,
+                    DirectEnvironmentRadiance(scene, direction), true, shadowRays, primitiveTests), weight));
+            }
+        }
+    }
     return result;
 }

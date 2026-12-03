@@ -13,7 +13,8 @@ struct GeometryGuideControls
     float Minimum;
     packed_float3 Up;
     float Maximum;
-    uint Reserved[4];
+    float PixelAspectRatio;
+    uint Reserved[3];
 };
 struct GeometryGuideRay
 {
@@ -78,7 +79,7 @@ kernel void ArvoGenerateGeometryGuideRays(device GeometryGuideRay* rays [[buffer
     const float3 right = GeometryGuideUnit(cross(forward, float3(c.Up)));
     const float3 up = cross(right, forward);
     const float extentY = tan(c.Fov * GuidePi / (2 * GuideHalfTurn));
-    const float extentX = extentY * float(c.FullWidth) / float(c.FullHeight);
+    const float extentX = extentY * float(c.FullWidth) / float(c.FullHeight) * c.PixelAspectRatio;
     const float filmX = float(i % c.Width + c.TileX) + GuidePixelCenter;
     const float filmY = float(i / c.Width + c.TileY) + GuidePixelCenter;
     const float3 direction = GeometryGuideUnit(forward + right * ((2 * filmX / c.FullWidth - 1) * extentX) +

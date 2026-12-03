@@ -41,13 +41,16 @@ namespace RayTracing
                             "The CPU ray tracing submission has no scene.");
                     }
                     ++TileDispatchSequence;
-                    const auto cancelled = Detail::CombineCancellation(queued, external);
+                    const Arvo::RayTracing::Detail::CancellationProbe cancelled = Detail::CombineCancellation(queued, external);
                     if (settings.Micropolygons.Enabled)
                     {
-                        auto diced = Detail::PrepareMicropolygons(
+                        Arvo::RayTracing::MicropolygonResult diced = Detail::PrepareMicropolygons(
                             *scene, camera, settings, cancelled,
-                            [&](const auto& controls, const auto& patches, const auto& ranges, auto& words,
-                                auto&) {
+                            [&](const ::Arvo::RayTracing::MicropolygonData::Controls& controls,
+                                const std::vector<::Arvo::RayTracing::MicropolygonData::Patch>& patches,
+                                const std::vector<::Arvo::RayTracing::MicropolygonData::Range>& ranges,
+                                std::vector<uint32_t>& words, std::string&)
+                            {
                                 return Cpu::MicropolygonPass(controls, patches, ranges, words, cancelled);
                             });
                         if (diced.Status != RenderStatus::Completed)
@@ -70,9 +73,10 @@ namespace RayTracing
                             spectralScene = SpectralCache;
                         if (!spectralScene)
                         {
-                            auto candidate = std::make_shared<Cpu::PreparedSpectralScene>();
+                            std::shared_ptr<Cpu::PreparedSpectralScene> candidate = std::make_shared<Cpu::PreparedSpectralScene>();
                             prepared.Status = Cpu::PrepareSpectralScene(*scene, cancelled, *candidate, prepared.Error, &Executor);
-                            if (prepared.Status != RenderStatus::Completed) return prepared;
+                            if (prepared.Status != RenderStatus::Completed)
+                                return prepared;
                             spectralScene = std::move(candidate);
                             if (owner)
                             {
@@ -82,7 +86,8 @@ namespace RayTracing
                         }
                         prepared.Status = Cpu::PrepareSpectralFrame(*spectralScene, settings.Medium,
                                                                     spectralFrame, prepared.Error);
-                        if (prepared.Status != RenderStatus::Completed) return prepared;
+                        if (prepared.Status != RenderStatus::Completed)
+                            return prepared;
                     }
                     Detail::SpatialGuideCache spatialGuides;
                     return Detail::RenderWithDenoisedSampling(
@@ -115,7 +120,7 @@ namespace RayTracing
                         {
                             std::vector<uint32_t> candidate;
                             candidate.reserve(input.size());
-                            for (const auto& pixel : input)
+                            for (const Arvo::RayTracing::AdaptiveReconstructionData::Pixel& pixel : input)
                             {
                                 if (cancelled())
                                     return false;
@@ -132,12 +137,23 @@ namespace RayTracing
                                                 const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const
         {
             return Detail::CaptureGeometryGuides(
-                scene, camera, settings, spatialAlbedo, stopped, [&](const auto &controls, auto &rays, auto &error)
-                { return Cpu::GenerateGeometryGuideRays(controls, stopped, rays, error); },
-                [&](const auto &rays)
-                { return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped); },
-                [&](const auto &controls, const auto &rays, const auto &hits, auto &guides, auto &error)
-                { return Cpu::ResolveGeometryGuideHits(controls, rays, hits, stopped, guides, error); });
+                scene, camera, settings, spatialAlbedo, stopped,
+                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
+                    std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays, std::string& error)
+                {
+                    return Cpu::GenerateGeometryGuideRays(controls, stopped, rays, error);
+                },
+                [&](const std::vector<::Arvo::RayTracing::Ray>& rays)
+                {
+                    return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped);
+                },
+                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
+                    const std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays,
+                    const std::vector<::Arvo::RayTracing::RayQueryHit>& hits,
+                    std::vector<::Arvo::RayTracing::GeometryGuide>& guides, std::string& error)
+                {
+                    return Cpu::ResolveGeometryGuideHits(controls, rays, hits, stopped, guides, error);
+                });
         }
 
         RayQueryResult QueryNative(const Scene& scene, const std::vector<Ray>& rays,
@@ -159,7 +175,7 @@ namespace RayTracing
                 result.Status = RenderStatus::Completed;
                 return result;
             }
-            const auto accelerator = Cpu::BuildAccelerator(scene, acceleration, cancelled);
+            const std::unique_ptr<Cpu::SceneAccelerator> accelerator = Cpu::BuildAccelerator(scene, acceleration, cancelled);
             if (accelerator->WasCancelled())
             {
                 result.Status = RenderStatus::Cancelled;
@@ -236,10 +252,11 @@ namespace RayTracing
     {
         RayQueryResult result;
         if (!ValidateAcceleration(acceleration, result.Error) || !ValidateRayQueries(rays, result.Error)
-            || !Detail::ValidateRenderInput(scene, Camera{}, RenderSettings{}, result.Error, false)) return result;
+            || !Detail::ValidateRenderInput(scene, Camera{}, RenderSettings{}, result.Error, false))
+            return result;
         const RenderResult task = m_Impl->Queue.Submit([&](const CancellationToken& queued)
         {
-            const auto cancelled = Detail::CombineCancellation(queued, cancellation);
+            const Arvo::RayTracing::Detail::CancellationProbe cancelled = Detail::CombineCancellation(queued, cancellation);
             result = m_Impl->QueryNative(scene, rays, acceleration, cancelled);
             RenderResult completed;
             completed.Status = result.Status;
@@ -248,7 +265,8 @@ namespace RayTracing
         }).GetResult();
         result.Status = task.Status;
         result.Error = task.Error;
-        if (result.Status != RenderStatus::Completed) result.Hits.clear();
+        if (result.Status != RenderStatus::Completed)
+            result.Hits.clear();
         return result;
     }
 
@@ -257,16 +275,19 @@ namespace RayTracing
                                                               const CancellationToken& cancellation) const
     {
         MicropolygonResult result;
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->Queue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
-                    result = Detail::PrepareMicropolygons(scene, camera, settings, stopped,
-                                                          [&](const auto& controls, const auto& patches,
-                                                              const auto& ranges, auto& words, auto&) {
-                                                              return Cpu::MicropolygonPass(
-                                                                  controls, patches, ranges, words, stopped);
-                                                          });
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
+                    result = Detail::PrepareMicropolygons(
+                        scene, camera, settings, stopped,
+                        [&](const ::Arvo::RayTracing::MicropolygonData::Controls& controls,
+                            const std::vector<::Arvo::RayTracing::MicropolygonData::Patch>& patches,
+                            const std::vector<::Arvo::RayTracing::MicropolygonData::Range>& ranges,
+                            std::vector<uint32_t>& words, std::string&)
+                        {
+                            return Cpu::MicropolygonPass(controls, patches, ranges, words, stopped);
+                        });
                     RenderResult completion;
                     completion.Status = result.Status;
                     completion.Error = result.Error;
@@ -284,15 +305,16 @@ namespace RayTracing
                                                          const CancellationToken& cancellation) const
     {
         TemporalResult result;
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->Queue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     result = Detail::ReconstructTemporal(
                         BackendType::CPU, frame, history, options, stopped,
-                        [&](const auto& controls, const auto& current, const auto& guides,
-                            const auto& previous, const auto& oldGuides, auto& filtered, auto& display,
-                            auto& error) {
+                        [&](const TemporalData::Controls& controls, const std::vector<TemporalPixel>& current,
+                            const std::vector<GeometryGuide>& guides, const std::vector<TemporalPixel>& previous,
+                            const std::vector<GeometryGuide>& oldGuides, std::vector<TemporalPixel>& filtered,
+                            Image& display, std::string& error) {
                             return Cpu::TemporalDenoise(controls, current, guides, previous, oldGuides,
                                                         stopped, filtered, display, error);
                         });
@@ -320,18 +342,18 @@ namespace RayTracing
         GeometryGuideResult result;
         if (settings.Micropolygons.Enabled)
         {
-            auto diced = PrepareMicropolygons(scene, camera, settings, cancellation);
+            Arvo::RayTracing::MicropolygonResult diced = PrepareMicropolygons(scene, camera, settings, cancellation);
             if (diced.Status != RenderStatus::Completed)
                 return {diced.Status, {}, diced.Error};
-            auto prepared = settings;
+            Arvo::RayTracing::RenderSettings prepared = settings;
             prepared.Micropolygons.Enabled = false;
             prepared.DicingPlan.reset();
             return CaptureGeometryGuides(*diced.Geometry, camera, prepared, cancellation);
         }
-        const auto task =
+        const Arvo::RayTracing::RenderResult task =
             m_Impl->Queue
                 .Submit([&](const CancellationToken& queued) {
-                    const auto stopped = Detail::CombineCancellation(queued, cancellation);
+                    const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
                     result = m_Impl->CaptureGuidesNative(scene, camera, settings, stopped);
                     RenderResult completion;
                     completion.Status = result.Status;

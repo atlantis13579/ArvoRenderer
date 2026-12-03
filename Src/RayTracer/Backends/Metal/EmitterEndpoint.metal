@@ -1,4 +1,5 @@
 #include "EmitterData.metal"
+#include "EmitterTextures.metal"
 // Metal endpoint assembly, independent of the other backend implementations.
 // Root kernels supply the selection and conditional emission leaves. Packed
 // upload vectors are expanded explicitly; the chosen slot is not a primitive ID.
@@ -13,7 +14,7 @@ struct EmitterEndpointDensity
     float SelectionProbability, Position, Direction;
     uint Flags;
 };
-EmissionSource EndpointAnalytic(PackedEmitter entry)
+EmissionSource EndpointAnalytic(PackedEmitter entry, EnvironmentMapData environment)
 {
     EmissionSource source;
     source.Kind = entry.Kind;
@@ -23,6 +24,7 @@ EmissionSource EndpointAnalytic(PackedEmitter entry)
     source.BackgroundTop = float3(entry.BackgroundTop);
     source.BackgroundBottom = float3(entry.BackgroundBottom);
     source.Size = float2(entry.Width, entry.Height);
+    source.Environment = environment;
     return source;
 }
 SurfaceEmissionSource EndpointSurface(PackedEmitter entry)
@@ -36,13 +38,13 @@ SurfaceEmissionSource EndpointSurface(PackedEmitter entry)
     source.Radiance = float3(entry.Strength);
     return source;
 }
-EmitterEndpoint SampleEmitterEndpoint(device const PackedEmitter* entries, uint count, EmissionDomain domain,
+EmitterEndpoint SampleEmitterEndpoint(SurfaceTextureView appearance, device const PackedEmitter* entries, uint count, EmissionDomain domain,
                                       float sourceU, float2 positionU, float2 directionU)
 {
     EmitterEndpoint endpoint{};
     endpoint.EmitterIndex = InvalidSourceSelection;
     endpoint.Primitive = InvalidSourceSelection;
-    EmitterSelection selection = SelectEmitter(count, sourceU);
+    EmitterSelection selection = SelectEmitter(entries, count, sourceU);
     if (selection.Probability <= 0)
         return endpoint;
     PackedEmitter source = entries[selection.Index];
@@ -55,25 +57,27 @@ EmitterEndpoint SampleEmitterEndpoint(device const PackedEmitter* entries, uint 
         endpoint.Emission.Origin = surface.Origin;
         endpoint.Emission.Direction = surface.Direction;
         endpoint.Emission.Normal = surface.Normal;
-        endpoint.Emission.Value = surface.Value;
-        endpoint.Emission.Weight = surface.Weight;
+        const float coverage = EmitterOpacity(appearance, source, positionU);
+        const float3 scale = EmitterTextureScale(appearance, source, positionU) * coverage;
+        endpoint.Emission.Value = surface.Value * scale;
+        endpoint.Emission.Weight = surface.Weight * scale;
         endpoint.Emission.PositionPdf = surface.PositionPdf;
         endpoint.Emission.DirectionPdf = surface.DirectionPdf;
-        endpoint.Emission.Flags = surface.Flags;
+        endpoint.Emission.Flags = coverage > 0 ? surface.Flags : 0;
     }
     else
-        endpoint.Emission = SampleLightEmission(EndpointAnalytic(source), domain, positionU, directionU);
+        endpoint.Emission = SampleLightEmission(EndpointAnalytic(source, ReadEnvironmentMap(appearance.Textures, appearance.TextureTexels, appearance.TextureCount)), domain, positionU, directionU);
     // Apply the discrete choice once; keep conditional densities separate for MIS.
     // Null draws are returned without retrying another catalog entry.
     endpoint.Emission.Weight /= selection.Probability;
     return endpoint;
 }
 // Endpoint position is on support; normal and direction are unit world vectors.
-EmitterEndpointDensity EmitterEndpointPdf(device const PackedEmitter* entries, uint count,
+EmitterEndpointDensity EmitterEndpointPdf(EnvironmentMapData environment, device const PackedEmitter* entries, uint count,
                                           EmissionDomain domain, uint index, float3 normal, float3 direction)
 {
     EmitterEndpointDensity result{};
-    result.SelectionProbability = EmitterProbability(count, index);
+    result.SelectionProbability = EmitterProbability(entries, count, index);
     if (result.SelectionProbability <= 0)
         return result;
     PackedEmitter source = entries[index];
@@ -81,7 +85,7 @@ EmitterEndpointDensity EmitterEndpointPdf(device const PackedEmitter* entries, u
     if (source.Kind == PackedEmitterTriangle || source.Kind == PackedEmitterSphere)
         pdf = SurfaceEmissionPdf(EndpointSurface(source), normal, direction);
     else
-        pdf = LightEmissionPdf(EndpointAnalytic(source), domain, direction);
+        pdf = LightEmissionPdf(EndpointAnalytic(source, environment), domain, direction);
     result.Position = pdf.x;
     result.Direction = pdf.y;
     if (source.Kind == PackedEmitterPoint)

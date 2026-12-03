@@ -18,7 +18,8 @@ __device__ unsigned int SobolScramble(unsigned int value, unsigned int seed)
 __device__ unsigned int SobolPermute(unsigned int index, unsigned int count, unsigned int seed)
 {
     unsigned int mask = 1u;
-    while (mask < count) mask <<= 1u;
+    while (mask < count)
+        mask <<= 1u;
     --mask;
     do
     {
@@ -42,7 +43,8 @@ __device__ float2 SobolSample(SampleContext context, unsigned int dimension)
     unsigned int second = 0u, direction = SobolLeadingBit;
     for (unsigned int bits = index; bits != 0u; bits >>= 1u)
     {
-        if (bits & 1u) second ^= direction;
+        if (bits & 1u)
+            second ^= direction;
         direction ^= direction >> 1u;
     }
     return make_float2(static_cast<float>(SobolScramble(__brev(index), seed) >> SobolDiscardedBits) / SobolMantissaRange,

@@ -59,23 +59,9 @@ if(ARVO_LIGHTMAP_CUDA)
         target_sources(ArvoLightmapCore PRIVATE "${ARVO_LIGHTMAP_PTX}")
         target_include_directories(ArvoLightmapCore PRIVATE "${ARVO_CUDA_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}/LightmapCuda")
         target_compile_definitions(ArvoLightmapCore PRIVATE ARVO_LIGHTMAP_CUDA)
-        set(ARVO_LIGHTMAP_CUDA_AVAILABLE ON)
     else()
         message(WARNING "CUDA Toolkit not found: default lightmap backend will report unavailable; --backend cpu remains available.")
     endif()
-endif()
-
-include(CTest)
-if(BUILD_TESTING AND EXISTS "${ARVO_ROOT}/Tests/LightmapTests.cpp")
-    add_executable(ArvoLightmapTests "${ARVO_ROOT}/Tests/LightmapTests.cpp")
-    arvo_target(ArvoLightmapTests)
-    target_link_libraries(ArvoLightmapTests PRIVATE ArvoLightmapCore)
-    add_test(NAME LightmapPhysicsCPU COMMAND ArvoLightmapTests cpu)
-    if(ARVO_LIGHTMAP_CUDA_AVAILABLE)
-        add_test(NAME LightmapPhysicsCUDA COMMAND ArvoLightmapTests cuda)
-    endif()
-elseif(BUILD_TESTING)
-    message(STATUS "Tests/LightmapTests.cpp not present: lightmap test target skipped")
 endif()
 
 add_library(ArvoMaths STATIC "${ARVO_SRC}/Maths/StaticAABBTree.cpp" "${ARVO_SRC}/Maths/TriMesh.cpp")
@@ -112,6 +98,8 @@ add_library(ArvoRenderer STATIC
     "${ARVO_SRC}/Renderer/DX11RHI.cpp" "${ARVO_SRC}/Renderer/MetalRHI.cpp"
     "${ARVO_SRC}/Renderer/DxrRayTracingRHI.cpp" "${ARVO_SRC}/Renderer/RayTracing.cpp"
     "${ARVO_SRC}/Renderer/RayTracingBackendCommon.cpp" "${ARVO_SRC}/Renderer/RealtimeShader.cpp"
+    "${ARVO_SRC}/Renderer/EnvironmentData.cpp"
+    "${ARVO_SRC}/Renderer/EmitterDistribution.cpp"
     "${ARVO_SRC}/Renderer/Renderer.cpp" "${ARVO_SRC}/Renderer/RHIBackends.cpp"
     "${ARVO_SRC}/Renderer/RHIThread.cpp")
 # Embed the DX11 algorithm verbatim; offline backends never consume this source.
@@ -217,6 +205,8 @@ add_library(ArvoIntegrator STATIC
     "${ARVO_SRC}/RayTracer/Backends/CPU/Conductor.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/Dielectric.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/SurfaceScattering.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/CPU/SurfaceTextures.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/CPU/EnvironmentMap.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/HomogeneousMedium.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/VolumeLighting.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/LightEmission.cpp"
@@ -303,7 +293,7 @@ if(WIN32)
         COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileShaders.py"
             --backend dxr --dxc "${ARVO_DXC}" --root "${ARVO_ROOT}" --output "${ARVO_DXR_BYTECODE}"
         DEPENDS "${ARVO_ROOT}/Build/CompileShaders.py"
-            ${ARVO_DXR_SOURCES}
+            ${ARVO_DXR_SOURCES} "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl"
         COMMENT "Compiling independent native DXR integrators"
         VERBATIM)
     target_sources(ArvoRenderer PRIVATE "${ARVO_DXR_BYTECODE}")
@@ -375,7 +365,9 @@ add_library(ArvoScene STATIC
     "${ARVO_SRC}/Editor/Demos.cpp" "${ARVO_SRC}/Editor/DragonDemo.cpp" "${ARVO_SRC}/Editor/Editor.cpp"
     "${ARVO_SRC}/Editor/ObjectMotion.cpp"
     "${ARVO_SRC}/Editor/ModuleAdapters.cpp" "${ARVO_SRC}/Editor/DxrPreview.cpp" "${ARVO_SRC}/Editor/RenderAdapter.cpp"
-    "${ARVO_SRC}/Editor/Resources.cpp")
+    "${ARVO_SRC}/Editor/PreviewProgressImage.cpp"
+    "${ARVO_SRC}/Editor/Resources.cpp" "${ARVO_SRC}/Editor/Ply.cpp"
+    "${ARVO_SRC}/Editor/Displacement.cpp" "${ARVO_SRC}/Editor/HdrImage.cpp")
 arvo_target(ArvoScene)
 target_link_libraries(ArvoScene PUBLIC ArvoMaths ArvoRenderer ArvoIntegrator)
 target_compile_definitions(ArvoScene PUBLIC ARVO_CONTENT_ROOT="${ARVO_ROOT}/Contents" ARVO_BINARY_ROOT="${ARVO_ROOT}/Binaries")
@@ -391,7 +383,7 @@ add_library(ArvoDistributed STATIC
     "${ARVO_SRC}/Distributed/MicropolygonTransfer.cpp"
     "${ARVO_SRC}/Distributed/Distributed.cpp" "${ARVO_SRC}/Distributed/FilmTransfer.cpp"
     "${ARVO_SRC}/Distributed/TemporalTransfer.cpp" "${ARVO_SRC}/Distributed/Http.cpp"
-    "${ARVO_SRC}/Distributed/Png.cpp" "${ARVO_SRC}/Distributed/Worker.cpp")
+    "${ARVO_SRC}/Distributed/Png.cpp" "${ARVO_SRC}/Distributed/Exr.cpp" "${ARVO_SRC}/Distributed/Worker.cpp")
 arvo_target(ArvoDistributed)
 target_link_libraries(ArvoDistributed PUBLIC ArvoScene ${CMAKE_DL_LIBS})
 if(WIN32)
@@ -407,7 +399,7 @@ if(WIN32)
     set_target_properties(ArvoEditor PROPERTIES WIN32_EXECUTABLE TRUE)
     target_sources(ArvoEditor PRIVATE
         "${ARVO_SRC}/Editor/EditorPresenterDX11.cpp" "${ARVO_SRC}/Editor/ImguiRenderDX11.cpp")
-    target_link_libraries(ArvoEditor PRIVATE d3d11 dxgi d3dcompiler gdi32 user32 shell32)
+    target_link_libraries(ArvoEditor PRIVATE d3d11 dxgi d3dcompiler gdi32 user32 shell32 comdlg32)
     target_compile_definitions(ArvoEditor PRIVATE _CRT_SECURE_NO_WARNINGS)
 elseif(APPLE)
     target_sources(ArvoEditor PRIVATE

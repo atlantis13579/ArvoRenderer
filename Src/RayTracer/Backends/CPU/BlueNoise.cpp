@@ -40,10 +40,13 @@ uint32_t PermuteDigit(uint32_t digit, uint32_t rank)
     const uint32_t first = rank % 4u;
     rank /= 4u;
     uint32_t second = rank % 3u;
-    if (second >= first) ++second;
+    if (second >= first)
+        ++second;
     uint32_t third = rank / 3u;
-    if (third >= std::min(first, second)) ++third;
-    if (third >= std::max(first, second)) ++third;
+    if (third >= std::min(first, second))
+        ++third;
+    if (third >= std::max(first, second))
+        ++third;
     switch (digit)
     {
     case 0u: return first;
@@ -64,7 +67,11 @@ uint32_t PermuteDigit(uint32_t digit, uint32_t rank)
 Float2 BlueNoiseSample(const SampleContext& context, uint32_t dimension)
 {
     uint32_t sampleBits = 0, blockSize = 1;
-    while (blockSize < context.SampleCount) { blockSize <<= 1u; ++sampleBits; }
+    while (blockSize < context.SampleCount)
+    {
+        blockSize <<= 1u;
+        ++sampleBits;
+    }
     uint64_t morton = 0;
     for (uint32_t bit = 0; bit < PixelCoordinateBits; ++bit)
     {
@@ -93,7 +100,8 @@ Float2 BlueNoiseSample(const SampleContext& context, uint32_t dimension)
     uint32_t second = 0, direction = LeadingBit;
     for (uint64_t bits = ordered; bits; bits >>= 1u)
     {
-        if (bits & 1u) second ^= direction;
+        if (bits & 1u)
+            second ^= direction;
         direction ^= direction >> 1u;
     }
     return {static_cast<float>(Scramble(ReverseBits(uint32_t(ordered)), seed) >> DiscardedBits) / MantissaRange,

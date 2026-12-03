@@ -6,15 +6,10 @@ namespace Arvo
 {
 namespace RayTracing
 {
-    // WARP executes the same compiled HLSL on Microsoft's software D3D12 device.
-    // It is an explicitly requested diagnostic, never an automatic GPU fallback.
-    enum class ComputeDeviceSelection { Hardware, WarpDiagnostic };
-
     class ARVO_RAYTRACER_API ComputeShaderRayTracingRHI final : public IRayTracingRHI
     {
     public:
         ComputeShaderRayTracingRHI();
-        explicit ComputeShaderRayTracingRHI(ComputeDeviceSelection selection);
         ~ComputeShaderRayTracingRHI() override;
 
         BackendInfo GetBackendInfo() const override;

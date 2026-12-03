@@ -1,4 +1,5 @@
 #include "EmitterData.hlsl"
+#include "EmitterTextures.hlsl"
 // DXR endpoint assembly: choose a catalog entry, then sample its conditional
 // emitted ray. The root program supplies the three independent sampler leaves.
 // Geometric Primitive is a traversal ID, never the emitter-list slot. A null
@@ -46,7 +47,7 @@ EmitterEndpoint SampleEmitterEndpoint(StructuredBuffer<PackedEmitter> emitters, 
     result.EmitterIndex = InvalidEmitterSelection;
     result.Primitive = InvalidEmitterSelection;
     result.SelectionProbability = 0;
-    EmitterSelection choice = SelectEmitter(count, sourceVariate);
+    EmitterSelection choice = SelectEmitter(emitters, count, sourceVariate);
     if (choice.Probability <= 0)
         return result;
     PackedEmitter emitter = emitters[choice.Index];
@@ -62,11 +63,13 @@ EmitterEndpoint SampleEmitterEndpoint(StructuredBuffer<PackedEmitter> emitters, 
         result.Emission.Origin = ray.Origin;
         result.Emission.Direction = ray.Direction;
         result.Emission.Normal = ray.Normal;
-        result.Emission.Value = ray.Value;
-        result.Emission.Weight = ray.Weight;
+        const float coverage = EmitterOpacity(emitter, pointVariates);
+        const float3 scale = EmitterTextureScale(emitter, pointVariates) * coverage;
+        result.Emission.Value = ray.Value * scale;
+        result.Emission.Weight = ray.Weight * scale;
         result.Emission.PositionPdf = ray.PositionPdf;
         result.Emission.DirectionPdf = ray.DirectionPdf;
-        result.Emission.Flags = ray.Flags;
+        result.Emission.Flags = coverage > 0 ? ray.Flags : 0;
         break;
     }
     default:
@@ -82,7 +85,7 @@ EmitterEndpointDensity EmitterEndpointPdf(StructuredBuffer<PackedEmitter> emitte
                                           EmissionDomain domain, uint index, float3 normal, float3 direction)
 {
     EmitterEndpointDensity result;
-    result.SelectionProbability = EmitterProbability(count, index);
+    result.SelectionProbability = EmitterProbability(emitters, count, index);
     result.Position = 0;
     result.Direction = 0;
     result.Flags = 0;

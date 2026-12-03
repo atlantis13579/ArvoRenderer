@@ -12,12 +12,12 @@ Ray SampleCameraMotion(const Ray& input, Float3 pivot, const MotionData::Exposur
         *sceneTime = 0;
     if (!exposure.Enabled && !sceneMotion)
         return input;
-    const auto time = SampleShutter(exposure.Interval, variate);
+    const Arvo::RayTracing::MotionData::TimeSample time = SampleShutter(exposure.Interval, variate);
     if (sceneTime)
         *sceneTime = time.Time;
     if (!exposure.Enabled)
         return input;
-    const auto pose = InterpolateMotion(exposure.Motion, time.Time);
+    const Arvo::RayTracing::MotionData::Pose pose = InterpolateMotion(exposure.Motion, time.Time);
     Ray ray = input;
     ray.Origin = pivot + TransformMotionPoint(pose, input.Origin - pivot);
     ray.Direction = TransformMotionVector(pose, input.Direction);

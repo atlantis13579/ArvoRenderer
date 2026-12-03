@@ -49,7 +49,8 @@ void SoftwareTraversal(inout TraversalRequest request)
         request.Valid = valid ? 1u : 0u;
         return;
     }
-    if (request.ValidateHardware != 0u) return;
+    if (request.ValidateHardware != 0u)
+        return;
     InstanceGeometry geometry = (InstanceGeometry)0;
     geometry.TriangleCount = TriangleCount;
     geometry.SphereCount = SphereCount;
@@ -65,7 +66,8 @@ Payload CastEncodedRay(EncodedRay ray)
     // Both signed zero encodings describe the same nonnegative endpoint.
     ray.Minimum &= ~FloatSignBit;
     ray.Maximum &= ~FloatSignBit;
-    if (Acceleration == 0u && BvhPolicy != SpatialSplitPolicy) return CastHardwareRay(ray);
+    if (Acceleration == 0u && BvhPolicy != SpatialSplitPolicy)
+        return CastHardwareRay(ray);
     bool valid;
     return DispatchSoftwareTraversal(ray, false, valid);
 }

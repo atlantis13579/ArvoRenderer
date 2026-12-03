@@ -11,7 +11,7 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
     S::Scene source;
     if (!ValidateMediumOptions(Algorithm::PathTracing, medium, error))
         return RenderStatus::Failed;
-    const auto collected = BuildSceneInputs(scene, cancel, source, error);
+    const Arvo::RayTracing::RenderStatus collected = BuildSceneInputs(scene, cancel, source, error);
     if (collected != RenderStatus::Completed)
         return collected;
     try
@@ -31,28 +31,28 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
         candidate.Sources = std::move(source.Requests);
         candidate.Sources.push_back({medium.Enabled ? medium.Absorption : Float3(), S::Role::Nonnegative});
         candidate.Sources.push_back({medium.Enabled ? medium.Scattering : Float3(), S::Role::Nonnegative});
-        auto& links = candidate.References;
+        std::vector<uint32_t>& links = candidate.References;
         links.resize(S::HeaderWords);
         links[S::BackgroundTop] = source.BackgroundTop;
         links[S::BackgroundBottom] = source.BackgroundBottom;
         links[S::Absorption] = candidate.SceneSourceCount;
         links[S::Scattering] = candidate.SceneSourceCount + 1;
         links[S::MaterialTable] = uint32_t(links.size());
-        for (const auto& material : source.Materials)
+        for (const Arvo::RayTracing::SpectralSceneData::Material& material : source.Materials)
             links.insert(links.end(),
                          {material.Albedo, material.Ambient, material.Specular, material.Emission,
-                          material.ConductorIndex, material.ConductorExtinction});
+                          material.ConductorIndex, material.ConductorExtinction, material.InteriorAbsorption});
         links[S::LightTable] = uint32_t(links.size());
         links.insert(links.end(), source.DirectionalLights.begin(), source.DirectionalLights.end());
         links.insert(links.end(), source.PointLights.begin(), source.PointLights.end());
         links.insert(links.end(), source.RectAreaLights.begin(), source.RectAreaLights.end());
         links[S::TextureTable] = uint32_t(links.size());
-        for (const auto& texture : source.Textures)
-            links.insert(links.end(), {texture.FirstTexel, texture.Width, texture.Height, 0});
+        for (const Arvo::RayTracing::SpectralSceneData::Texture& texture : source.Textures)
+            links.insert(links.end(), {texture.FirstTexel, texture.Width, texture.Height, texture.Reserved});
         links[S::TexelTable] = uint32_t(links.size());
         links.insert(links.end(), source.Texels.begin(), source.Texels.end());
         uint32_t processed = 0;
-        for (const auto& triangle : source.Triangles)
+        for (const Arvo::RayTracing::SpectralSceneData::Triangle& triangle : source.Triangles)
         {
             if (processed++ % PollPeriod == 0 && cancel && cancel())
             {

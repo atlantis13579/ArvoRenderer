@@ -52,7 +52,8 @@ double Luma(double3 value)
 }
 double NoiseRoot(double value)
 {
-    if (value == 0) return 0;
+    if (value == 0)
+        return 0;
     // Positive film variances stay in the normal binary64 range. DXIL has no
     // double sqrt intrinsic, so seed from the exponent and refine quadratically.
     static const uint ExponentBias = 1023, HighMantissaBits = 20, ExponentMask = 0x7ff;
@@ -60,7 +61,8 @@ double NoiseRoot(double value)
     uint low, high; asuint(value, low, high);
     const uint biasedExponent = (high >> HighMantissaBits) & ExponentMask;
     double root = asdouble(0u, ((biasedExponent + ExponentBias) / 2) << HighMantissaBits);
-    for (uint iteration = 0; iteration < NewtonSteps; ++iteration) root = (root + value / root) / 2;
+    for (uint iteration = 0; iteration < NewtonSteps; ++iteration)
+        root = (root + value / root) / 2;
     return root;
 }
 double RangeWeight(double3 center, double3 value, double variance)
@@ -80,13 +82,17 @@ double RangeWeight(double3 center, double3 value, double variance)
 }
 double GeometryWeight(uint centerIndex, uint neighborIndex)
 {
-    if (!(Flags & GeometryGuidance)) return 1;
+    if (!(Flags & GeometryGuidance))
+        return 1;
     static const uint SurfaceGuide = 1;
     const FilmInput a = Raw[centerIndex], b = Raw[neighborIndex];
     const uint kindA = a.GuideFlags & SurfaceGuide, kindB = b.GuideFlags & SurfaceGuide;
-    if (kindA != kindB) return 0;
-    if (!kindA) return 1;
-    if (a.GuideMaterial != b.GuideMaterial) return 0;
+    if (kindA != kindB)
+        return 0;
+    if (!kindA)
+        return 1;
+    if (a.GuideMaterial != b.GuideMaterial)
+        return 0;
     const double3 na = double3(a.GuideNormal), nb = double3(b.GuideNormal);
     const double3 delta = double3(b.GuidePosition) - double3(a.GuidePosition), dn = na - nb;
     const double distanceA = delta.x * na.x + delta.y * na.y + delta.z * na.z;

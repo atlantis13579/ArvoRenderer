@@ -48,12 +48,18 @@ namespace Arvo::Renderer
 		std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char value) {
 			return static_cast<char>(std::tolower(value));
 		});
-		if (lower == "dx11" || lower == "directx11" || lower == "directx 11") backend = RHIBackend::DX11;
-		else if (lower == "dx12" || lower == "directx12" || lower == "directx 12") backend = RHIBackend::DX12;
-		else if (lower == "metal") backend = RHIBackend::Metal;
-		else if (lower == "opengles" || lower == "open gl es" || lower == "gles") backend = RHIBackend::OpenGLES;
-		else if (lower == "vulkan") backend = RHIBackend::Vulkan;
-		else return false;
+		if (lower == "dx11" || lower == "directx11" || lower == "directx 11")
+			backend = RHIBackend::DX11;
+                else if (lower == "dx12" || lower == "directx12" || lower == "directx 12")
+                    backend = RHIBackend::DX12;
+                else if (lower == "metal")
+                    backend = RHIBackend::Metal;
+                else if (lower == "opengles" || lower == "open gl es" || lower == "gles")
+                    backend = RHIBackend::OpenGLES;
+                else if (lower == "vulkan")
+                    backend = RHIBackend::Vulkan;
+                else
+                    return false;
 		return true;
 	}
 }

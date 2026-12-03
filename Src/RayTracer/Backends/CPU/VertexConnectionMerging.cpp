@@ -1,3 +1,4 @@
+#include "RayTracer/Backends/CPU/EnvironmentMap.h"
 #include "RayTracer/Backends/CPU/VertexConnectionMerging.h"
 #include "RayTracer/Backends/CPU/VertexConnectionMergingMis.h"
 #include "RayTracer/Backends/CPU/PointKdTree.h"
@@ -42,7 +43,7 @@ bool Nonzero(Float3 value)
 }
 SurfaceHit Orient(const VcmVertex& vertex, Float3 view)
 {
-    auto hit = vertex.Hit;
+    Arvo::RayTracing::Cpu::SurfaceHit hit = vertex.Hit;
     hit.Normal = Dot(hit.Normal, view) < 0 ? -hit.Normal : hit.Normal;
     hit.FrontFace = Dot(hit.GeometricNormal, view) > 0;
     return hit;
@@ -56,8 +57,10 @@ Float3 Depart(const VcmVertex& vertex, Float3 outgoing)
 }
 uint32_t SegmentInterior(const Scene& scene, const VcmVertex& source, const VcmVertex& target)
 {
-    if (source.Kind == VcmVertexKind::Volume) return source.Hit.MaterialIndex;
-    if (target.Kind == VcmVertexKind::Volume) return target.Hit.MaterialIndex;
+    if (source.Kind == VcmVertexKind::Volume)
+        return source.Hit.MaterialIndex;
+    if (target.Kind == VcmVertexKind::Volume)
+        return target.Hit.MaterialIndex;
     if (source.Kind == VcmVertexKind::Light && source.EnclosingMaterial != InvalidRayPrimitiveIndex)
         return source.EnclosingMaterial;
     if (target.Kind == VcmVertexKind::Light && target.EnclosingMaterial != InvalidRayPrimitiveIndex)
@@ -76,7 +79,8 @@ uint32_t SegmentInterior(const Scene& scene, const VcmVertex& source, const VcmV
 double SegmentTransmittance(const Scene& scene, const VcmVertex& source, const VcmVertex& target)
 {
     const uint32_t material = SegmentInterior(scene, source, target);
-    if (material == InvalidRayPrimitiveIndex) return 1;
+    if (material == InvalidRayPrimitiveIndex)
+        return 1;
     const Float3 delta = target.Position - source.Position;
     return std::exp(-std::sqrt(double(Dot(delta, delta))) /
                     scene.Materials[material].SubsurfaceMeanFreePath);
@@ -84,16 +88,19 @@ double SegmentTransmittance(const Scene& scene, const VcmVertex& source, const V
 VcmDensity EdgeDensity(const Scene& scene, VcmDensity directional,
                        const VcmVertex& source, const VcmVertex& target)
 {
-    if (!directional.Positive) return {};
+    if (!directional.Positive)
+        return {};
     const Float3 delta = target.Position - source.Position;
     const double distance = std::sqrt(double(Dot(delta, delta)));
-    if (!(distance > 0) || !std::isfinite(distance)) return {};
+    if (!(distance > 0) || !std::isfinite(distance))
+        return {};
     VcmDensity converted;
     if (target.Kind == VcmVertexKind::Volume)
         converted = {directional.Log2Value - 2 * std::log2(distance), 1};
     else
         converted = VcmSurfaceDensity(directional, delta, target.Hit.GeometricNormal);
-    if (!converted.Positive) return {};
+    if (!converted.Positive)
+        return {};
     const uint32_t material = SegmentInterior(scene, source, target);
     if (material == InvalidRayPrimitiveIndex)
         return target.Kind == VcmVertexKind::Volume ? VcmDensity{} : converted;
@@ -162,7 +169,7 @@ struct WalkContext
         vertex.Kind = surface ? VcmVertexKind::Surface : VcmVertexKind::Environment;
         for (uint32_t i = 0; i < Emitters.Sources.size(); ++i)
         {
-            const auto& source = Emitters.Sources[i];
+            const Arvo::RayTracing::PackedEmitter& source = Emitters.Sources[i];
             const bool matches = surface ? source.Primitive != InvalidRayPrimitiveIndex &&
                                                source.Primitive == vertex.Hit.PrimitiveIndex
                                          : source.Kind == EmitterKind::Environment;
@@ -218,22 +225,22 @@ void Trace(const WalkContext& context, VcmSubpath& path, Ray ray, Float3 through
             path.End = VcmWalkEnd::Absorbed;
             return;
         }
-        auto& rays = path.Mode == TransportMode::Radiance && path.Count == 1
+        std::atomic<uint64_t>& rays = path.Mode == TransportMode::Radiance && path.Count == 1
                          ? context.Statistics.PrimaryRays
                          : context.Statistics.ReflectionRays;
         rays.fetch_add(1, std::memory_order_relaxed);
         VcmVertex vertex = context.Intersect(ray);
-        const auto& previous = path.Vertices[path.Count - 1];
+        const Arvo::RayTracing::Cpu::VcmVertex& previous = path.Vertices[path.Count - 1];
         const bool firstInfinite = path.Count == 1 && (path.Light.Emission.Flags & EmissionInfinite);
         if (path.Count == 1 && vertex.EnclosingMaterial != InvalidRayPrimitiveIndex)
             interiorMaterial = vertex.EnclosingMaterial;
         const uint32_t dimension = domain ^ (path.Count * BounceSeedMultiplier);
         if (interiorMaterial != InvalidRayPrimitiveIndex)
         {
-            const auto& material = context.World.Materials[interiorMaterial];
+            const Arvo::RayTracing::Material& material = context.World.Materials[interiorMaterial];
             const float endpoint = vertex.Kind == VcmVertexKind::Environment
                 ? ray.MaxDistance : vertex.Hit.Distance;
-            const auto flight = SampleSubsurfaceFlight(material.SubsurfaceMeanFreePath,
+            const Arvo::RayTracing::Cpu::SubsurfaceFlight flight = SampleSubsurfaceFlight(material.SubsurfaceMeanFreePath,
                 material.Albedo * material.SubsurfaceAlbedoScale, ray.Direction, endpoint,
                 Sample2D(samples, dimension ^ InteriorFlightDomain).X);
             if (flight.Scattered)
@@ -261,7 +268,7 @@ void Trace(const WalkContext& context, VcmSubpath& path, Ray ray, Float3 through
             return;
         }
         path.Vertices[path.Count++] = vertex;
-        auto& stored = path.Vertices[path.Count - 1];
+        Arvo::RayTracing::Cpu::VcmVertex& stored = path.Vertices[path.Count - 1];
         if (stored.Kind != VcmVertexKind::Surface && stored.Kind != VcmVertexKind::Volume)
         {
             path.End = stored.Kind == VcmVertexKind::Environment ? VcmWalkEnd::Escaped : VcmWalkEnd::Absorbed;
@@ -276,7 +283,7 @@ void Trace(const WalkContext& context, VcmSubpath& path, Ray ray, Float3 through
                                                                         ? InteriorPhaseDomain : 0)),
                                                   Sample2D(samples, scatterDimension ^ LobeSelectionScramble).X,
                                                   path.Mode, options.ImportanceSampling);
-        const auto& event = stored.Continuation;
+        const Arvo::RayTracing::Cpu::SurfaceSample& event = stored.Continuation;
         if (event.Event == ScatteringNone)
         {
             path.End = VcmWalkEnd::Absorbed;
@@ -288,7 +295,7 @@ void Trace(const WalkContext& context, VcmSubpath& path, Ray ray, Float3 through
             path.End = VcmWalkEnd::NumericalFailure;
             return;
         }
-        const auto reverse = MakeVcmDensity(event.ReversePdf);
+        const Arvo::RayTracing::VcmDensity reverse = MakeVcmDensity(event.ReversePdf);
         stored.ReturnToPrevious = firstInfinite
                                       ? reverse
                                       : EdgeDensity(context.World, reverse, stored, previous);
@@ -308,7 +315,7 @@ SurfaceEvaluation EvaluateVcmScattering(const Scene& scene, const VcmVertex& ver
 {
     if (vertex.Kind == VcmVertexKind::Volume)
     {
-        const auto& material = scene.Materials[vertex.Hit.MaterialIndex];
+        const Arvo::RayTracing::Material& material = scene.Materials[vertex.Hit.MaterialIndex];
         const float phase = SubsurfacePhase(Dot(-view, outgoing), material.SubsurfaceAnisotropy);
         const float pdf = importance ? phase : float(1 / (4 * VcmPi));
         return {material.Albedo * (material.SubsurfaceAlbedoScale * phase), pdf, pdf};
@@ -322,8 +329,8 @@ SurfaceEvaluation EvaluateVcmScattering(const Scene& scene, const VcmVertex& ver
         continuousFraction -= std::clamp(material.Reflectivity, 0.0f, 1.0f);
         material.Model = MaterialModel::Diffuse;
     }
-    auto result =
-        SurfaceBsdf(material, Orient(vertex, view), view, vertex.Color, mode).Evaluate(outgoing, importance);
+    Arvo::RayTracing::Cpu::SurfaceEvaluation result =
+        SurfaceBsdf(scene, material, Orient(vertex, view), view, vertex.Color, mode).Evaluate(outgoing, importance);
     result.Value = result.Value * continuousFraction;
     result.Pdf *= continuousFraction;
     result.ReversePdf *= continuousFraction;
@@ -334,8 +341,8 @@ SurfaceSample SampleVcmScattering(const Scene& scene, const VcmVertex& vertex, F
 {
     if (vertex.Kind == VcmVertexKind::Volume)
     {
-        const auto& material = scene.Materials[vertex.Hit.MaterialIndex];
-        const auto phase = SampleSubsurfaceDirection(-vertex.ToPrevious, material.SubsurfaceAnisotropy,
+        const Arvo::RayTracing::Material& material = scene.Materials[vertex.Hit.MaterialIndex];
+        const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(-vertex.ToPrevious, material.SubsurfaceAnisotropy,
                                                      variates, importance);
         return {phase.Direction, material.Albedo * (material.SubsurfaceAlbedoScale * phase.Weight),
                 phase.Pdf, phase.Pdf, 1, ScatteringGlossy};
@@ -343,7 +350,7 @@ SurfaceSample SampleVcmScattering(const Scene& scene, const VcmVertex& vertex, F
     if (vertex.Kind != VcmVertexKind::Surface)
         return {};
     Material material = scene.Materials[vertex.Hit.MaterialIndex];
-    const auto hit = Orient(vertex, vertex.ToPrevious);
+    const Arvo::RayTracing::Cpu::SurfaceHit hit = Orient(vertex, vertex.ToPrevious);
     const float mirrorProbability =
         material.Model == MaterialModel::Legacy ? std::clamp(material.Reflectivity, 0.0f, 1.0f) : 0;
     if (lobeVariate < mirrorProbability)
@@ -364,7 +371,7 @@ SurfaceSample SampleVcmScattering(const Scene& scene, const VcmVertex& vertex, F
     }
     if (material.Model == MaterialModel::Legacy)
         material.Model = MaterialModel::Diffuse;
-    auto result = SurfaceBsdf(material, hit, vertex.ToPrevious, vertex.Color, mode)
+    Arvo::RayTracing::Cpu::SurfaceSample result = SurfaceBsdf(scene, material, hit, vertex.ToPrevious, vertex.Color, mode)
                       .Sample(variates, lobeVariate, importance);
     // The selected diffuse branch cancels its mixture factor from throughput,
     // but its forward/reverse sampling densities still include that probability.
@@ -387,7 +394,7 @@ VcmSubpath TraceVcmCameraPath(const Scene& scene, const SceneAccelerator& accele
         path.End = VcmWalkEnd::NullEndpoint;
         return path;
     }
-    auto& root = path.Vertices[path.Count++];
+    Arvo::RayTracing::Cpu::VcmVertex& root = path.Vertices[path.Count++];
     root.Kind = VcmVertexKind::Camera;
     root.Position = path.Camera.Origin;
     root.Hit.GeometricNormal = frame.Forward;
@@ -412,15 +419,15 @@ VcmSubpath TraceVcmLightPath(const Scene& scene, const SceneAccelerator& acceler
     const WalkContext context{scene, accelerator, emitters, statistics, cancellation};
     if (!Begin(path, options, context))
         return path;
-    path.Light = SampleEmitterEndpoint(emitters, Sample2D(samples, SourceDomain).X,
+    path.Light = SampleEmitterEndpoint(scene, emitters, Sample2D(samples, SourceDomain).X,
                                        Sample2D(samples, PositionDomain), Sample2D(samples, DirectionDomain));
-    const auto& emitted = path.Light.Emission;
+    const Arvo::RayTracing::Cpu::EmissionSample& emitted = path.Light.Emission;
     if (!(emitted.Flags & EmissionValid))
     {
         path.End = VcmWalkEnd::NullEndpoint;
         return path;
     }
-    auto& root = path.Vertices[path.Count++];
+    Arvo::RayTracing::Cpu::VcmVertex& root = path.Vertices[path.Count++];
     root.Kind = VcmVertexKind::Light;
     root.Position = emitted.Origin;
     root.Emitter = path.Light.EmitterIndex;
@@ -491,13 +498,17 @@ bool Usable(const VcmSubpath& path)
 }
 CameraEndpointEvaluation CameraPdf(const VcmSubpath& path)
 {
-    const auto& camera = path.Camera;
+    const Arvo::RayTracing::Cpu::CameraEndpointSample& camera = path.Camera;
     return {camera.Raster, camera.Importance, camera.PositionPdf, camera.DirectionPdf, camera.Flags};
 }
-Float3 SourceRadiance(const PackedEmitter& source, Float3 outgoing)
+Float3 SourceRadiance(const EnvironmentDistribution* environment, const PackedEmitter& source, Float3 outgoing)
 {
     if (source.Kind == EmitterKind::Environment)
     {
+        if (environment && environment->Light.Image.IsValid())
+        {
+            return EnvironmentRadiance(environment->Light, -outgoing);
+        }
         const float blend = (1 - outgoing.Y) / 2;
         return source.BackgroundBottom * (1 - blend) + source.BackgroundTop * blend;
     }
@@ -515,7 +526,7 @@ bool VisibleRay(const WalkContext& context, const Ray& ray)
     uint64_t tests = 0;
     bool blocked = context.Accelerator.Occluded(ray, tests);
     if (!blocked)
-        for (const auto& source : context.Emitters.Sources)
+        for (const Arvo::RayTracing::PackedEmitter& source : context.Emitters.Sources)
             if (source.Kind == EmitterKind::Rectangle)
             {
                 ++tests;
@@ -560,25 +571,52 @@ VcmWeights CompletePathWeights(const Scene& scene, const PreparedEmissionScene& 
     }
     left[count - 1] = right[count - 1] = &cameraRoot;
     const bool infinite = (light.Light.Emission.Flags & EmissionInfinite) != 0;
-    auto displacement = [&](uint32_t from, uint32_t to) {
-        return from < to ? left[to]->Position - right[from]->Position
-                         : right[to]->Position - left[from]->Position;
+    struct DisplacementCallable
+    {
+        std::array<const VcmVertex *, MaximumVcmVertices>& left;
+        std::array<const VcmVertex *, MaximumVcmVertices>& right;
+
+        Float3 operator()(uint32_t from, uint32_t to) const
+        {
+            return from < to ? left[to]->Position - right[from]->Position
+                             : right[to]->Position - left[from]->Position;
+        }
     };
-    auto direction = [&](uint32_t from, uint32_t to) {
-        if (infinite && !from)
-            return light.Light.Emission.Direction;
-        if (infinite && !to)
-            return -light.Light.Emission.Direction;
-        return Normalize(displacement(from, to));
+    DisplacementCallable displacement{left, right};
+    struct DirectionCallable
+    {
+        const bool& infinite;
+        const VcmSubpath& light;
+        DisplacementCallable& displacement;
+
+        Float3 operator()(uint32_t from, uint32_t to) const
+        {
+            if (infinite && !from)
+                return light.Light.Emission.Direction;
+            if (infinite && !to)
+                return -light.Light.Emission.Direction;
+            return Normalize(displacement(from, to));
+        }
     };
-    auto convert = [&](double probability, uint32_t from, uint32_t to) {
-        const auto density = MakeVcmDensity(probability);
-        const auto* origin = from < to ? right[from] : left[from];
-        const auto* destination = from < to ? left[to] : right[to];
-        return infinite && !to
-                   ? density
-                   : EdgeDensity(scene, density, *origin, *destination);
+    DirectionCallable direction{infinite, light, displacement};
+    struct ConvertCallable
+    {
+        std::array<const VcmVertex *, MaximumVcmVertices>& right;
+        std::array<const VcmVertex *, MaximumVcmVertices>& left;
+        const bool& infinite;
+        const Scene& scene;
+
+        Arvo::RayTracing::VcmDensity operator()(double probability, uint32_t from, uint32_t to) const
+        {
+            const Arvo::RayTracing::VcmDensity density = MakeVcmDensity(probability);
+            const Arvo::RayTracing::Cpu::VcmVertex* origin = from < to ? right[from] : left[from];
+            const Arvo::RayTracing::Cpu::VcmVertex* destination = from < to ? left[to] : right[to];
+            return infinite && !to
+                       ? density
+                       : EdgeDensity(scene, density, *origin, *destination);
+        }
     };
+    ConvertCallable convert{right, left, infinite, scene};
     std::array<VcmVertexPdf, MaximumVcmVertices> densities{};
     for (uint32_t i = 1; i + 1 < count; ++i)
     {
@@ -593,14 +631,14 @@ VcmWeights CompletePathWeights(const Scene& scene, const PreparedEmissionScene& 
             // can noticeably perturb a short specular segment's BSDF PDF.
             const Float3 toLight = merged || i + 1 == s ? left[i]->ToPrevious : direction(i, i - 1);
             const Float3 toCamera = merged || i == s ? right[i]->ToPrevious : direction(i, i + 1);
-            const auto scattering = EvaluateVcmScattering(
+            const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering = EvaluateVcmScattering(
                 scene, *right[i], toLight, toCamera, TransportMode::Importance, options.ImportanceSampling);
             forward = scattering.Pdf;
             reverse = scattering.ReversePdf;
         }
         else
         {
-            const auto& event = right[i]->Continuation;
+            const Arvo::RayTracing::Cpu::SurfaceSample& event = right[i]->Continuation;
             forward = i < s ? event.Pdf : event.ReversePdf;
             reverse = i < s ? event.ReversePdf : event.Pdf;
             if (event.Event & ScatteringDelta)
@@ -610,13 +648,13 @@ VcmWeights CompletePathWeights(const Scene& scene, const PreparedEmissionScene& 
         densities[i - 1].Reverse = convert(reverse, i, i - 1);
     }
     const Float3 emittedDirection = s == 1 && !infinite ? direction(0, 1) : light.Light.Emission.Direction;
-    const auto emission =
+    const Arvo::RayTracing::Cpu::EmitterEndpointDensity emission =
         EmitterEndpointPdf(sources, light.Light.EmitterIndex, left[0]->Hit.GeometricNormal, emittedDirection);
-    const auto positionDensity =
+    const Arvo::RayTracing::VcmDensity positionDensity =
         MakeVcmDensity(emission.Flags & EmissionDeltaPosition ? 1 : emission.Position);
-    const auto angularDensity =
+    const Arvo::RayTracing::VcmDensity angularDensity =
         MakeVcmDensity(emission.Flags & EmissionDeltaDirection ? 1 : emission.Direction);
-    const auto lightEndpoint = infinite ? angularDensity : positionDensity;
+    const Arvo::RayTracing::VcmDensity lightEndpoint = infinite ? angularDensity : positionDensity;
     densities[1].Forward =
         infinite ? VcmProjectedDiskDensity(positionDensity, left[1]->Hit.GeometricNormal, emittedDirection)
                  : convert(emission.Flags & EmissionDeltaDirection ? 1 : emission.Direction, 0, 1);
@@ -624,13 +662,13 @@ VcmWeights CompletePathWeights(const Scene& scene, const PreparedEmissionScene& 
         densities[0].Flags |= VcmEndpointNotIntersectable;
     densities[count - 2].Reverse = convert(cameraPdf.DirectionPdf, count - 1, count - 2);
     densities[count - 1].Flags |= VcmEndpointNotIntersectable;
-    const auto cameraEndpoint =
+    const Arvo::RayTracing::VcmDensity cameraEndpoint =
         MakeVcmDensity(cameraPdf.Flags & CameraDeltaPosition ? 1 : cameraPdf.PositionPdf);
-    const auto unity = MakeVcmDensity(1);
+    const Arvo::RayTracing::VcmDensity unity = MakeVcmDensity(1);
     std::array<VcmStrategy, MaximumVcmStrategies> connections{}, mergings{};
     for (uint32_t cut = 0; cut < count; ++cut)
     {
-        auto& connection = connections[cut];
+        Arvo::RayTracing::VcmStrategy& connection = connections[cut];
         connection.Enabled = cut <= light.VertexLimit && count - cut <= camera.VertexLimit &&
                              (cut != 1 || options.NextEventEstimation) && (count > 2 || cut == 0);
         connection.LightEndpoint = cut ? lightEndpoint : unity;
@@ -639,7 +677,7 @@ VcmWeights CompletePathWeights(const Scene& scene, const PreparedEmissionScene& 
         connection.SampleCount = cut + 1 == count ? options.LightTracingSamples : 1;
         if (cut < 2)
             continue;
-        auto& merge = mergings[cut];
+        Arvo::RayTracing::VcmStrategy& merge = mergings[cut];
         merge.Enabled = cut <= light.VertexLimit && count + 1 - cut <= camera.VertexLimit;
         merge.LightEndpoint = lightEndpoint;
         merge.LightSelection = emission.SelectionProbability;
@@ -662,8 +700,8 @@ VcmContribution ConnectVcmSubpaths(const Scene& scene, const SceneAccelerator& a
         (cancel && cancel()))
         return result;
     result.Raster = camera.Camera.Raster;
-    const auto& eye = camera.Vertices[t - 1];
-    const auto cameraPdf = CameraPdf(camera);
+    const Arvo::RayTracing::Cpu::VcmVertex& eye = camera.Vertices[t - 1];
+    const Arvo::RayTracing::Cpu::CameraEndpointEvaluation cameraPdf = CameraPdf(camera);
     if (!s)
     {
         if (t < 2 || eye.Emitter >= sources.Sources.size())
@@ -671,14 +709,14 @@ VcmContribution ConnectVcmSubpaths(const Scene& scene, const SceneAccelerator& a
         VcmSubpath endpoint;
         endpoint.VertexLimit = options.MaximumVertices;
         endpoint.Light.EmitterIndex = eye.Emitter;
-        const auto emission =
+        const Arvo::RayTracing::Cpu::EmitterEndpointDensity emission =
             EmitterEndpointPdf(sources, eye.Emitter, eye.Hit.GeometricNormal, eye.ToPrevious);
         endpoint.Light.Emission.Flags = emission.Flags;
         endpoint.Light.Emission.Direction = eye.ToPrevious;
-        const auto weights = CompletePathWeights(scene, sources, endpoint, 0, camera, t, camera.Vertices[0],
+        const Arvo::RayTracing::VcmWeights weights = CompletePathWeights(scene, sources, endpoint, 0, camera, t, camera.Vertices[0],
                                                  cameraPdf, false, options);
         Resolve(result,
-                Product({eye.Throughput, SourceRadiance(sources.Sources[eye.Emitter], eye.ToPrevious)}, 1),
+                Product({eye.Throughput, (IsSurfaceEmitter(sources.Sources[eye.Emitter]) ? EmitterHitValue(scene, sources.Sources[eye.Emitter], eye.Hit.TexCoord, eye.Hit.HasTexCoord) : SourceRadiance(sources.Environment.get(), sources.Sources[eye.Emitter], eye.ToPrevious))}, 1),
                 weights.Connection[0]);
         return result;
     }
@@ -691,7 +729,7 @@ VcmContribution ConnectVcmSubpaths(const Scene& scene, const SceneAccelerator& a
     {
         if (eye.Kind != VcmVertexKind::Surface && eye.Kind != VcmVertexKind::Volume)
             return result;
-        const auto& emitted = light.Light.Emission;
+        const Arvo::RayTracing::Cpu::EmissionSample& emitted = light.Light.Emission;
         const bool infinite = (emitted.Flags & EmissionInfinite) != 0;
         Float3 toLight;
         double geometry = 1;
@@ -709,11 +747,11 @@ VcmContribution ConnectVcmSubpaths(const Scene& scene, const SceneAccelerator& a
                             : std::abs(Dot(light.Vertices[0].Hit.GeometricNormal, toLight))) /
                        (distance * distance);
         }
-        const auto scattering = EvaluateVcmScattering(scene, eye, eye.ToPrevious, toLight,
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering = EvaluateVcmScattering(scene, eye, eye.ToPrevious, toLight,
                                                       TransportMode::Radiance, options.ImportanceSampling);
         const double endpointDensity = infinite ? emitted.DirectionPdf : emitted.PositionPdf;
-        const auto value = Product({eye.Throughput, scattering.Value,
-                                    SourceRadiance(sources.Sources[light.Light.EmitterIndex], -toLight)},
+        const Arvo::RayTracing::Cpu::Spectrum value = Product({eye.Throughput, scattering.Value,
+                                    (IsSurfaceEmitter(sources.Sources[light.Light.EmitterIndex]) ? emitted.Value : SourceRadiance(sources.Environment.get(), sources.Sources[light.Light.EmitterIndex], -toLight))},
                                    (eye.Kind == VcmVertexKind::Volume ? 1 :
                                        std::abs(Dot(eye.Hit.Normal, toLight))) * geometry *
                                        (infinite ? 1 : SegmentTransmittance(scene, eye, light.Vertices[0])) /
@@ -728,28 +766,28 @@ VcmContribution ConnectVcmSubpaths(const Scene& scene, const SceneAccelerator& a
                                                                        : Depart(light.Vertices[0], -toLight));
         if (!visible)
             return result;
-        const auto weights = CompletePathWeights(scene, sources, light, s, camera, t, camera.Vertices[0],
+        const Arvo::RayTracing::VcmWeights weights = CompletePathWeights(scene, sources, light, s, camera, t, camera.Vertices[0],
                                                  cameraPdf, false, options);
         Resolve(result, value, weights.Connection[s]);
         return result;
     }
-    const auto& photon = light.Vertices[s - 1];
+    const Arvo::RayTracing::Cpu::VcmVertex& photon = light.Vertices[s - 1];
     if ((photon.Kind != VcmVertexKind::Surface && photon.Kind != VcmVertexKind::Volume) ||
         (t > 1 && eye.Kind != VcmVertexKind::Surface && eye.Kind != VcmVertexKind::Volume))
         return result;
     VcmVertex lensRoot = camera.Vertices[0];
-    auto endpointPdf = cameraPdf;
+    Arvo::RayTracing::Cpu::CameraEndpointEvaluation endpointPdf = cameraPdf;
     Float3 toCamera, target;
     Spectrum value{};
     if (t == 1)
     {
-        const auto projection = SampleCameraConnection(frame, photon.Position, lensVariates);
+        const Arvo::RayTracing::Cpu::CameraConnectionSample projection = SampleCameraConnection(frame, photon.Position, lensVariates);
         if (!(projection.Flags & CameraEndpointValid) || !(options.LightTracingSamples > 0))
             return result;
         toCamera = projection.Direction;
         lensRoot.Position = target = projection.Position;
         lensRoot.Hit.GeometricNormal = frame.Forward;
-        const auto scattering = EvaluateVcmScattering(scene, photon, photon.ToPrevious, toCamera,
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering = EvaluateVcmScattering(scene, photon, photon.ToPrevious, toCamera,
                                                       TransportMode::Importance, options.ImportanceSampling);
         value = Product({photon.Throughput, scattering.Value},
                         (photon.Kind == VcmVertexKind::Volume ? 1 :
@@ -766,9 +804,9 @@ VcmContribution ConnectVcmSubpaths(const Scene& scene, const SceneAccelerator& a
         if (!(distance > 0))
             return result;
         toCamera = delta / float(distance);
-        const auto importance = EvaluateVcmScattering(scene, photon, photon.ToPrevious, toCamera,
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation importance = EvaluateVcmScattering(scene, photon, photon.ToPrevious, toCamera,
                                                       TransportMode::Importance, options.ImportanceSampling);
-        const auto radiance = EvaluateVcmScattering(scene, eye, eye.ToPrevious, -toCamera,
+        const Arvo::RayTracing::Cpu::SurfaceEvaluation radiance = EvaluateVcmScattering(scene, eye, eye.ToPrevious, -toCamera,
                                                     TransportMode::Radiance, options.ImportanceSampling);
         const double lightCosine = photon.Kind == VcmVertexKind::Volume ? 1 :
             std::abs(double(Dot(photon.Hit.Normal, toCamera)));
@@ -782,7 +820,7 @@ VcmContribution ConnectVcmSubpaths(const Scene& scene, const SceneAccelerator& a
     if (!Nonzero(value) || !(endpointPdf.Flags & CameraEndpointValid) ||
         !VisibleSegment(context, Depart(photon, toCamera), target))
         return result;
-    const auto weights =
+    const Arvo::RayTracing::VcmWeights weights =
         CompletePathWeights(scene, sources, light, s, camera, t, lensRoot, endpointPdf, false, options);
     Resolve(result, value, weights.Connection[s]);
     return result;
@@ -797,8 +835,8 @@ VcmContribution MergeVcmSubpaths(const Scene& scene, const PreparedEmissionScene
         s + t - 1 > options.MaximumVertices || light.Light.EmitterIndex >= sources.Sources.size() ||
         !(options.MergeRadius > 0 && options.MergingSamples > 0))
         return result;
-    const auto& photon = light.Vertices[s - 1];
-    const auto& eye = camera.Vertices[t - 1];
+    const Arvo::RayTracing::Cpu::VcmVertex& photon = light.Vertices[s - 1];
+    const Arvo::RayTracing::Cpu::VcmVertex& eye = camera.Vertices[t - 1];
     if (photon.Kind != eye.Kind ||
         (eye.Kind != VcmVertexKind::Surface && eye.Kind != VcmVertexKind::Volume))
         return result;
@@ -825,12 +863,12 @@ VcmContribution MergeVcmSubpaths(const Scene& scene, const PreparedEmissionScene
         if (accelerator->Occluded(gap, tests))
             return result;
     }
-    const auto scattering = EvaluateVcmScattering(scene, eye, eye.ToPrevious, photon.ToPrevious,
+    const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering = EvaluateVcmScattering(scene, eye, eye.ToPrevious, photon.ToPrevious,
                                                   TransportMode::Radiance, options.ImportanceSampling);
     const double projectedArea = volume ? 1 : std::abs(Dot(eye.Hit.GeometricNormal, photon.ToPrevious));
     if (!(projectedArea > 0) || !Nonzero(scattering.Value))
         return result;
-    const auto weights = CompletePathWeights(scene, sources, light, s, camera, t, camera.Vertices[0],
+    const Arvo::RayTracing::VcmWeights weights = CompletePathWeights(scene, sources, light, s, camera, t, camera.Vertices[0],
                                              CameraPdf(camera), true, options);
     const VcmDensity measure = volume ? VcmMergeVolume(radius) : VcmMergeArea(radius);
     const double kernelDensity = std::exp2(-measure.Log2Value) / options.MergingSamples;
@@ -899,12 +937,10 @@ bool RenderVertexConnectionMergingFrame(const Scene& scene, const SceneAccelerat
                                         const CameraFrame& frame, const RenderSettings& settings,
                                         LinearFilm& film, AtomicStatistics& statistics,
                                         const CancellationProbe& cancel, const VcmDispatcher& dispatch,
-                                        std::string& error, VcmDiagnostics* diagnostics)
+                                        std::string& error)
 try
 {
     error.clear();
-    if (diagnostics)
-        *diagnostics = {};
     if (!ValidateTileSettings(settings, error))
         return false;
     if (settings.Integrator != Algorithm::VertexConnectionMerging || !settings.SamplesPerPixel || !dispatch ||
@@ -915,15 +951,15 @@ try
                 "and full visibility.";
         return false;
     }
-    auto options = settings.Vcm;
+    Arvo::RayTracing::VertexConnectionMergingOptions options = settings.Vcm;
     options.Seed ^= settings.SamplingSeed;
     if (uint64_t(options.LightPathsPerPass) * sizeof(VcmSubpath) > MaximumPathCacheBytes)
     {
         error = "CPU VCM light paths exceed the 512 MiB path-cache budget; reduce light paths per pass.";
         return false;
     }
-    const auto sources = PrepareEmitters(scene);
-    for (const auto& source : sources.Sources)
+    const Arvo::RayTracing::PreparedEmissionScene sources = PrepareEmitters(scene);
+    for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
         if (!(source.Flags & EmitterCastsShadows))
         {
             error = "VCM requires shadow casting on every emitter.";
@@ -951,10 +987,7 @@ try
     std::vector<Spectrum> accumulated(pixels), passRadiance(pixels);
     std::vector<PathSplats> splats(SplatBatchSize);
     std::atomic<bool> invalid{false};
-    uint64_t mergedPairs = 0, cameraSplats = 0;
     film = LinearFilm(settings.Width, settings.Height);
-    if (diagnostics)
-        diagnostics->InitialRadius = initialRadius;
     for (uint32_t pass = 0; pass < settings.SamplesPerPixel; ++pass)
     {
         if (context.Stopped())
@@ -985,7 +1018,7 @@ try
         {
             if (context.Stopped())
                 return false;
-            const auto& light = lightPaths[path];
+            const Arvo::RayTracing::Cpu::VcmSubpath& light = lightPaths[path];
             for (uint32_t prefix = 2; prefix <= light.Count && prefix < maximumVertices; ++prefix)
                 if (light.Vertices[prefix - 1].Kind == VcmVertexKind::Surface ||
                     light.Vertices[prefix - 1].Kind == VcmVertexKind::Volume)
@@ -997,16 +1030,15 @@ try
         const PointKdTree index(std::move(positions), cancel);
         if (index.WasCancelled() || context.Stopped())
             return false;
-        std::atomic<uint64_t> passMerges{0};
         dispatch(pixels, [&](uint32_t pixel) {
             if (context.Stopped())
                 return;
             const uint32_t x = pixel % settings.Width, y = pixel / settings.Width;
-            auto samples = MakeSampleContext(settings, x, y, pass);
+            Arvo::RayTracing::Cpu::SampleContext samples = MakeSampleContext(settings, x, y, pass);
             samples.PixelSeed = Hash(samples.PixelSeed ^ Hash(options.Seed ^ CameraDomain));
-            const auto raster = CameraPixelRaster(samples.PixelX, samples.PixelY, fullWidth, fullHeight,
+            const Arvo::RayTracing::Float2 raster = CameraPixelRaster(samples.PixelX, samples.PixelY, fullWidth, fullHeight,
                                                   Sample2D(samples, 0));
-            const auto camera =
+            const Arvo::RayTracing::Cpu::VcmSubpath camera =
                 TraceVcmCameraPath(scene, accelerator, sources, frame, raster, samples,
                                    {maximumVertices, coupling.ImportanceSampling}, statistics, cancel);
             if (FailedWalk(camera))
@@ -1017,14 +1049,22 @@ try
             const uint32_t paired =
                 std::min(uint32_t(double(Sample2D(samples, PairingDomain).X) * options.LightPathsPerPass),
                          options.LightPathsPerPass - 1);
-            const auto& light = lightPaths[paired];
-            uint64_t localMerges = 0;
-            auto collect = [&](const VcmContribution& contribution) {
-                if (contribution.NumericalFailure)
-                    invalid.store(true, std::memory_order_relaxed);
-                else
-                    Add(passRadiance[pixel], contribution.Radiance);
+            const Arvo::RayTracing::Cpu::VcmSubpath& light = lightPaths[paired];
+            struct CollectCallable
+            {
+                std::atomic<bool>& invalid;
+                std::vector<Spectrum>& passRadiance;
+                uint32_t& pixel;
+
+                void operator()(const VcmContribution& contribution) const
+                {
+                    if (contribution.NumericalFailure)
+                        invalid.store(true, std::memory_order_relaxed);
+                    else
+                        Add(passRadiance[pixel], contribution.Radiance);
+                }
             };
+            CollectCallable collect{invalid, passRadiance, pixel};
             for (uint32_t t = 2; t <= camera.Count; ++t)
             {
                 if (context.Stopped())
@@ -1037,7 +1077,7 @@ try
                 for (uint32_t s = 2; s <= light.Count && s + t <= maximumVertices; ++s)
                     collect(ConnectVcmSubpaths(scene, accelerator, sources, frame, light, s, camera, t, {},
                                                coupling, statistics, cancel));
-                const auto& eye = camera.Vertices[t - 1];
+                const Arvo::RayTracing::Cpu::VcmVertex& eye = camera.Vertices[t - 1];
                 if ((eye.Kind != VcmVertexKind::Surface && eye.Kind != VcmVertexKind::Volume) ||
                     !(coupling.MergeRadius > 0))
                     continue;
@@ -1047,17 +1087,15 @@ try
                     eye.Position, queryRadius * queryRadius, [&](uint32_t found, double) {
                         if (context.Stopped())
                             return;
-                        const auto& reference = references[found];
+                        const Arvo::RayTracing::Cpu::IndexedVertex& reference = references[found];
                         if (reference.Prefix + t - 1 > maximumVertices)
                             return;
-                        const auto contribution = MergeVcmSubpaths(scene, sources, lightPaths[reference.Path],
+                        const Arvo::RayTracing::Cpu::VcmContribution contribution = MergeVcmSubpaths(scene, sources, lightPaths[reference.Path],
                                                                    reference.Prefix, camera, t, coupling,
                                                                    &accelerator);
                         collect(contribution);
-                        localMerges += contribution.MisWeight > 0 && Nonzero(contribution.Radiance);
                     });
             }
-            passMerges.fetch_add(localMerges, std::memory_order_relaxed);
         });
         if (context.Stopped())
             return false;
@@ -1075,21 +1113,21 @@ try
                 return false;
             const uint32_t count = std::min(SplatBatchSize, options.LightPathsPerPass - first);
             dispatch(count, [&](uint32_t lane) {
-                auto& output = splats[lane];
+                Arvo::RayTracing::Cpu::PathSplats& output = splats[lane];
                 output.Count = 0;
-                const auto samples = LightPopulationSample(options, pass, first + lane);
-                auto camera = TraceVcmCameraPath(scene, accelerator, sources, frame, {0.5f, 0.5f}, samples,
+                const Arvo::RayTracing::Cpu::SampleContext samples = LightPopulationSample(options, pass, first + lane);
+                Arvo::RayTracing::Cpu::VcmSubpath camera = TraceVcmCameraPath(scene, accelerator, sources, frame, {0.5f, 0.5f}, samples,
                                                  {1, coupling.ImportanceSampling}, statistics, cancel);
                 camera.VertexLimit = maximumVertices;
                 if (FailedWalk(camera))
                     invalid.store(true, std::memory_order_relaxed);
-                const auto& light = lightPaths[first + lane];
+                const Arvo::RayTracing::Cpu::VcmSubpath& light = lightPaths[first + lane];
                 for (uint32_t s = 2; s <= light.Count && s + 1 <= maximumVertices; ++s)
                 {
                     if (context.Stopped())
                         return;
-                    const auto lens = Sample2D(samples, SplatLensDomain ^ (s * BounceSeedMultiplier));
-                    const auto contribution =
+                    const Arvo::RayTracing::Float2 lens = Sample2D(samples, SplatLensDomain ^ (s * BounceSeedMultiplier));
+                    const Arvo::RayTracing::Cpu::VcmContribution contribution =
                         ConnectVcmSubpaths(scene, accelerator, sources, frame, light, s, camera, 1, lens,
                                            coupling, statistics, cancel);
                     if (contribution.NumericalFailure)
@@ -1108,8 +1146,7 @@ try
             for (uint32_t lane = 0; lane < count; ++lane)
                 for (uint32_t i = 0; i < splats[lane].Count; ++i)
                 {
-                    ++cameraSplats;
-                    const auto& splat = splats[lane].Values[i];
+                    const Arvo::RayTracing::Cpu::VcmContribution& splat = splats[lane].Values[i];
                     const uint32_t x = std::min(uint32_t(splat.Raster.X * fullWidth), fullWidth - 1);
                     const uint32_t y = std::min(uint32_t(splat.Raster.Y * fullHeight), fullHeight - 1);
                     if (x >= settings.TileX && y >= settings.TileY && x - settings.TileX < settings.Width &&
@@ -1133,15 +1170,6 @@ try
             // Changing bandwidths and shared photon populations do not provide
             // the independent, identically distributed variance used by pilots.
             film.Pixels[pixel] = {mean, 0, pass + 1};
-        }
-        mergedPairs += passMerges.load(std::memory_order_relaxed);
-        if (diagnostics)
-        {
-            diagnostics->CompletedPasses = pass + 1;
-            diagnostics->EmittedPaths = uint64_t(pass + 1) * options.LightPathsPerPass;
-            diagnostics->MergedPairs = mergedPairs;
-            diagnostics->CameraSplats = cameraSplats;
-            diagnostics->LastRadius = coupling.MergeRadius;
         }
     }
     if (context.Stopped())

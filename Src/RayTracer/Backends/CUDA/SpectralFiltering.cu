@@ -1,7 +1,7 @@
 #include "SpectralData.cuh"
 // CUDA spectral interpolation operates on evaluated wavelengths. Polynomial
 // interpolation would distort the RGB integral. Alpha continues to use the
-// original coverage texture; this palette contains reflectance colors only.
+// original coverage texture; emitted radiance uses its own physical reconstruction role.
 __device__ float EvaluateSceneSpectrum(RgbSpectrum value, unsigned kind, float wavelength)
 {
     if (kind == SpectrumRoleIlluminant)
@@ -41,7 +41,7 @@ __device__ float SampleSpectralTexture(SpectralTextureDescriptor texture, float2
             const float horizontalWeight = column == 0 ? 1 - blendX : blendX;
             const unsigned index = texels[texture.FirstTexel + ty * texture.Width + tx];
             filtered +=
-                horizontalWeight * verticalWeight * EvaluateRgbReflectance(spectra[index], wavelength);
+                horizontalWeight * verticalWeight * EvaluateSceneSpectrum(spectra[index], texture.Reserved, wavelength);
         }
     }
     return filtered;

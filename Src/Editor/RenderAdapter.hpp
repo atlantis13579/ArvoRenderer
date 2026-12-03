@@ -92,6 +92,7 @@ private:
 struct RenderRequest
 {
     std::shared_ptr<const SceneSnapshot> Scene;
+    std::shared_ptr<RayTracing::RenderProgress> Progress;
     ViewportSettings Settings;
     std::uint64_t Generation = 0;
 };

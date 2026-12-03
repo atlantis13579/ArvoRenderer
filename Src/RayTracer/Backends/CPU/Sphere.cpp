@@ -1,4 +1,5 @@
 #include "RayTracer/Backends/CPU/CpuTransport.h"
+#include "SurfaceTextures.h"
 #include <algorithm>
 #include <cmath>
 
@@ -7,7 +8,7 @@ namespace Arvo::RayTracing::Cpu
 // The full quadratic a*t*t + 2*halfB*t + c = 0 is required for
 // affine ray instancing: normalizing a transformed direction changes t.
 // https://pbr-book.org/4ed/Shapes/Spheres
-bool IntersectSphere(const Sphere &sphere, uint32_t primitiveIndex, const Ray &ray, SurfaceHit &hit)
+bool IntersectSphere(const Scene& scene, const Sphere &sphere, uint32_t primitiveIndex, const Ray &ray, SurfaceHit &hit)
 {
     const Float3 offset = ray.Origin - sphere.Center;
     const float directionScale =
@@ -28,29 +29,47 @@ bool IntersectSphere(const Sphere &sphere, uint32_t primitiveIndex, const Ray &r
     float farRoot = stableRoot == 0.0f ? nearRoot : c / stableRoot;
     if (nearRoot > farRoot)
         std::swap(nearRoot, farRoot);
-    float distance = nearRoot / directionScale;
-    if (distance <= ray.MinDistance)
-        distance = farRoot / directionScale;
-    if (!std::isfinite(distance) || distance <= ray.MinDistance || distance >= ray.MaxDistance ||
-        distance > hit.Distance || (distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex))
-        return false;
-    const Float3 position = ray.Origin + ray.Direction * distance;
-    const Float3 geometricNormal = Normalize(position - sphere.Center);
-    Float3 normal = geometricNormal;
-    if (Dot(normal, ray.Direction) > 0.0f)
-        normal = -normal;
-    hit.Distance = distance;
-    hit.PrimitiveIndex = primitiveIndex;
-    hit.Normal = normal;
-    hit.GeometricNormal = geometricNormal;
-    hit.FrontFace = Dot(geometricNormal, direction) < 0.0f;
-    hit.Color = Float3(1.0f, 1.0f, 1.0f);
-    hit.TexCoord = {};
-    hit.HasTexCoord = false;
-    hit.SourceTriangle = nullptr;
-    hit.Barycentric = {};
-    hit.MaterialIndex = sphere.MaterialIndex;
-    return true;
+    for (float candidate : {nearRoot, farRoot})
+    {
+        const float distance = candidate / directionScale;
+        if (!std::isfinite(distance) || distance <= ray.MinDistance || distance >= ray.MaxDistance ||
+            distance > hit.Distance || (distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex))
+        {
+            continue;
+        }
+        const Float3 position = ray.Origin + ray.Direction * distance;
+        const Float3 geometricNormal = Normalize(position - sphere.Center);
+        const Float2 uv{0.5f + std::atan2(geometricNormal.Z, geometricNormal.X) / (2 * Pi),
+                        1 - std::acos(std::clamp(geometricNormal.Y, -1.f, 1.f)) / Pi};
+        Float3 normal = geometricNormal;
+        if (sphere.MaterialIndex < scene.Materials.size())
+        {
+            const Material& material = scene.Materials[sphere.MaterialIndex];
+            if (!AcceptSurfaceOpacity(scene, material, uv, ray, distance))
+            {
+                continue;
+            }
+            const Float3 tangent{-geometricNormal.Z, 0, geometricNormal.X};
+            normal = TextureNormal(scene, material, uv, normal, tangent, Cross(tangent, normal));
+        }
+        if (Dot(normal, ray.Direction) > 0.0f)
+        {
+            normal = -normal;
+        }
+        hit.Distance = distance;
+        hit.PrimitiveIndex = primitiveIndex;
+        hit.Normal = normal;
+        hit.GeometricNormal = geometricNormal;
+        hit.FrontFace = Dot(geometricNormal, direction) < 0.0f;
+        hit.Color = Float3(1.0f, 1.0f, 1.0f);
+        hit.TexCoord = uv;
+        hit.HasTexCoord = true;
+        hit.SourceTriangle = nullptr;
+        hit.Barycentric = {};
+        hit.MaterialIndex = sphere.MaterialIndex;
+        return true;
+    }
+    return false;
 }
 
 } // namespace Arvo::RayTracing::Cpu

@@ -19,6 +19,7 @@ public:
     SpectralPath(const SampleContext&, bool importance);
     bool Enabled() const { return Frame != nullptr; }
     Material EvaluateMaterial(const Material&, uint32_t materialIndex) const;
+    Material EvaluateSurfaceMaterial(const Scene&, const SurfaceHit&) const;
     Float3 Surface(const Scene&, const SurfaceHit&, uint32_t textureIndex) const;
     Float3 Environment(const Scene&, const Ray&) const;
     Float3 DirectionalColor(const Scene&, const DirectionalLight&) const;

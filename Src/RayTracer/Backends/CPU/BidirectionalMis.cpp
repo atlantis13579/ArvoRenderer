@@ -71,7 +71,8 @@ PathDensity ConvertPathDensity(PathDensity p, Float3 displacement, Float3 geomet
     float length = std::sqrt(Dot(scaled, scaled));
     float cosine = target == PathDestination::Volume ? 1 :
         std::abs(Dot(geometricNormal, scaled / length));
-    if (!(cosine > 0) || !std::isfinite(cosine)) return {};
+    if (!(cosine > 0) || !std::isfinite(cosine))
+        return {};
     float logDistance = std::log2(scale) + std::log2(length);
     return {p.Log2Value + std::log2(cosine) - 2 * logDistance,
             target == PathDestination::Volume ? PathMeasure::Volume : PathMeasure::Area};
@@ -111,7 +112,7 @@ BidirectionalWeights BidirectionalMisWeights(const BidirectionalVertexPdf* verti
     float maximum = 0;
     for (uint32_t s = 0; s <= count; ++s)
     {
-        const auto& strategy = strategies[s];
+        const Arvo::RayTracing::BidirectionalStrategy& strategy = strategies[s];
         if (!strategy.Enabled || !(strategy.SampleCount > 0 && strategy.LightSelection > 0) ||
             !std::isfinite(strategy.SampleCount) || !std::isfinite(strategy.LightSelection) ||
             !Allowed(vertices, count, s) || !prefix[s].Valid || !suffix[s].Valid ||

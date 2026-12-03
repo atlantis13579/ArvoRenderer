@@ -79,20 +79,21 @@ bool IntersectBvh(
             {
                 primitiveHit = IntersectSphere(
                     object.Spheres[encoded & ~SphereBit],
-                    ray,
+                    object.Surface, ray,
                     candidate);
             }
             else
             {
                 primitiveHit = IntersectTriangle(
                     object.Triangles[encoded],
-                    ray,
+                    object.Surface, ray,
                     candidate);
             }
             if (primitiveHit)
             {
                 if (candidate.Distance > hit.Distance
-                    || (candidate.Distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex)) continue;
+                    || (candidate.Distance == hit.Distance && primitiveIndex >= hit.PrimitiveIndex))
+                    continue;
                 candidate.PrimitiveIndex = primitiveIndex;
                 hit = candidate;
                 found = true;

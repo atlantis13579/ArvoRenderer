@@ -81,7 +81,7 @@ BsdfSample SampleDielectric(Float3 view, Float2 alpha, float incidentIndex, floa
             return {};
         if (delta)
             return {light, fresnel / light.Z, fresnel, fresnel, 1, ScatteringReflection | ScatteringDelta};
-        const auto evaluation = EvaluateDielectric(view, light, alpha, incidentIndex, transmittedIndex, mode);
+        const Arvo::RayTracing::Cpu::BsdfEvaluation evaluation = EvaluateDielectric(view, light, alpha, incidentIndex, transmittedIndex, mode);
         return {light,
                 evaluation.Value,
                 evaluation.Pdf,
@@ -111,7 +111,7 @@ BsdfSample SampleDielectric(Float3 view, Float2 alpha, float incidentIndex, floa
     // subtraction loses precision near index matching; no roughness/IOR cutoff.
     const float transmittedCosine = std::sqrt((1 - ratio) * (1 + ratio) + ratio * ratio * viewDot * viewDot);
     const float denominator = (ratio - 1) * (ratio + 1) / (ratio * viewDot + transmittedCosine);
-    const auto evaluation = Transmission(view, light, normal, alpha, incidentIndex, transmittedIndex, mode,
+    const Arvo::RayTracing::Cpu::BsdfEvaluation evaluation = Transmission(view, light, normal, alpha, incidentIndex, transmittedIndex, mode,
                                          denominator * denominator, true);
     return {light,
             evaluation.Value,

@@ -46,14 +46,16 @@ bool BihRootInterval(float3 origin, float3 direction, inout float nearDistance, 
     {
         if (direction[axis] == 0.0)
         {
-            if (origin[axis] < geometry.Minimum[axis] || origin[axis] > geometry.Maximum[axis]) return false;
+            if (origin[axis] < geometry.Minimum[axis] || origin[axis] > geometry.Maximum[axis])
+                return false;
             continue;
         }
         float low = (geometry.Minimum[axis] - origin[axis]) / direction[axis];
         float high = (geometry.Maximum[axis] - origin[axis]) / direction[axis];
         nearDistance = max(nearDistance, min(low, high));
         farDistance = min(farDistance, max(low, high));
-        if (nearDistance > farDistance) return false;
+        if (nearDistance > farDistance)
+            return false;
     }
     return true;
 }
@@ -75,7 +77,8 @@ Payload CastBihRay(float3 origin, float3 direction, float minimumDistance, float
     while (pendingCount != 0)
     {
         BihVisit visit = pending[--pendingCount];
-        if (visit.Near > asfloat(payload.DistanceBits) || visit.Near > visit.Far) continue;
+        if (visit.Near > asfloat(payload.DistanceBits) || visit.Near > visit.Far)
+            continue;
         BihNode node = LoadBihNode(visit.Node, geometry.NodeBytes);
         if (node.Axis == BihLeafAxis)
         {

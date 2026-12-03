@@ -1,6 +1,8 @@
 #include "Editor/Editor.hpp"
+#include "Editor/PreviewProgressImage.h"
 #include "Editor/ModuleAdapters.h"
 #include "Renderer/Reconstruction.h"
+#include "Renderer/EnvironmentData.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,6 +15,7 @@ namespace Arvo::Editor
 {
 namespace
 {
+constexpr std::chrono::milliseconds DragonPreviewInterval{1};
 
 template <typename Result>
 [[nodiscard]] bool IsReady(const std::future<Result>& future)
@@ -43,9 +46,81 @@ void DrainFuture(std::future<Result>& future) noexcept
     return "Rendering with " + descriptor.DisplayName + "...";
 }
 
+[[nodiscard]] const char* PreviewStageName(RayTracing::RenderProgressStage stage, bool dxr)
+{
+    switch (stage)
+    {
+    case RayTracing::RenderProgressStage::Queued:
+        return "Waiting for render queue";
+    case RayTracing::RenderProgressStage::PreparingScene:
+        return "Preparing scene geometry";
+    case RayTracing::RenderProgressStage::PreparingShaders:
+        return dxr ? "Creating DXR shader pipeline" : "Initializing graphics shaders";
+    case RayTracing::RenderProgressStage::PackingScene:
+        return "Packing scene materials and textures";
+    case RayTracing::RenderProgressStage::UploadingScene:
+        return "Uploading scene to GPU";
+    case RayTracing::RenderProgressStage::BuildingAcceleration:
+        return "Building ray tracing acceleration";
+    case RayTracing::RenderProgressStage::Rendering:
+        return "Rendering preview frame";
+    case RayTracing::RenderProgressStage::ReadingBack:
+        return "Reading back GPU image";
+    case RayTracing::RenderProgressStage::ConvertingImage:
+        return "Preparing display image";
+    case RayTracing::RenderProgressStage::PreparingGuides:
+        return "Preparing denoising geometry guides";
+    case RayTracing::RenderProgressStage::Denoising:
+        return "Denoising preview frame";
+    }
+    return "Preparing preview";
+}
+
+[[nodiscard]] unsigned PreviewStageNumber(RayTracing::RenderProgressStage stage, bool dxr)
+{
+    if (dxr)
+    {
+        if (stage == RayTracing::RenderProgressStage::PreparingGuides ||
+            stage == RayTracing::RenderProgressStage::Denoising)
+        {
+            return 7;
+        }
+        return static_cast<unsigned>(stage);
+    }
+    switch (stage)
+    {
+    case RayTracing::RenderProgressStage::Queued:
+        return 0;
+    case RayTracing::RenderProgressStage::PreparingScene:
+        return 1;
+    case RayTracing::RenderProgressStage::PreparingShaders:
+        return 2;
+    case RayTracing::RenderProgressStage::PackingScene:
+    case RayTracing::RenderProgressStage::UploadingScene:
+    case RayTracing::RenderProgressStage::BuildingAcceleration:
+        return 3;
+    case RayTracing::RenderProgressStage::Rendering:
+        return 4;
+    case RayTracing::RenderProgressStage::ReadingBack:
+    case RayTracing::RenderProgressStage::PreparingGuides:
+    case RayTracing::RenderProgressStage::Denoising:
+        return 5;
+    case RayTracing::RenderProgressStage::ConvertingImage:
+        return 6;
+    }
+    return 0;
+}
+
+[[nodiscard]] std::string ElapsedText(std::chrono::steady_clock::time_point started)
+{
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    const std::chrono::seconds elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - started);
+    return " (" + std::to_string(elapsed.count()) + "s elapsed)";
+}
+
 [[nodiscard]] std::string DemoName(DemoId demo)
 {
-    const auto& descriptors = DemoCatalog::Descriptors();
+    const std::vector<DemoDescriptor>& descriptors = DemoCatalog::Descriptors();
     const auto found = std::find_if(
         descriptors.begin(), descriptors.end(),
         [demo](const DemoDescriptor& descriptor) { return descriptor.Id == demo; });
@@ -82,7 +157,7 @@ void Translate(Float3& value, const Float3& offset)
 } // namespace
 
 EditorCore::EditorCore(std::filesystem::path contentRoot)
-    : Demos_(std::move(contentRoot)), Scene_(Demos_.Load(DemoId::CornellBox))
+    : ContentRoot_(std::move(contentRoot)), Demos_(ContentRoot_), Scene_(Demos_.Load(DemoId::CornellBox))
 {
     Scene_.Revision = ++SceneRevision_;
 }
@@ -148,8 +223,36 @@ void EditorCore::SetPickHandler(PickHandler handler)
 
 void EditorCore::SelectDemo(DemoId demo)
 {
-    if ((ActiveDemoLoad_ && SelectedDemo_ == demo) ||
-        (!ActiveDemoLoad_ && HasLoadedSelectedDemo() && Scene_.Demo == demo))
+    BeginSceneLoad(demo, false);
+}
+
+void EditorCore::ImportModel(const std::string& path)
+{
+    if (path.empty())
+    {
+        throw std::invalid_argument("Imported model path cannot be empty");
+    }
+    const std::filesystem::path file = std::filesystem::u8path(path);
+    std::string extension = file.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    if (extension != ".obj" && extension != ".ply")
+    {
+        throw std::invalid_argument("Imported model must be an OBJ or PLY file");
+    }
+    ImportedModelPath_ = path;
+    BeginSceneLoad(DemoId::ImportedModel, true);
+}
+
+void EditorCore::BeginSceneLoad(DemoId demo, bool force)
+{
+    if (demo == DemoId::ImportedModel && ImportedModelPath_.empty())
+    {
+        StatusText_ = "Choose OBJ/PLY mesh from the Scene menu";
+        return;
+    }
+    if (!force && ((ActiveDemoLoad_ && SelectedDemo_ == demo) ||
+        (!ActiveDemoLoad_ && HasLoadedSelectedDemo() && Scene_.Demo == demo)))
     {
         return;
     }
@@ -160,8 +263,11 @@ void EditorCore::SelectDemo(DemoId demo)
     ++PickRequest_;
     PendingRenderAfterLoad_ = false;
     RenderDirty_ = false;
+    NextAnimatedPreviewAt_.reset();
     Settings_.SelectedNode = 0;
     ViewportImage_ = {};
+    ViewportGeneration_ = 0;
+    ProgressImageStatus_.clear();
     ViewportBackend_.clear();
     ++ViewportRevision_;
     RetireActiveJob();
@@ -185,10 +291,13 @@ void EditorCore::SelectBackend(const std::string& backendId)
     {
         return;
     }
-    if (auto previous = FindAdapter(SelectedBackend_)) previous->ResetTemporalHistory();
+    if (std::shared_ptr<IRenderAdapter> previous = FindAdapter(SelectedBackend_))
+        previous->ResetTemporalHistory();
     SelectedBackend_ = canonicalBackend;
-    if (auto selected = FindAdapter(SelectedBackend_)) selected->ResetTemporalHistory();
-    if (!FindDescriptor(SelectedBackend_).TransportBackend) Settings_.TemporalPreview = false;
+    if (std::shared_ptr<IRenderAdapter> selected = FindAdapter(SelectedBackend_))
+        selected->ResetTemporalHistory();
+    if (!FindDescriptor(SelectedBackend_).TransportBackend)
+        Settings_.TemporalPreview = false;
     InvalidateAndRender();
 }
 
@@ -221,11 +330,15 @@ void EditorCore::SetOutlineEnabled(bool enabled)
 
 void EditorCore::SetMaterialScattering(std::size_t index, const RayTracing::MaterialScattering& scattering)
 {
-    if (ActiveDemoLoad_) throw std::runtime_error("Wait for scene loading before editing materials");
-    if (index >= Scene_.Materials.size()) throw std::out_of_range("Unknown scene material");
+    if (ActiveDemoLoad_)
+        throw std::runtime_error("Wait for scene loading before editing materials");
+    if (index >= Scene_.Materials.size())
+        throw std::out_of_range("Unknown scene material");
     std::string error;
-    if (!RayTracing::ValidateMaterialScattering(scattering, error)) throw std::invalid_argument(error);
-    if (Scene_.Materials[index].Scattering == scattering) return;
+    if (!RayTracing::ValidateMaterialScattering(scattering, error))
+        throw std::invalid_argument(error);
+    if (Scene_.Materials[index].Scattering == scattering)
+        return;
     Scene_.Materials[index].Scattering = scattering;
     Scene_.Materials[index].ScatteringEdited = true;
     Scene_.Revision = ++SceneRevision_;
@@ -234,20 +347,24 @@ void EditorCore::SetMaterialScattering(std::size_t index, const RayTracing::Mate
 
 void EditorCore::SetSceneMaterialModel(RayTracing::MaterialModel model)
 {
-    if (ActiveDemoLoad_) throw std::runtime_error("Wait for scene loading before editing materials");
+    if (ActiveDemoLoad_)
+        throw std::runtime_error("Wait for scene loading before editing materials");
     std::string error;
     bool changed = false;
-    for (const auto& material : Scene_.Materials)
+    for (const Arvo::Editor::Material& material : Scene_.Materials)
     {
-        auto scattering = material.Scattering;
+        Arvo::RayTracing::MaterialScattering scattering = material.Scattering;
         scattering.Model = model;
-        if (!RayTracing::ValidateMaterialScattering(scattering, error)) throw std::invalid_argument(error);
+        if (!RayTracing::ValidateMaterialScattering(scattering, error))
+            throw std::invalid_argument(error);
         changed |= material.Scattering.Model != model;
     }
-    if (!changed) return;
-    for (auto& material : Scene_.Materials)
+    if (!changed)
+        return;
+    for (Arvo::Editor::Material& material : Scene_.Materials)
     {
-        if (material.Scattering.Model == model) continue;
+        if (material.Scattering.Model == model)
+            continue;
         material.Scattering.Model = model;
         material.ScatteringEdited = true;
     }
@@ -255,12 +372,40 @@ void EditorCore::SetSceneMaterialModel(RayTracing::MaterialModel model)
     InvalidateAndRender();
 }
 
+void EditorCore::SetEnvironment(const std::string& path, float intensity, float rotationRadians)
+{
+    if (ActiveDemoLoad_)
+    {
+        throw std::runtime_error("Wait for scene loading before editing the environment");
+    }
+    RayTracing::EnvironmentLight light;
+    light.Intensity = intensity;
+    light.RotationRadians = rotationRadians;
+    if (!path.empty())
+    {
+        const std::filesystem::path imagePath = std::filesystem::u8path(path);
+        light = FileResourceLoader::LoadEnvironment(imagePath.is_absolute() ? imagePath : ContentRoot_ / imagePath,
+                                                    intensity, rotationRadians);
+    }
+    else
+    {
+        light = RayTracing::PrepareEnvironmentDistribution(light).Light;
+    }
+    Scene_.Environment = std::move(light);
+    Scene_.EnvironmentPath = path;
+    Scene_.Revision = ++SceneRevision_;
+    InvalidateAndRender();
+}
+
 void EditorCore::SetCameraLens(const RayTracing::CameraLens& lens)
 {
-    if (ActiveDemoLoad_) throw std::runtime_error("Wait for scene loading before editing the camera");
+    if (ActiveDemoLoad_)
+        throw std::runtime_error("Wait for scene loading before editing the camera");
     std::string error;
-    if (!RayTracing::ValidateCameraLens(lens, error)) throw std::invalid_argument(error);
-    if (Scene_.SceneCamera.Lens == lens) return;
+    if (!RayTracing::ValidateCameraLens(lens, error))
+        throw std::invalid_argument(error);
+    if (Scene_.SceneCamera.Lens == lens)
+        return;
     Scene_.SceneCamera.Lens = lens;
     if (lens.Radius > 0)
     {
@@ -269,6 +414,26 @@ void EditorCore::SetCameraLens(const RayTracing::CameraLens& lens)
     }
     ++Scene_.CameraRevision;
     InvalidateAndRender();
+}
+
+void EditorCore::SetCameraPixelAspect(float pixelAspect)
+{
+    if (ActiveDemoLoad_)
+    {
+        throw std::runtime_error("Wait for scene loading before editing the camera");
+    }
+    std::string error;
+    if (!RayTracing::ValidateCameraPixelAspect(pixelAspect, error))
+    {
+        throw std::invalid_argument(error);
+    }
+    if (Scene_.SceneCamera.PixelAspectRatio == pixelAspect)
+    {
+        return;
+    }
+    Scene_.SceneCamera.PixelAspectRatio = pixelAspect;
+    ++Scene_.CameraRevision;
+    InvalidateCameraAndRender();
 }
 
 void EditorCore::SetCameraMotion(const RayTracing::MotionData::Exposure& motion)
@@ -293,16 +458,19 @@ void EditorCore::SetCameraMotion(const RayTracing::MotionData::Exposure& motion)
 void EditorCore::SetTemporalPreview(bool enabled, const RayTracing::TemporalOptions& options)
 {
     std::string error;
-    if (!RayTracing::ValidateTemporalOptions(options, error)) throw std::invalid_argument(error);
+    if (!RayTracing::ValidateTemporalOptions(options, error))
+        throw std::invalid_argument(error);
     if (enabled && (!FindDescriptor(SelectedBackend_).TransportBackend ||
                     Scene_.SceneCamera.Lens.Radius != 0 || Scene_.SceneCamera.Motion.Enabled || HasObjectMotion(Scene_) ||
                     Settings_.Reconstruction.Filter != RayTracing::ReconstructionFilter::None ||
                     Settings_.Medium.Enabled))
         throw std::invalid_argument("Temporal preview requires a stationary pinhole ray-traced view without object motion, spatial filtering or participating media");
-    if (Settings_.TemporalPreview == enabled && Settings_.Temporal == options) return;
+    if (Settings_.TemporalPreview == enabled && Settings_.Temporal == options)
+        return;
     Settings_.TemporalPreview = enabled;
     Settings_.Temporal = options;
-    if (auto adapter = FindAdapter(SelectedBackend_)) adapter->ResetTemporalHistory();
+    if (std::shared_ptr<IRenderAdapter> adapter = FindAdapter(SelectedBackend_))
+        adapter->ResetTemporalHistory();
     InvalidateAndRender();
 }
 
@@ -330,20 +498,28 @@ void EditorCore::SetPreviewIntegrator(
     samples = std::clamp(samples, 1U, 64U);
     bounces = std::min(bounces, 16U);
     std::string error;
-    if (!RayTracing::ValidateTransportOptions(integrator, transport, error)) throw std::invalid_argument(error);
+    if (!RayTracing::ValidateTransportOptions(integrator, transport, error))
+        throw std::invalid_argument(error);
     if (!RayTracing::ValidateCameraMotionSupport(integrator, Scene_.SceneCamera.Motion, error))
         throw std::invalid_argument(error);
     if (HasObjectMotion(Scene_) && (!RayTracing::SupportsMotionBlur(integrator) || geometry != RayTracing::GeometryMode::Instanced))
         throw std::invalid_argument("Object motion requires Path or Distributed Ray Tracing and instanced geometry");
-    if (!RayTracing::ValidateRadiometry(integrator, radiometry, error)) throw std::invalid_argument(error);
-    if (!RayTracing::ValidateAdaptiveOptions(integrator, adaptive, samples, error)) throw std::invalid_argument(error);
-    if (!RayTracing::ValidateMediumOptions(integrator, medium, error)) throw std::invalid_argument(error);
-    if (!RayTracing::ValidateMetropolisOptions(metropolis, error)) throw std::invalid_argument(error);
-    if (!RayTracing::ValidatePhotonMappingOptions(photons, error)) throw std::invalid_argument(error);
-    if (!RayTracing::ValidateProgressivePhotonOptions(progressivePhotons, error)) throw std::invalid_argument(error);
+    if (!RayTracing::ValidateRadiometry(integrator, radiometry, error))
+        throw std::invalid_argument(error);
+    if (!RayTracing::ValidateAdaptiveOptions(integrator, adaptive, samples, error))
+        throw std::invalid_argument(error);
+    if (!RayTracing::ValidateMediumOptions(integrator, medium, error))
+        throw std::invalid_argument(error);
+    if (!RayTracing::ValidateMetropolisOptions(metropolis, error))
+        throw std::invalid_argument(error);
+    if (!RayTracing::ValidatePhotonMappingOptions(photons, error))
+        throw std::invalid_argument(error);
+    if (!RayTracing::ValidateProgressivePhotonOptions(progressivePhotons, error))
+        throw std::invalid_argument(error);
     if (!RayTracing::ValidateVertexConnectionMergingOptions(vcm, error))
         throw std::invalid_argument(error);
-    if (!RayTracing::ValidatePointGiOptions(pointGi, error)) throw std::invalid_argument(error);
+    if (!RayTracing::ValidatePointGiOptions(pointGi, error))
+        throw std::invalid_argument(error);
     if (!RayTracing::ValidateReconstructionSupport(BuildOfflineCamera(Scene_), HasObjectMotion(Scene_),
                                                    reconstruction, medium, error))
         throw std::invalid_argument(error);
@@ -351,9 +527,12 @@ void EditorCore::SetPreviewIntegrator(
         throw std::invalid_argument("Denoiser-aware allocation requires spatial reconstruction");
     if (integrator == RayTracing::Algorithm::MetropolisLightTransport && sampling != RayTracing::SampleSequence::Independent)
         throw std::invalid_argument("MLT requires independent primary samples");
-    if (!RayTracing::ValidateAcceleration({acceleration, bvhPolicy}, error)) throw std::invalid_argument(error);
-    if (!RayTracing::FindSampler(sampling)) throw std::invalid_argument("Unknown sampling sequence");
-    if (!RayTracing::GeometryModeKey(geometry)) throw std::invalid_argument("Unknown geometry mode");
+    if (!RayTracing::ValidateAcceleration({acceleration, bvhPolicy}, error))
+        throw std::invalid_argument(error);
+    if (!RayTracing::FindSampler(sampling))
+        throw std::invalid_argument("Unknown sampling sequence");
+    if (!RayTracing::GeometryModeKey(geometry))
+        throw std::invalid_argument("Unknown geometry mode");
     if (Settings_.Integrator == integrator && Settings_.Radiometry == radiometry && Settings_.PreviewSamples == samples &&
         Settings_.MaxBounces == bounces && Settings_.Transport == transport &&
         Settings_.Sampling == sampling && Settings_.SamplingSeed == samplingSeed && Settings_.Adaptive == adaptive &&
@@ -375,7 +554,8 @@ void EditorCore::SetPreviewIntegrator(
     Settings_.Vcm = vcm;
     Settings_.PointGi = pointGi;
     Settings_.Reconstruction = reconstruction;
-    if (reconstruction.Filter != RayTracing::ReconstructionFilter::None || medium.Enabled) Settings_.TemporalPreview = false;
+    if (reconstruction.Filter != RayTracing::ReconstructionFilter::None || medium.Enabled)
+        Settings_.TemporalPreview = false;
     Settings_.Acceleration = acceleration;
     Settings_.BvhPolicy = bvhPolicy;
     Settings_.Geometry = geometry;
@@ -441,7 +621,7 @@ void EditorCore::HandleViewportPointer(float x, float y, const Rect& viewportBou
     const std::shared_ptr<const SceneSnapshot> scene =
         std::make_shared<SceneSnapshot>(Scene_);
     const PickHandler handler = PickHandler_;
-    auto job = std::make_unique<PickJob>();
+    std::unique_ptr<PickJob> job = std::make_unique<PickJob>();
     job->Request = PickRequest_;
     job->DemoRequest = AppliedDemoRequest_;
     try
@@ -500,6 +680,25 @@ void EditorCore::HandleCameraPointer(float x, float y, bool rotateButtonDown)
     }
 
     Camera& camera = Scene_.SceneCamera;
+    if (Scene_.Demo == DemoId::ImportedModel)
+    {
+        const Float3 offset = Subtract(camera.Position, camera.Target);
+        const float radius = Length(offset);
+        if (radius <= 1.0e-6f)
+            return;
+        const float yaw = std::atan2(offset.X, offset.Z) - deltaX * 0.01f;
+        const float pitch = std::clamp(
+            std::asin(std::clamp(offset.Y / radius, -1.0f, 1.0f)) - deltaY * 0.01f,
+            -1.5f, 1.5f);
+        const float horizontalRadius = radius * std::cos(pitch);
+        camera.Position = {
+            camera.Target.X + std::sin(yaw) * horizontalRadius,
+            camera.Target.Y + std::sin(pitch) * radius,
+            camera.Target.Z + std::cos(yaw) * horizontalRadius};
+        ++Scene_.CameraRevision;
+        InvalidateCameraAndRender();
+        return;
+    }
     const Float3 direction = Subtract(camera.Target, camera.Position);
     const float radius = Length(direction);
     if (radius <= 1.0e-6f)
@@ -531,13 +730,90 @@ void EditorCore::Tick(float deltaSeconds)
     CollectFinishedJobs();
     CollectRetiredJobs();
     CollectRetiredPicks();
+    if (NextAnimatedPreviewAt_ && !ActiveJob_ && !ActiveDemoLoad_ &&
+        HasLoadedSelectedDemo() && std::chrono::steady_clock::now() >= *NextAnimatedPreviewAt_)
+    {
+        NextAnimatedPreviewAt_.reset();
+        StartRender();
+    }
+    UpdateProgressText();
+    UpdateProgressImage();
 
     if (!HasLoadedSelectedDemo())
     {
         return;
     }
     const bool cameraChanged = UpdateCameraMovement(std::max(deltaSeconds, 0.0f));
-    if (cameraChanged) InvalidateCameraAndRender();
+    if (cameraChanged)
+        InvalidateCameraAndRender();
+}
+
+bool EditorCore::HasPreviewInProgress() const noexcept
+{
+    return ActiveDemoLoad_ != nullptr || ActiveJob_ != nullptr || (RenderDirty_ && !RetiredJobs_.empty());
+}
+
+void EditorCore::UpdateProgressText()
+{
+    if (ActiveDemoLoad_)
+    {
+        StatusText_ = "Loading " + DemoName(ActiveDemoLoad_->Demo) + " scene and assets" +
+                      ElapsedText(ActiveDemoLoad_->StartedAt);
+    }
+    else if (ActiveJob_ && ActiveJob_->Progress)
+    {
+        const bool dxr = ActiveJob_->BackendId == "renderer.dxr";
+        const RayTracing::RenderProgressStage stage = ActiveJob_->Progress->Get();
+        StatusText_ = "Step " + std::to_string(PreviewStageNumber(stage, dxr)) +
+                      (dxr ? "/8: " : "/6: ") + PreviewStageName(stage, dxr) +
+                      ElapsedText(ActiveJob_->StartedAt);
+    }
+    else if (RenderDirty_ && !RetiredJobs_.empty())
+    {
+        const RenderJob& previous = *RetiredJobs_.front();
+        const RayTracing::RenderProgressStage stage = previous.Progress
+            ? previous.Progress->Get() : RayTracing::RenderProgressStage::Queued;
+        StatusText_ = std::string("Stopping previous preview: ") +
+                      PreviewStageName(stage, previous.BackendId == "renderer.dxr") +
+                      ElapsedText(previous.StartedAt);
+    }
+}
+
+void EditorCore::UpdateProgressImage()
+{
+    const bool active = HasPreviewInProgress();
+    const bool needsFirstFrame = !ViewportImage_.IsValid() ||
+        ViewportBackend_ != SelectedBackend_ || ViewportGeneration_ != Generation_;
+    const bool showStatus = needsFirstFrame && (active ||
+        (!StatusText_.empty() && StatusText_.rfind("Frame completed with ", 0) != 0));
+    if (!showStatus)
+    {
+        if (ProgressImage_.IsValid())
+        {
+            ProgressImage_ = {};
+            ProgressImageStatus_.clear();
+            ++ViewportRevision_;
+        }
+        return;
+    }
+
+    const std::uint64_t milliseconds = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    const std::uint32_t phase = active ? static_cast<std::uint32_t>((milliseconds / 250U) % 8U) : 0U;
+    if (ProgressImage_.IsValid() && ProgressImage_.Width == Settings_.Width &&
+        ProgressImage_.Height == Settings_.Height && ProgressImageStatus_ == StatusText_ &&
+        ProgressImagePhase_ == phase && ProgressImageActive_ == active)
+    {
+        return;
+    }
+
+    ProgressImage_ = BuildPreviewProgressImage(
+        ViewportImage_, Settings_.Width, Settings_.Height, StatusText_, active, phase);
+    ProgressImageStatus_ = StatusText_;
+    ProgressImagePhase_ = phase;
+    ProgressImageActive_ = active;
+    ++ViewportRevision_;
 }
 
 bool EditorCore::UpdateCameraMovement(float deltaSeconds)
@@ -622,6 +898,7 @@ void EditorCore::RequestRender()
 {
     ++Generation_;
     RenderDirty_ = false;
+    NextAnimatedPreviewAt_.reset();
     RetireActiveJob();
     if (ActiveDemoLoad_)
     {
@@ -640,7 +917,7 @@ std::vector<BackendDescriptor> EditorCore::Backends() const
 {
     std::vector<BackendDescriptor> result;
     result.reserve(Adapters_.size());
-    const auto& catalog = StandardBackendCatalog();
+    const std::vector<BackendDescriptor>& catalog = StandardBackendCatalog();
     for (const BackendDescriptor& descriptor : catalog)
     {
         const auto adapter = Adapters_.find(descriptor.Id);
@@ -649,8 +926,10 @@ std::vector<BackendDescriptor> EditorCore::Backends() const
             result.push_back(adapter->second->Descriptor());
         }
     }
-    for (const auto& [id, adapter] : Adapters_)
+    for (const std::pair<const std::string, std::shared_ptr<IRenderAdapter>>& entry : Adapters_)
     {
+        const std::string& id = entry.first;
+        const std::shared_ptr<IRenderAdapter>& adapter = entry.second;
         if (!adapter->Descriptor().SupportsPreview() || !adapter->IsAvailable())
         {
             continue;
@@ -671,6 +950,7 @@ void EditorCore::InvalidateAndRender()
 {
     ++Generation_;
     RenderDirty_ = false;
+    NextAnimatedPreviewAt_.reset();
     RetireActiveJob();
     if (ActiveDemoLoad_)
     {
@@ -709,6 +989,7 @@ void EditorCore::StartRender()
         RenderDirty_ = true;
         return;
     }
+    NextAnimatedPreviewAt_.reset();
     const std::shared_ptr<IRenderAdapter> adapter = FindAdapter(SelectedBackend_);
     if (!adapter)
     {
@@ -721,14 +1002,16 @@ void EditorCore::StartRender()
         StatusText_ = "Depth of field requires a ray-traced preview";
         return;
     }
-    for (const auto& material : Scene_.Materials)
+    for (const Arvo::Editor::Material& material : Scene_.Materials)
     {
-        if (material.Scattering.Model == RayTracing::MaterialModel::Legacy) continue;
+        if (material.Scattering.Model == RayTracing::MaterialModel::Legacy)
+            continue;
         if (!descriptor.TransportBackend)
         {
             // Raster previews evaluate the physical material set natively, so
             // they are not restricted to the Cornell Box's authored materials.
-            if (descriptor.PhysicalMaterialShading) continue;
+            if (descriptor.PhysicalMaterialShading)
+                continue;
             StatusText_ = "Physical materials require a raster or ray-traced preview";
             return;
         }
@@ -749,13 +1032,16 @@ void EditorCore::StartRender()
     }
     RenderRequest request;
     request.Scene = std::make_shared<SceneSnapshot>(Scene_);
+    request.Progress = std::make_shared<RayTracing::RenderProgress>();
     request.Settings = Settings_;
     request.Generation = Generation_;
 
-    auto job = std::make_unique<RenderJob>();
+    std::unique_ptr<RenderJob> job = std::make_unique<RenderJob>();
     job->Generation = Generation_;
     job->BackendId = SelectedBackend_;
     job->Domain = descriptor.Domain;
+    job->Progress = request.Progress;
+    job->StartedAt = std::chrono::steady_clock::now();
     const CancellationToken token = job->Cancellation.Token();
     try
     {
@@ -834,7 +1120,7 @@ void EditorCore::CollectFinishedJobs()
         result.Status = RenderStatus::Failed;
         result.Error = "Unknown renderer future exception";
     }
-    ApplyResult(std::move(result), completed->Generation, completed->BackendId);
+    ApplyResult(std::move(result), *completed);
 
     if (RenderDirty_)
     {
@@ -866,7 +1152,7 @@ void EditorCore::CollectRetiredJobs()
     }
     if (!ActiveJob_ && RenderDirty_ && HasLoadedSelectedDemo())
     {
-        const auto selectedAdapter = FindAdapter(SelectedBackend_);
+        const std::shared_ptr<IRenderAdapter> selectedAdapter = FindAdapter(SelectedBackend_);
         const RenderDomain selectedDomain = selectedAdapter ? selectedAdapter->Descriptor().Domain
                                                            : RenderDomain::RealtimeRenderer;
         if (!HasBlockingRetiredRenderJob(SelectedBackend_, selectedDomain))
@@ -894,19 +1180,23 @@ bool EditorCore::HasBlockingRetiredRenderJob(
 
 void EditorCore::StartDemoLoad(DemoId demo)
 {
-    auto job = std::make_unique<DemoLoadJob>();
+    std::unique_ptr<DemoLoadJob> job = std::make_unique<DemoLoadJob>();
     job->Demo = demo;
+    job->Request = DemoRequest_;
+    job->StartedAt = std::chrono::steady_clock::now();
     const DemoCatalog catalog = Demos_;
+    const std::string importedPath = ImportedModelPath_;
     try
     {
         job->Future = std::async(
             std::launch::async,
-            [catalog, demo]() mutable
+            [catalog, demo, importedPath]() mutable
             {
                 DemoLoadResult result;
                 try
                 {
-                    result.Scene = catalog.Load(demo);
+                    result.Scene = demo == DemoId::ImportedModel
+                        ? catalog.LoadModelFile(importedPath) : catalog.Load(demo);
                 }
                 catch (const std::exception& exception)
                 {
@@ -953,7 +1243,7 @@ void EditorCore::CollectFinishedDemoLoad()
     {
         result.Error = "Unknown scene loading future exception";
     }
-    if (completed->Demo != SelectedDemo_)
+    if (completed->Demo != SelectedDemo_ || completed->Request != DemoRequest_)
     {
         StartDemoLoad(SelectedDemo_);
         return;
@@ -1038,12 +1328,23 @@ bool EditorCore::HasLoadedSelectedDemo() const noexcept
         Scene_.Demo == SelectedDemo_;
 }
 
-void EditorCore::ApplyResult(
-    RenderResult result,
-    std::uint64_t generation,
-    const std::string& backendId)
+std::optional<float> EditorCore::PreviewFramesPerSecond() const noexcept
 {
-    if (generation != Generation_ || backendId != SelectedBackend_)
+    if (ViewportGeneration_ != Generation_ || PreviewFrameSeconds_ <= 0)
+    {
+        return std::nullopt;
+    }
+    if (!ActiveJob_ && !NextAnimatedPreviewAt_ && !RenderDirty_ &&
+        std::chrono::steady_clock::now() - LastPreviewFrameAt_ >= std::chrono::seconds(1))
+    {
+        return 0.0f;
+    }
+    return 1.0f / PreviewFrameSeconds_;
+}
+
+void EditorCore::ApplyResult(RenderResult result, const RenderJob& job)
+{
+    if (job.Generation != Generation_ || job.BackendId != SelectedBackend_)
     {
         return;
     }
@@ -1058,8 +1359,8 @@ void EditorCore::ApplyResult(
         }
         // Allocate labels before committing adapter state. After acceptance,
         // publishing the image and its labels consists only of noexcept moves.
-        std::string acceptedBackend = backendId;
-        std::string acceptedStatus = "Frame completed with " + FindDescriptor(backendId).DisplayName;
+        std::string acceptedBackend = job.BackendId;
+        std::string acceptedStatus = "Frame completed with " + FindDescriptor(job.BackendId).DisplayName;
         if (result.Accept)
         {
             try
@@ -1082,9 +1383,37 @@ void EditorCore::ApplyResult(
             }
         }
         ViewportImage_ = std::move(result.Output);
+        ProgressImageStatus_.clear();
         ViewportBackend_ = std::move(acceptedBackend);
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        // Count accepted preview images and include the gap between jobs, but
+        // exclude time spent idle between isolated renders or scene changes.
+        if (ViewportGeneration_ == job.Generation &&
+            job.StartedAt - LastPreviewFrameAt_ < std::chrono::milliseconds(250))
+        {
+            const float interval = std::chrono::duration<float>(now - LastPreviewFrameAt_).count();
+            // Limit the influence of a cold first frame or a short stall.
+            const float previous = std::clamp(PreviewFrameSeconds_, 0.5f * interval, 2 * interval);
+            PreviewFrameSeconds_ = 0.75f * previous + 0.25f * interval;
+        }
+        else
+        {
+            PreviewFrameSeconds_ = std::chrono::duration<float>(now - job.StartedAt).count();
+        }
+        LastPreviewFrameAt_ = now;
+        ViewportGeneration_ = job.Generation;
         ++ViewportRevision_;
-        RenderDirty_ = RenderDirty_ || result.ContinueRendering;
+        if (result.ContinueRendering)
+        {
+            if (Scene_.Demo == DemoId::StanfordDragon && !RenderDirty_)
+            {
+                NextAnimatedPreviewAt_ = now + DragonPreviewInterval;
+            }
+            else
+            {
+                RenderDirty_ = true;
+            }
+        }
         StatusText_ = std::move(acceptedStatus);
         break;
     }
@@ -1105,7 +1434,7 @@ std::shared_ptr<IRenderAdapter> EditorCore::FindAdapter(const std::string& id) c
 
 BackendDescriptor EditorCore::FindDescriptor(const std::string& id) const
 {
-    const auto adapter = FindAdapter(id);
+    const std::shared_ptr<IRenderAdapter> adapter = FindAdapter(id);
     if (adapter)
     {
         if (!adapter->IsAvailable())
@@ -1115,7 +1444,7 @@ BackendDescriptor EditorCore::FindDescriptor(const std::string& id) const
         }
         return adapter->Descriptor();
     }
-    const auto& descriptors = StandardBackendCatalog();
+    const std::vector<BackendDescriptor>& descriptors = StandardBackendCatalog();
     const auto found = std::find_if(
         descriptors.begin(),
         descriptors.end(),

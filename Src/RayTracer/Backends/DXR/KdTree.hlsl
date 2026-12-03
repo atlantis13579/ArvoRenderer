@@ -43,7 +43,8 @@ bool IntersectKdBounds(float3 origin, float3 direction, float minimumDistance, f
     {
         if (direction[axis] == 0.0)
         {
-            if (origin[axis] < geometry.Minimum[axis] || origin[axis] > geometry.Maximum[axis]) return false;
+            if (origin[axis] < geometry.Minimum[axis] || origin[axis] > geometry.Maximum[axis])
+                return false;
         }
         else
         {
@@ -52,7 +53,8 @@ bool IntersectKdBounds(float3 origin, float3 direction, float minimumDistance, f
             nearDistance = max(nearDistance, min(first, second));
             farDistance = min(farDistance, max(first, second));
             // Bounds are closed even though primitive ray intervals are open.
-            if (nearDistance > farDistance) return false;
+            if (nearDistance > farDistance)
+                return false;
         }
     }
     return true;
@@ -74,7 +76,8 @@ Payload CastKdRay(float3 origin, float3 direction, float minimumDistance, float 
     while (stackCount != 0)
     {
         KdVisit visit = stack[--stackCount];
-        if (visit.Near > asfloat(payload.DistanceBits)) continue;
+        if (visit.Near > asfloat(payload.DistanceBits))
+            continue;
         KdNode node = LoadKdNode(visit.Node, geometry.NodeBytes);
         if (node.Axis == KdLeafAxis)
         {

@@ -48,15 +48,18 @@ void Geometry(const Scene& scene, const EmitterReference& reference, PackedEmitt
     const Matrix* transform = &Identity;
     if (reference.Instance != InvalidEmitterIndex)
     {
-        const auto& instance = scene.Instances[reference.Instance];
+        const Arvo::RayTracing::GeometryInstance& instance = scene.Instances[reference.Instance];
         transform = &instance.ObjectToWorld;
         object = scene.Geometries[instance.GeometryIndex].get();
     }
     uint32_t material = 0;
     if (reference.Kind == EmitterKind::Triangle)
     {
-        const auto& triangle = object->Triangles[reference.Index];
+        const Arvo::RayTracing::Triangle& triangle = object->Triangles[reference.Index];
         material = triangle.MaterialIndex;
+        output.TexCoord0 = triangle.TexCoord0;
+        output.TexCoord1 = triangle.TexCoord1;
+        output.TexCoord2 = triangle.TexCoord2;
         output.Origin =
             Map(*transform, {triangle.Position0.X, triangle.Position0.Y, triangle.Position0.Z}, true);
         output.AxisX = Map(*transform,
@@ -72,23 +75,24 @@ void Geometry(const Scene& scene, const EmitterReference& reference, PackedEmitt
     }
     else
     {
-        const auto& sphere = object->Spheres[reference.Index];
+        const Arvo::RayTracing::Sphere& sphere = object->Spheres[reference.Index];
         material = sphere.MaterialIndex;
         output.Origin = Map(*transform, {sphere.Center.X, sphere.Center.Y, sphere.Center.Z}, true);
         output.AxisX = Map(*transform, {sphere.Radius, 0, 0}, false);
         output.AxisY = Map(*transform, {0, sphere.Radius, 0}, false);
         output.AxisZ = Map(*transform, {0, 0, sphere.Radius}, false);
     }
+    output.MaterialIndex = material;
     output.Strength = scene.Materials[material].Emission;
     output.Flags = EmitterCastsShadows | EmitterTwoSided;
 }
 } // namespace
 PreparedEmissionScene PrepareEmitters(const Scene& scene)
 {
-    const auto catalog = BuildCatalog(scene);
+    const Arvo::RayTracing::EmissionCatalog catalog = BuildCatalog(scene);
     PreparedEmissionScene output{catalog.Center, catalog.Radius, {}};
     output.Sources.reserve(catalog.Sources.size());
-    for (const auto& reference : catalog.Sources)
+    for (const Arvo::RayTracing::EmitterReference& reference : catalog.Sources)
     {
         PackedEmitter emitter;
         emitter.Kind = reference.Kind;
@@ -98,21 +102,21 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
         switch (reference.Kind)
         {
         case EmitterKind::Directional: {
-            const auto& light = scene.DirectionalLights[reference.Index];
+            const Arvo::RayTracing::DirectionalLight& light = scene.DirectionalLights[reference.Index];
             emitter.Direction = UnitDirection(light.DirectionToLight);
             emitter.Strength = EmissionValue(light.Color, light.Intensity);
             emitter.Flags = light.CastShadows ? EmitterCastsShadows : 0;
             break;
         }
         case EmitterKind::Point: {
-            const auto& light = scene.PointLights[reference.Index];
+            const Arvo::RayTracing::PointLight& light = scene.PointLights[reference.Index];
             emitter.Origin = light.Position;
             emitter.Strength = EmissionValue(light.Color, light.Intensity);
             emitter.Flags = light.CastShadows ? EmitterCastsShadows : 0;
             break;
         }
         case EmitterKind::Rectangle: {
-            const auto& light = scene.RectAreaLights[reference.Index];
+            const Arvo::RayTracing::RectAreaLight& light = scene.RectAreaLights[reference.Index];
             emitter.Origin = light.Position;
             emitter.Direction = UnitDirection(light.Direction);
             emitter.Strength = EmissionValue(light.Color, light.Intensity);
@@ -133,6 +137,7 @@ PreparedEmissionScene PrepareEmitters(const Scene& scene)
         }
         output.Sources.push_back(emitter);
     }
+    PrepareEmitterDistribution(scene, output);
     return output;
 }
 } // namespace Arvo::RayTracing::ComputeEmission

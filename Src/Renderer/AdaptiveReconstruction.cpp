@@ -4,15 +4,23 @@
 
 namespace Arvo::RayTracing
 {
+namespace
+{
+bool SamePosition(Float3 a, Float3 b)
+{
+    return a.X == b.X && a.Y == b.Y && a.Z == b.Z;
+}
+} // namespace
+
 bool ValidateCameraSamplePlan(const Camera& camera, const RenderSettings& settings, std::string& error)
 {
     if (!settings.ProductionBudgets)
         return true;
-    const auto& original = settings.ProductionBudgets->View;
-    const auto same = [](Float3 a, Float3 b) { return a.X == b.X && a.Y == b.Y && a.Z == b.Z; };
-    if (!same(camera.Position, original.Position) || !same(camera.Target, original.Target) ||
-        !same(camera.Up, original.Up) ||
+    const Arvo::RayTracing::Camera& original = settings.ProductionBudgets->View;
+    if (!SamePosition(camera.Position, original.Position) || !SamePosition(camera.Target, original.Target) ||
+        !SamePosition(camera.Up, original.Up) ||
         camera.VerticalFieldOfViewDegrees != original.VerticalFieldOfViewDegrees ||
+        camera.PixelAspectRatio != original.PixelAspectRatio ||
         camera.Lens != original.Lens || camera.Motion != original.Motion)
     {
         error = "Production budget map belongs to a different camera or exposure";
@@ -38,7 +46,7 @@ bool ValidateSamplePlan(const RenderSettings& settings, std::string& error)
         error = "Denoiser-aware allocation requires adaptive sampling and spatial reconstruction";
     else if (settings.ProductionBudgets)
     {
-        const auto& map = *settings.ProductionBudgets;
+        const Arvo::RayTracing::SampleBudgetImage& map = *settings.ProductionBudgets;
         if (!camera || pilot || !settings.Adaptive.Enabled || settings.Adaptive.DenoiserAware ||
             settings.Reconstruction.Filter != ReconstructionFilter::None || map.Width != settings.Width ||
             map.Height != settings.Height || map.FullWidth != FullImageWidth(settings) ||
@@ -88,7 +96,7 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
             {
                 if (cancelled && cancelled())
                     return MakeCancelledResult();
-                auto pilot = expanded;
+                Arvo::RayTracing::RenderSettings pilot = expanded;
                 pilot.Adaptive.Enabled = pilot.Adaptive.DenoiserAware = false;
                 pilot.ProductionBudgets.reset();
                 pilot.SampleStream = streams[index];
@@ -99,7 +107,7 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
                 if (pilots[index].Status != RenderStatus::Completed)
                     return std::move(pilots[index]);
             }
-            const auto begin = std::chrono::steady_clock::now();
+            const std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
             const size_t pixels = size_t(expanded.Width) * expanded.Height;
             std::vector<AdaptiveReconstructionData::Pixel> pairs;
             pairs.reserve(pixels);
@@ -107,8 +115,8 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
             {
                 if (cancelled && cancelled())
                     return MakeCancelledResult();
-                const auto& a = pilots[0].Film.Pixels[index];
-                const auto& b = pilots[1].Film.Pixels[index];
+                const Arvo::RayTracing::FilmPixel& a = pilots[0].Film.Pixels[index];
+                const Arvo::RayTracing::FilmPixel& b = pilots[1].Film.Pixels[index];
                 if (a.SampleCount != request.Adaptive.PilotSamples || b.SampleCount != a.SampleCount)
                     return MakeFailedResult("Native transport returned an incomplete allocation pilot");
                 pairs.push_back({a.MeanRadiance, a.LuminanceM2, b.MeanRadiance, b.LuminanceM2,
@@ -118,7 +126,7 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
             // Packed pairs now own the allocation inputs. Drop both full pilot
             // images before the native upload to limit peak host memory.
             RenderStatistics pilotStatistics;
-            for (auto& pilot : pilots)
+            for (Arvo::RayTracing::RenderResult& pilot : pilots)
             {
                 pilotStatistics.PrimaryRays += pilot.Statistics.PrimaryRays;
                 pilotStatistics.ShadowRays += pilot.Statistics.ShadowRays;
@@ -128,7 +136,7 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
                 pilotStatistics.RenderMilliseconds += pilot.Statistics.RenderMilliseconds;
                 pilot = {};
             }
-            const auto& adaptive = request.Adaptive;
+            const Arvo::RayTracing::AdaptiveOptions& adaptive = request.Adaptive;
             AdaptiveReconstructionData::Controls controls{0,
                                                           uint32_t(pixels),
                                                           adaptive.MinimumSamples,
@@ -137,7 +145,7 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
                                                           adaptive.AbsoluteError,
                                                           adaptive.MinimumVarianceFraction,
                                                           uint32_t(request.Sampling)};
-            auto budgets = std::make_shared<SampleBudgetImage>();
+            std::shared_ptr<SampleBudgetImage> budgets = std::make_shared<SampleBudgetImage>();
             budgets->View = camera;
             budgets->Width = expanded.Width;
             budgets->Height = expanded.Height;
@@ -152,7 +160,7 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
                 return cancelled && cancelled() ? MakeCancelledResult() : MakeFailedResult(error);
             if (cancelled && cancelled())
                 return MakeCancelledResult();
-            auto production = expanded;
+            Arvo::RayTracing::RenderSettings production = expanded;
             production.Adaptive.DenoiserAware = false;
             production.ProductionBudgets = std::move(budgets);
             if (!ValidateSamplePlan(production, error))
@@ -161,7 +169,7 @@ RenderResult RenderWithDenoisedSampling(const Scene &scene, const Camera &camera
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
             // Pilot moments are deliberately absent from the production film.
             std::vector<AdaptiveReconstructionData::Pixel>().swap(pairs);
-            auto result = render(production);
+            Arvo::RayTracing::RenderResult result = render(production);
             result.Statistics.PrimaryRays += pilotStatistics.PrimaryRays;
             result.Statistics.PilotRays += pilotStatistics.PrimaryRays;
             result.Statistics.ShadowRays += pilotStatistics.ShadowRays;

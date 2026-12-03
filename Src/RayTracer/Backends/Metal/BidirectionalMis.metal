@@ -170,10 +170,13 @@ BidirectionalWeights BidirectionalMisWeightsLocal(thread const BidirectionalVert
 BidirectionalWeights BidirectionalMisWeights(device const BidirectionalVertexPdf* vertices, uint count,
                                              device const BidirectionalStrategy* strategies, uint heuristic)
 {
-    if (count < 2 || count > BdptMaximumVertices || heuristic > BdptPowerMis) return {};
+    if (count < 2 || count > BdptMaximumVertices || heuristic > BdptPowerMis)
+        return {};
     BidirectionalVertexPdf path[BdptMaximumVertices];
     BidirectionalStrategy cuts[BdptMaximumStrategies];
-    for (uint i = 0; i < count; ++i) path[i] = vertices[i];
-    for (uint i = 0; i <= count; ++i) cuts[i] = strategies[i];
+    for (uint i = 0; i < count; ++i)
+        path[i] = vertices[i];
+    for (uint i = 0; i <= count; ++i)
+        cuts[i] = strategies[i];
     return BidirectionalMisWeightsLocal(path, count, cuts, heuristic);
 }

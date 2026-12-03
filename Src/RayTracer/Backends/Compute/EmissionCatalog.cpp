@@ -1,3 +1,4 @@
+#include "Renderer/EnvironmentData.h"
 #include "Renderer/EmissionCatalog.h"
 #include <algorithm>
 #include <cmath>
@@ -156,21 +157,21 @@ class Builder
     {
         for (size_t i = 0; i < Scene_.DirectionalLights.size(); ++i)
         {
-            const auto& l = Scene_.DirectionalLights[i];
+            const Arvo::RayTracing::DirectionalLight& l = Scene_.DirectionalLights[i];
             Direction(l.DirectionToLight);
             if (Light(l.Color, l.Intensity))
                 Append(EmitterKind::Directional, i);
         }
         for (size_t i = 0; i < Scene_.PointLights.size(); ++i)
         {
-            const auto& l = Scene_.PointLights[i];
+            const Arvo::RayTracing::PointLight& l = Scene_.PointLights[i];
             CheckVector(l.Position);
             if (Light(l.Color, l.Intensity))
                 Append(EmitterKind::Point, i);
         }
         for (size_t i = 0; i < Scene_.RectAreaLights.size(); ++i)
         {
-            const auto& l = Scene_.RectAreaLights[i];
+            const Arvo::RayTracing::RectAreaLight& l = Scene_.RectAreaLights[i];
             CheckVector(l.Position);
             Direction(l.Direction);
             if (!(l.Size.X > 0 && l.Size.Y > 0) || !std::isfinite(l.Size.X) || !std::isfinite(l.Size.Y))
@@ -182,13 +183,13 @@ class Builder
                 Append(EmitterKind::Rectangle, i);
         }
         bool top = Positive(Scene_.BackgroundTop), bottom = Positive(Scene_.BackgroundBottom);
-        if (top || bottom)
+        if (Scene_.Environment.Image.IsValid() ? EnvironmentHasRadiance(Scene_.Environment) : top || bottom)
             Append(EmitterKind::Environment, 0);
         const Matrix identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
         Object(Scene_, identity, InvalidEmitterIndex);
         for (size_t i = 0; i < Scene_.Instances.size(); ++i)
         {
-            const auto& instance = Scene_.Instances[i];
+            const Arvo::RayTracing::GeometryInstance& instance = Scene_.Instances[i];
             if (i >= InvalidEmitterIndex || instance.GeometryIndex >= Scene_.Geometries.size() ||
                 !Scene_.Geometries[instance.GeometryIndex])
                 throw std::invalid_argument("Compute emitter references invalid instance geometry.");

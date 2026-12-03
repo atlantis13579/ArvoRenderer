@@ -63,21 +63,29 @@ bool Singular(const std::array<float, Dimensions * AffineStride> &matrix)
     constexpr uint32_t ProductTerms = Dimensions * 2, ExpansionCapacity = ProductTerms * 2;
     std::array<double, ExpansionCapacity> expansion{};
     uint32_t length = 0;
-    const auto add = [&](double value) {
-        uint32_t written = 0;
-        for (uint32_t index = 0; index < length; ++index)
+    struct AddCallable
+    {
+        uint32_t& length;
+        std::array<double, ExpansionCapacity>& expansion;
+
+        void operator()(double value) const
         {
-            const double entry = expansion[index], sum = value + entry;
-            const double recovered = sum - value;
-            const double residual = (value - (sum - recovered)) + (entry - recovered);
-            if (residual != 0)
-                expansion[written++] = residual;
-            value = sum;
+            uint32_t written = 0;
+            for (uint32_t index = 0; index < length; ++index)
+            {
+                const double entry = expansion[index], sum = value + entry;
+                const double recovered = sum - value;
+                const double residual = (value - (sum - recovered)) + (entry - recovered);
+                if (residual != 0)
+                    expansion[written++] = residual;
+                value = sum;
+            }
+            if (value != 0)
+                expansion[written++] = value;
+            length = written;
         }
-        if (value != 0)
-            expansion[written++] = value;
-        length = written;
     };
+    const AddCallable add{length, expansion};
     for (uint32_t column = 0; column < Dimensions; ++column)
     {
         const uint32_t next = (column + 1) % Dimensions, last = (column + Dimensions - 1) % Dimensions;
@@ -95,7 +103,7 @@ bool Singular(const std::array<float, Dimensions * AffineStride> &matrix)
 
 bool Inverse(const GeometryInstance &instance, Matrix &inverse)
 {
-    const auto &matrix = instance.ObjectToWorld;
+    const std::array<float, 12> &matrix = instance.ObjectToWorld;
     for (float value : matrix)
         if (!std::isfinite(value))
             return false;
@@ -176,7 +184,7 @@ bool WorldBounds(const Bounds &object, const GeometryInstance &instance, Record 
             point[axis] = (corner & (1u << axis)) ? object.High[axis] : object.Low[axis];
         for (uint32_t row = 0; row < Dimensions; ++row)
         {
-            const auto &matrix = instance.ObjectToWorld;
+            const std::array<float, 12> &matrix = instance.ObjectToWorld;
             double value = matrix[row * AffineStride + Dimensions], magnitude = std::abs(value);
             for (uint32_t column = 0; column < Dimensions; ++column)
             {
@@ -225,14 +233,21 @@ class Builder
     }
     bool BoundObject(const SceneGeometry &geometry, Bounds &box)
     {
-        const auto include = [&](Float3 point) {
-            if (!std::isfinite(point.X) || !std::isfinite(point.Y) || !std::isfinite(point.Z))
-                return false;
-            box.Include({point.X, point.Y, point.Z});
-            return true;
+        struct IncludeCallable
+        {
+            Bounds& box;
+
+            bool operator()(Float3 point) const
+            {
+                if (!std::isfinite(point.X) || !std::isfinite(point.Y) || !std::isfinite(point.Z))
+                    return false;
+                box.Include({point.X, point.Y, point.Z});
+                return true;
+            }
         };
+        const IncludeCallable include{box};
         size_t visited = 0;
-        for (const auto &triangle : geometry.Triangles)
+        for (const Arvo::RayTracing::Triangle &triangle : geometry.Triangles)
         {
             if (visited++ % CancellationStride == 0 && Stop())
                 return false;
@@ -240,7 +255,7 @@ class Builder
                 !include(triangle.Position1) || !include(triangle.Position2))
                 return Fail("Metal instance triangle has an invalid position or material index.");
         }
-        for (const auto &sphere : geometry.Spheres)
+        for (const Arvo::RayTracing::Sphere &sphere : geometry.Spheres)
         {
             if (visited++ % CancellationStride == 0 && Stop())
                 return false;
@@ -288,7 +303,7 @@ class Builder
         record.Geometry.TriangleCount = uint32_t(geometry.Triangles.size());
         for (size_t entry = 0; entry < inverse.size(); ++entry)
             record.Inverse[entry] = Encode(inverse[entry]);
-        const auto& rest = found->second.Box;
+        const Arvo::RayTracing::MetalInstances::Bounds& rest = found->second.Box;
         Bounds swept;
         if (!BoundMotion(instance.Motion, rest.Low, rest.High, swept.Low, swept.High))
             return Fail("Metal motion has invalid swept bounds.");
@@ -366,14 +381,14 @@ class Builder
         {
             if (index % CancellationStride == 0 && Stop())
                 return false;
-            const auto &geometry = SceneData.Geometries[index];
+            const std::shared_ptr<const Arvo::RayTracing::SceneGeometry> &geometry = SceneData.Geometries[index];
             if (!geometry || PrimitiveCount(*geometry) > LocalPrimitiveLimit)
                 return Fail("Metal instance geometry is null or exceeds local indexing.");
         }
         uint64_t primitiveCount = PrimitiveCount(SceneData);
         if (!Append(SceneData, GeometryInstance{}, 0))
             return false;
-        for (const auto &instance : SceneData.Instances)
+        for (const Arvo::RayTracing::GeometryInstance &instance : SceneData.Instances)
         {
             if (instance.GeometryIndex >= SceneData.Geometries.size())
                 return Fail("Metal instance geometry index is invalid.");
@@ -402,14 +417,14 @@ bool Validate(const Scene &scene, std::string &error)
         error = "Metal instance counts exceed the native index layout.";
         return false;
     }
-    for (const auto &geometry : scene.Geometries)
+    for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
         if (!geometry || PrimitiveCount(*geometry) > LocalPrimitiveLimit)
         {
             error = "Metal instance geometry is null or exceeds local indexing.";
             return false;
         }
     uint64_t count = PrimitiveCount(scene);
-    for (const auto &instance : scene.Instances)
+    for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
     {
         if (!ValidateRigidMotion(instance.Motion, error))
             return false;

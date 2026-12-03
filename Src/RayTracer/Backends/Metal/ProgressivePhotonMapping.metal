@@ -99,6 +99,8 @@ struct PpmVisible
     uint Reserved;
     packed_float3 Beta;
     uint Padding;
+    float2 TexCoord;
+    uint HasTexCoord, TexturePadding;
 };
 struct PpmWideVector
 {
@@ -126,6 +128,7 @@ void IncrementCounter(thread uint2& counter)
         ++counter.y;
 }
 #include "TraversalTypes.metal"
+#include "SurfaceTextures.metal"
 #include "Triangle.metal"
 #include "Sphere.metal"
 #include "Bvh.metal"
@@ -239,9 +242,11 @@ WideMath::Number PpmInitialRadius(constant PpmControls& controls)
 WideMath::Number PpmRoot(WideMath::Number value, int dimension)
 {
     using namespace WideMath;
-    if (!(value.High > 0)) return {};
+    if (!(value.High > 0))
+        return {};
     int exponent = value.Exponent / dimension;
-    if (value.Exponent < 0 && value.Exponent % dimension != 0) --exponent;
+    if (value.Exponent < 0 && value.Exponent % dimension != 0)
+        --exponent;
     int remainder = value.Exponent - exponent * dimension;
     Number root = Shift(FromFloat(pow(ldexp(value.High, remainder), 1.0f / float(dimension))),
                         exponent);
@@ -396,10 +401,8 @@ float3 PpmTexel(PpmScene scene, PackedTextureDescriptor image, int column, int r
 {
     column = (column % int(image.Width) + int(image.Width)) % int(image.Width);
     row = (row % int(image.Height) + int(image.Height)) % int(image.Height);
-    uint pixel = scene.Texels[image.OffsetTexels + uint(row) * image.Width + uint(column)];
-    const uint ByteMask = 0xff, GreenShift = 8, BlueShift = 16;
-    return float3(PpmDecode(pixel & ByteMask), PpmDecode((pixel >> GreenShift) & ByteMask),
-                  PpmDecode((pixel >> BlueShift) & ByteMask));
+    return TextureReadReflectance(scene.Texels, image.OffsetTexels +
+        (uint(row) * image.Width + uint(column)) * TextureWordStride(image.Format), image.Format);
 }
 float3 PpmColor(PpmScene scene, HitData hit)
 {
@@ -409,7 +412,7 @@ float3 PpmColor(PpmScene scene, HitData hit)
         return hit.Color;
     PackedTextureDescriptor image = scene.Textures[index];
     if (!image.Width || !image.Height || image.OffsetTexels > scene.Frame->TextureTexelCount ||
-        image.Height > (scene.Frame->TextureTexelCount - image.OffsetTexels) / image.Width)
+        image.Height > (scene.Frame->(TextureTexelCount - image.OffsetTexels) / TextureWordStride(image.Format)) / image.Width)
         return hit.Color;
     float x = fract(hit.TexCoord.x) * image.Width - 0.5f, y = fract(1 - hit.TexCoord.y) * image.Height - 0.5f;
     int column = int(floor(x)), row = int(floor(y));
@@ -467,10 +470,13 @@ PpmEndpoint PpmTrace(PpmScene scene, RayData ray, thread ThreadStatistics& stati
     endpoint.Position = ray.Origin + ray.Direction * (endpoint.Surface ? endpoint.Hit.Distance : nearest);
     return endpoint;
 }
-float3 PpmRadiance(PackedEmitter source, float3 outward)
+float3 PpmRadiance(EnvironmentMapData environment, PackedEmitter source, float3 outward)
 {
     if (source.Kind == PackedEmitterEnvironment)
-        return mix(float3(source.BackgroundBottom), float3(source.BackgroundTop), (1 - outward.y) / 2);
+    {
+        return EnvironmentRadiance(environment, float3(source.BackgroundBottom),
+                                   float3(source.BackgroundTop), -outward);
+    }
     if (source.Kind == PackedEmitterRectangle)
         return dot(float3(source.Direction), outward) > 0
                    ? float3(source.Strength) / (source.Width * source.Height)
@@ -493,7 +499,7 @@ float3 PpmDirectLight(PpmScene scene, PpmEndpoint hit, SurfaceBsdf surface, Samp
 {
     using namespace WideMath;
     EmissionDomain emissionDomain{float3(scene.Controls->Center), scene.Controls->WorldRadius};
-    EmitterEndpoint source = SampleEmitterEndpoint(
+    EmitterEndpoint source = SampleEmitterEndpoint(scene.Geometry.Object.Surface,
         scene.Emitters, scene.Controls->Sources, emissionDomain, Sample2D(random, domain ^ SelectKey).x,
         Sample2D(random, domain ^ PositionKey), Sample2D(random, domain ^ DirectionKey));
     EmissionSample emission = source.Emission;
@@ -524,7 +530,7 @@ float3 PpmDirectLight(PpmScene scene, PpmEndpoint hit, SurfaceBsdf surface, Samp
         return float3(0);
     SurfaceEvaluation evaluation = EvaluateSurface(surface, incoming);
     PpmWideVector product = PpmProduct(PpmWide(evaluation.Value),
-                                       PpmWide(PpmRadiance(scene.Emitters[source.EmitterIndex], -incoming)));
+                                       PpmWide((IsSurfaceEmitter(scene.Emitters[source.EmitterIndex]) ? emission.Value : PpmRadiance(ReadEnvironmentMap(scene.Textures, scene.Texels, scene.Frame->TextureCount), scene.Emitters[source.EmitterIndex], -incoming))));
     float3 estimate = PpmFloat(PpmScale(
         product, Divide(Multiply(geometry, FromFloat(abs(dot(surface.Normal, incoming)))), density)));
     if (transmitted && hit.Hit.FrontFace && pointSource)
@@ -622,7 +628,8 @@ void PpmCameraPath(PpmScene scene, uint pixel, device PpmVisible* visiblePoints,
             break;
         }
         if (depth == 0 && hit.Surface && !hit.Hit.FrontFace &&
-            scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0)
+            (scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0 ||
+             any(scene.Materials[hit.Hit.MaterialIndex].InteriorAbsorption.xyz > float3(0))))
             interiorMaterial = hit.Hit.MaterialIndex;
         if (interiorMaterial != InvalidPpmIndex)
         {
@@ -631,19 +638,25 @@ void PpmCameraPath(PpmScene scene, uint pixel, device PpmVisible* visiblePoints,
                 scene.Emitters[hit.Source].Kind == PackedEmitterRectangle;
             float boundary = hit.Surface || finiteSource
                 ? length(hit.Position - ray.Origin) : ray.MaximumDistance;
-            SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                ray.Direction, boundary, Sample2D(random, domain ^ InteriorKey).x);
-            beta *= flight.Weight;
+            SubsurfaceFlight flight{float3(1), boundary, 0};
+            if (interior.Optical.w > 0)
+            {
+                flight = SubsurfaceFreeFlight(interior.Optical.w,
+                    interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                    ray.Direction, boundary, Sample2D(random, domain ^ InteriorKey).x);
+            }
+            beta *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
             if (!PpmSpectrum(beta))
             {
                 PpmFail(scene.Error);
                 break;
             }
-            if (!PpmPositive(beta)) break;
+            if (!PpmPositive(beta))
+                break;
             if (flight.Scattered)
             {
-                if (depth > frame.MaxReflectionBounces) break;
+                if (depth > frame.MaxReflectionBounces)
+                    break;
                 if (PpmSelectVisible(visible, candidates, Sample2D(random, domain ^ VisibleKey).x))
                 {
                     visible.Position = packed_float3(ray.Origin + flight.Distance * ray.Direction);
@@ -659,7 +672,7 @@ void PpmCameraPath(PpmScene scene, uint pixel, device PpmVisible* visiblePoints,
         if (hit.Source != InvalidPpmIndex)
             direct =
                 PpmAdd(direct, PpmProduct(PpmWide(beta),
-                                          PpmWide(PpmRadiance(scene.Emitters[hit.Source], -ray.Direction))));
+                                          PpmWide((IsSurfaceEmitter(scene.Emitters[hit.Source]) ? EmitterHitValue(scene.Geometry.Object.Surface, scene.Emitters[hit.Source], hit.Hit.TexCoord, hit.Hit.HasTexCoord) : PpmRadiance(ReadEnvironmentMap(scene.Textures, scene.Texels, scene.Frame->TextureCount), scene.Emitters[hit.Source], -ray.Direction)))));
         if (!hit.Surface || depth > frame.MaxReflectionBounces)
             break;
         PackedMaterial material = scene.Materials[hit.Hit.MaterialIndex];
@@ -668,8 +681,9 @@ void PpmCameraPath(PpmScene scene, uint pixel, device PpmVisible* visiblePoints,
         if (legacy)
             material.Model = MaterialDiffuse;
         float3 color = PpmColor(scene, hit.Hit);
-        SurfaceBsdf surface = MakeSurfaceBsdf(material, hit.Hit, -ray.Direction, color, frame.TransportFlags);
-        bool subsurfaceTransmission = material.Optical.w > 0 && !SurfaceDelta(surface);
+        SurfaceBsdf surface = MakeSurfaceBsdf(scene.Geometry.Object.Surface, material, hit.Hit, -ray.Direction, color, frame.TransportFlags);
+        bool subsurfaceTransmission =
+            (material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > float3(0))) && !SurfaceDelta(surface);
         bool continuous = !SurfaceDelta(surface) && mirror < 1;
         if (continuous && (frame.TransportFlags & NeeBit))
             direct = PpmAdd(
@@ -694,8 +708,9 @@ void PpmCameraPath(PpmScene scene, uint pixel, device PpmVisible* visiblePoints,
                            packed_float3(color),
                            0,
                            packed_float3(beta * float(candidates)),
-                           0};
-            if (!subsurfaceTransmission) break;
+                           0, hit.Hit.TexCoord, hit.Hit.HasTexCoord, 0};
+            if (!subsurfaceTransmission)
+                break;
         }
         SurfaceSample event;
         if (legacyReflection)
@@ -705,7 +720,8 @@ void PpmCameraPath(PpmScene scene, uint pixel, device PpmVisible* visiblePoints,
                                   Sample2D(random, domain ^ LobeKey).x);
         if (!event.Event || !(event.Pdf > 0))
             break;
-        if (subsurfaceTransmission && !(event.Event & ScatteringTransmission)) break;
+        if (subsurfaceTransmission && !(event.Event & ScatteringTransmission))
+            break;
         beta *= event.Weight;
         etaScale *= event.RelativeIndex * event.RelativeIndex;
         if (!PpmSpectrum(beta) || !isfinite(etaScale))
@@ -722,7 +738,8 @@ void PpmCameraPath(PpmScene scene, uint pixel, device PpmVisible* visiblePoints,
         }
         ray = {SurfaceOffset(surface, hit.Position, event.Direction), event.Direction, RayEpsilon,
                MaximumRayDistance};
-        if (material.Optical.w > 0 && (event.Event & ScatteringTransmission))
+        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > float3(0))) &&
+            (event.Event & ScatteringTransmission))
             interiorMaterial = hit.Hit.FrontFace ? hit.Hit.MaterialIndex : InvalidPpmIndex;
     }
     state.Direct = PpmAdd(state.Direct, direct);
@@ -740,7 +757,7 @@ void PpmEmitPath(PpmScene scene, uint localPath, device PpmPhoton* photons,
     for (uint depth = 0; depth < controls.SlotsPerPath; ++depth)
         photons[base + depth] = {};
     EmissionDomain domain{float3(controls.Center), controls.WorldRadius};
-    EmitterEndpoint source = SampleEmitterEndpoint(scene.Emitters, controls.Sources, domain,
+    EmitterEndpoint source = SampleEmitterEndpoint(scene.Geometry.Object.Surface, scene.Emitters, controls.Sources, domain,
                                                    PpmLightRandom(controls, path, LightChoiceDimension),
                                                    PpmLightPair(controls, path, LightPositionDimension),
                                                    PpmLightPair(controls, path, LightDirectionDimension));
@@ -772,7 +789,8 @@ void PpmEmitPath(PpmScene scene, uint localPath, device PpmPhoton* photons,
             break;
         }
         if (depth == 0 && hit.Surface && !hit.Hit.FrontFace &&
-            scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0)
+            (scene.Materials[hit.Hit.MaterialIndex].Optical.w > 0 ||
+             any(scene.Materials[hit.Hit.MaterialIndex].InteriorAbsorption.xyz > float3(0))))
             interiorMaterial = hit.Hit.MaterialIndex;
         if (interiorMaterial != InvalidPpmIndex)
         {
@@ -781,25 +799,31 @@ void PpmEmitPath(PpmScene scene, uint localPath, device PpmPhoton* photons,
                 scene.Emitters[hit.Source].Kind == PackedEmitterRectangle;
             float boundary = hit.Surface || finiteSource
                 ? length(hit.Position - ray.Origin) : ray.MaximumDistance;
-            SubsurfaceFlight flight = SubsurfaceFreeFlight(interior.Optical.w,
-                interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                ray.Direction, boundary, PpmLightRandom(controls, path, dimension + LightLobeOffset));
+            SubsurfaceFlight flight{float3(1), boundary, 0};
+            if (interior.Optical.w > 0)
+            {
+                flight = SubsurfaceFreeFlight(interior.Optical.w,
+                    interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
+                    ray.Direction, boundary, PpmLightRandom(controls, path, dimension + LightLobeOffset));
+            }
             float3 collisionPosition = ray.Origin + flight.Distance * ray.Direction;
+            flux *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
             if (flight.Scattered)
                 photons[base + depth] = {packed_float3(collisionPosition), InvalidPpmIndex,
                     packed_float3(-ray.Direction), depth, packed_float3(flux),
                     PpmCategory(depth, deltaPrefix) | VolumePhotonFlag,
                     packed_float3(float3(0)), interiorMaterial};
-            flux *= flight.Weight;
             if (!PpmSpectrum(flux))
             {
                 PpmFail(scene.Error);
                 break;
             }
-            if (!PpmPositive(flux)) break;
+            if (!PpmPositive(flux))
+                break;
             if (flight.Scattered)
             {
-                if (depth == frame.MaxReflectionBounces) break;
+                if (depth == frame.MaxReflectionBounces)
+                    break;
                 SubsurfaceDirection phase = SubsurfaceSampleDirection(ray.Direction,
                     interior.ConductorIndex.w, PpmLightPair(controls, path, dimension),
                     (frame.TransportFlags & ImportanceBit) != 0);
@@ -817,7 +841,8 @@ void PpmEmitPath(PpmScene scene, uint localPath, device PpmPhoton* photons,
                 if ((frame.TransportFlags & RouletteBit) && depth + 1 >= frame.RouletteStartDepth)
                 {
                     float survival = RouletteProbability(flux);
-                    if (PpmLightRandom(controls, path, dimension + LightRouletteOffset) >= survival) break;
+                    if (PpmLightRandom(controls, path, dimension + LightRouletteOffset) >= survival)
+                        break;
                     flux /= survival;
                 }
                 deltaPrefix = false;
@@ -832,7 +857,7 @@ void PpmEmitPath(PpmScene scene, uint localPath, device PpmPhoton* photons,
         float mirror = legacy ? clamp(material.AlbedoReflectivity.w, 0.0f, 1.0f) : 0;
         if (legacy)
             material.Model = MaterialDiffuse;
-        SurfaceBsdf surface = MakeSurfaceBsdf(material, hit.Hit, -ray.Direction, PpmColor(scene, hit.Hit),
+        SurfaceBsdf surface = MakeSurfaceBsdf(scene.Geometry.Object.Surface, material, hit.Hit, -ray.Direction, PpmColor(scene, hit.Hit),
                                               frame.TransportFlags, TransportImportance);
         if (!SurfaceDelta(surface) && mirror < 1)
             photons[base + depth] = {packed_float3(hit.Position),
@@ -869,7 +894,8 @@ void PpmEmitPath(PpmScene scene, uint localPath, device PpmPhoton* photons,
         }
         ray = {SurfaceOffset(surface, hit.Position, event.Direction), event.Direction, RayEpsilon,
                MaximumRayDistance};
-        if (material.Optical.w > 0 && (event.Event & ScatteringTransmission))
+        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > float3(0))) &&
+            (event.Event & ScatteringTransmission))
             interiorMaterial = hit.Hit.FrontFace ? hit.Hit.MaterialIndex : InvalidPpmIndex;
     }
 }
@@ -896,10 +922,12 @@ void PpmGatherPixel(uint pixel, PpmScene scene, device const PpmPhoton* photons,
         hit.Normal = float3(visible.Normal);
         hit.GeometricNormal = float3(visible.GeometryNormal);
         hit.FrontFace = visible.Front;
+        hit.TexCoord = visible.TexCoord;
+        hit.HasTexCoord = visible.HasTexCoord;
         PackedMaterial material = materials[visible.Material];
         if (material.Model == MaterialLegacy)
             material.Model = MaterialDiffuse;
-        surface = MakeSurfaceBsdf(material, hit, float3(visible.View), float3(visible.Color),
+        surface = MakeSurfaceBsdf(scene.Geometry.Object.Surface, material, hit, float3(visible.View), float3(visible.Color),
                                   frame.TransportFlags);
     }
     for (int z = -1; z <= 1; ++z)
@@ -923,7 +951,8 @@ void PpmGatherPixel(uint pixel, PpmScene scene, device const PpmPhoton* photons,
                     if (!PpmAccept(photon, visible.Depth, frame, controls))
                         continue;
                     bool volume = (photon.Kind & VolumePhotonFlag) != 0;
-                    if (volume != (visible.Active == VisibleVolume)) continue;
+                    if (volume != (visible.Active == VisibleVolume))
+                        continue;
                     PpmCell cell;
                     if (!PpmCellAt(float3(photon.Position), controls, error, cell) ||
                         !PpmSameCell(cell, neighbor))
@@ -1059,7 +1088,8 @@ kernel void ArvoPpmCamera(
     if (pixel >= frame.Width * frame.Height)
         return;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         traversalError,
@@ -1093,7 +1123,8 @@ kernel void ArvoPpmEmit(
     if (localPath >= controls.LightCount)
         return;
     SceneGeometryBuffers geometry{
-        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+        {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
         instances,
         instanceNodes,
         traversalError,
@@ -1149,7 +1180,8 @@ kernel void ArvoPpmGather(device const PackedAccelerationNode* nodes [[buffer(0)
     if (pixel < frame.Width * frame.Height)
     {
         SceneGeometryBuffers geometry{
-            {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration},
+            {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
             instances, instanceNodes, traversalError, frame.InstanceNodeCount};
         PpmScene scene{geometry, materials, textures, texels, emitters, &frame, &controls, error};
         ThreadStatistics counters{};

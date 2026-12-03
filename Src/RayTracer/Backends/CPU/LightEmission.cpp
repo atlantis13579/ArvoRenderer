@@ -1,4 +1,5 @@
 #include "RayTracer/Backends/CPU/LightEmission.h"
+#include "RayTracer/Backends/CPU/EnvironmentMap.h"
 #include <algorithm>
 #include <cmath>
 
@@ -67,7 +68,9 @@ EmissionDensity LightEmissionPdf(const EmissionSource& source, const EmissionDom
         if (!(domain.Radius > 0))
             return {};
         return {1 / (EmissionPi * domain.Radius * domain.Radius),
-                GradientPdf(GradientWeights(source), -direction.Y)};
+                source.Environment && source.Environment->Light.Image.IsValid()
+                    ? EnvironmentPdf(*source.Environment, -direction)
+                    : GradientPdf(GradientWeights(source), -direction.Y)};
     }
     return {};
 }
@@ -122,19 +125,27 @@ EmissionSample SampleLightEmission(const EmissionSource& source, const EmissionD
     }
     else if (source.Kind == EmissionKind::Environment)
     {
-        const Float2 weights = GradientWeights(source);
-        if (!(weights.X + weights.Y > 0))
-            return sample;
-        // Invert F(q)=2*b*q+(t-b)*q*q without cancellation, q=(y+1)/2.
-        const float u = directionVariates.X;
-        const float denominator =
-            weights.X + std::sqrt((1 - u) * weights.X * weights.X + u * weights.Y * weights.Y);
-        const float latitude = denominator > 0 ? std::clamp(u / denominator, 0.0f, 1.0f) : 0;
-        outward = Latitude(2 * latitude - 1, directionVariates.Y);
-        sample.DirectionPdf = GradientPdf(weights, outward.Y);
-        if (!(sample.DirectionPdf > 0))
-            return {};
-        sample.Value = source.BackgroundBottom * (1 - latitude) + source.BackgroundTop * latitude;
+        if (source.Environment && source.Environment->Light.Image.IsValid())
+        {
+            outward = SampleEnvironment(*source.Environment, directionVariates, sample.DirectionPdf);
+            sample.Value = EnvironmentRadiance(source.Environment->Light, outward);
+        }
+        else
+        {
+            const Float2 weights = GradientWeights(source);
+            if (!(weights.X + weights.Y > 0))
+                return sample;
+            // Invert F(q)=2*b*q+(t-b)*q*q without cancellation, q=(y+1)/2.
+            const float u = directionVariates.X;
+            const float denominator =
+                weights.X + std::sqrt((1 - u) * weights.X * weights.X + u * weights.Y * weights.Y);
+            const float latitude = denominator > 0 ? std::clamp(u / denominator, 0.0f, 1.0f) : 0;
+            outward = Latitude(2 * latitude - 1, directionVariates.Y);
+            sample.DirectionPdf = GradientPdf(weights, outward.Y);
+            if (!(sample.DirectionPdf > 0))
+                return {};
+            sample.Value = source.BackgroundBottom * (1 - latitude) + source.BackgroundTop * latitude;
+        }
         sample.Flags = EmissionValid | EmissionInfinite;
     }
     else

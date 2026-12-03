@@ -45,12 +45,14 @@ __device__ unsigned FilteredSampleCount(PilotPair p, AllocationControls c)
     const double effective = fmin(variance, fmax(variance * double(c.MinimumVarianceFraction), predicted));
     const double target = double(c.AbsoluteError) + double(c.RelativeError) * (a + b) / 2;
     const double required = effective / (target * target);
-    if (!isfinite(required)) return c.MaximumSamples;
+    if (!isfinite(required))
+        return c.MaximumSamples;
     unsigned result = unsigned(ceil(fmin(double(c.MaximumSamples), fmax(double(c.MinimumSamples), required))));
     if (c.Sequence == AllocationSobol || c.Sequence == AllocationBlueNoise)
     {
         unsigned completeNet = 1;
-        while (completeNet < result) completeNet <<= 1;
+        while (completeNet < result)
+            completeNet <<= 1;
         result = completeNet < c.MaximumSamples ? completeNet : c.MaximumSamples;
     }
     return result;

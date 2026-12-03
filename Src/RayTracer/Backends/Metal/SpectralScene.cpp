@@ -1,3 +1,5 @@
+#include "Renderer/EnvironmentData.h"
+#include <algorithm>
 #include "Renderer/SpectralSceneData.h"
 #include <cmath>
 #include <map>
@@ -29,7 +31,7 @@ public:
         for (float component : {rgb.X, rgb.Y, rgb.Z})
             if (!std::isfinite(component) || component < 0 || (role == S::Role::Reflectance && component > 1))
                 throw std::runtime_error("Metal spectral color is outside its physical domain.");
-        const auto key = std::make_tuple(uint32_t(role), rgb.X, rgb.Y, rgb.Z);
+        const std::tuple<uint32_t, float, float, float> key = std::make_tuple(uint32_t(role), rgb.X, rgb.Y, rgb.Z);
         auto found = ColorIndex_.find(key);
         if (found != ColorIndex_.end())
             return found->second;
@@ -45,7 +47,7 @@ public:
         if (source.Triangles.size() > S::InvalidIndex - Result.Triangles.size())
             throw std::runtime_error("Metal spectral triangle index overflow.");
         Result.Geometries.push_back({uint32_t(Result.Triangles.size()), uint32_t(source.Triangles.size())});
-        for (const auto& triangle : source.Triangles)
+        for (const Arvo::RayTracing::Triangle& triangle : source.Triangles)
         {
             Poll();
             Result.Triangles.push_back(
@@ -67,7 +69,15 @@ public:
             {
                 if (pixel % PollingBlock == 0)
                     Poll();
-                const auto* texel = texture.PixelsRGBA8->data() + pixel * PixelComponents;
+                if (texture.PixelsRGBA32F)
+                {
+                    const float* values = texture.PixelsRGBA32F->data() + pixel * PixelComponents;
+                    Result.Texels.push_back(Add(
+                        {std::clamp(values[0], 0.f, 1.f), std::clamp(values[1], 0.f, 1.f),
+                         std::clamp(values[2], 0.f, 1.f)}, S::Role::Reflectance));
+                    continue;
+                }
+                const unsigned char* texel = texture.PixelsRGBA8->data() + pixel * PixelComponents;
                 const uint32_t rgb = uint32_t(texel[0]) | uint32_t(texel[1]) << ChannelShift |
                                      uint32_t(texel[2]) << (ChannelShift * 2);
                 auto previous = ByteIndex_.find(rgb);
@@ -83,7 +93,7 @@ public:
     }
     template <class T> void Lights(const std::vector<T>& source, std::vector<uint32_t>& indices)
     {
-        for (const auto& light : source)
+        for (const T& light : source)
         {
             Poll();
             indices.push_back(Add(light.Color, S::Role::Illuminant));
@@ -115,9 +125,9 @@ RenderStatus BuildSceneInputs(const RayTracing::Scene& scene, const S::Cancellat
     {
         Palette palette(cancel);
         palette.Poll();
-        auto& data = palette.Result;
+        Arvo::RayTracing::SpectralSceneData::Scene& data = palette.Result;
         data.WhiteReflectance = palette.Add({1, 1, 1}, S::Role::Reflectance);
-        for (const auto& material : scene.Materials)
+        for (const Arvo::RayTracing::Material& material : scene.Materials)
         {
             palette.Poll();
             S::Material fields;
@@ -127,17 +137,78 @@ RenderStatus BuildSceneInputs(const RayTracing::Scene& scene, const S::Cancellat
             fields.Emission = palette.Add(material.Emission, S::Role::Illuminant);
             fields.ConductorIndex = palette.Add(material.ConductorIndex, S::Role::Nonnegative);
             fields.ConductorExtinction = palette.Add(material.ConductorExtinction, S::Role::Nonnegative);
+            fields.InteriorAbsorption = palette.Add(material.InteriorAbsorption, S::Role::Nonnegative);
             data.Materials.push_back(fields);
         }
         palette.Geometry(scene);
-        for (const auto& geometry : scene.Geometries)
+        for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : scene.Geometries)
         {
             if (!geometry)
                 throw std::runtime_error("Metal spectral geometry asset is null.");
             palette.Geometry(*geometry);
         }
-        for (const auto& texture : scene.Textures)
+        for (const Arvo::RayTracing::RayTexture& texture : scene.Textures)
             palette.Texture(texture);
+        const RayTexture& environment = scene.Environment.Image;
+        if (environment.IsValid())
+        {
+            const size_t count = static_cast<size_t>(environment.Width) * environment.Height;
+            if (count > S::InvalidIndex - data.Texels.size())
+            {
+                throw std::overflow_error("Spectral environment indices exceed 32-bit range.");
+            }
+            data.Textures.push_back({static_cast<uint32_t>(data.Texels.size()), environment.Width, environment.Height, 1});
+            for (uint32_t y = 0; y < environment.Height; ++y)
+            {
+                for (uint32_t x = 0; x < environment.Width; ++x)
+                {
+                    if ((x & 1023u) == 0)
+                    {
+                        palette.Poll();
+                    }
+                    const Float3 rgb = EnvironmentImageTexel(environment, x, y);
+                    data.Texels.push_back(palette.Add(rgb, S::Role::Illuminant));
+                }
+            }
+        }
+        else
+        {
+            data.Textures.push_back({});
+        }
+        // Slots N+1+m store the emitted radiance of material m. Fit the final
+        // RGB product once; multiplying two illuminant spectra would square the white SPD.
+        for (const Arvo::RayTracing::Material& material : scene.Materials)
+        {
+            palette.Poll();
+            S::Texture descriptor;
+            if (material.EmissionTextureIndex < scene.Textures.size() &&
+                scene.Textures[material.EmissionTextureIndex].IsValid())
+            {
+                const RayTexture& image = scene.Textures[material.EmissionTextureIndex];
+                const size_t count = static_cast<size_t>(image.Width) * image.Height;
+                if (count > S::InvalidIndex - data.Texels.size())
+                {
+                    throw std::overflow_error("Spectral emission texture indices exceed 32-bit range.");
+                }
+                descriptor = {static_cast<uint32_t>(data.Texels.size()), image.Width, image.Height,
+                              static_cast<uint32_t>(S::Role::Illuminant)};
+                for (uint32_t y = 0; y < image.Height; ++y)
+                {
+                    for (uint32_t x = 0; x < image.Width; ++x)
+                    {
+                        if ((x & 1023u) == 0)
+                        {
+                            palette.Poll();
+                        }
+                        const Float3 texel = EnvironmentImageTexel(image, x, y);
+                        const Float3 rgb{material.Emission.X * texel.X, material.Emission.Y * texel.Y,
+                                         material.Emission.Z * texel.Z};
+                        data.Texels.push_back(palette.Add(rgb, S::Role::Illuminant));
+                    }
+                }
+            }
+            data.Textures.push_back(descriptor);
+        }
         palette.Lights(scene.DirectionalLights, data.DirectionalLights);
         palette.Lights(scene.PointLights, data.PointLights);
         palette.Lights(scene.RectAreaLights, data.RectAreaLights);

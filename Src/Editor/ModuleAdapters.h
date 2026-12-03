@@ -20,6 +20,7 @@ std::shared_ptr<const SceneSnapshot> BuildMicropolygonPreviewScene(const SceneSn
     BackendDescriptor descriptor, std::shared_ptr<RayTracing::IRayTracingRHI> rhi);
 
 void RegisterModuleAdapters(EditorCore& editor);
+[[nodiscard]] std::shared_ptr<IRenderAdapter> CreatePreviewAdapter(const BackendDescriptor& descriptor);
 [[nodiscard]] PickHandler CreatePickHandler();
 
 } // namespace Arvo::Editor

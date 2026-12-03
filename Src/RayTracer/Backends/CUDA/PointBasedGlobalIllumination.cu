@@ -9,6 +9,8 @@
 // Sample windows bound kernel duration. Finish every window/surfel of an order
 // before swapping the immutable previous-order buffer with the next buffer.
 #include <cuda_runtime.h>
+#include "TextureTexels.cuh"
+#include "EnvironmentMap.cuh"
 #include <math_constants.h>
 #include <cfloat>
 #include "PointGiLayout.h"
@@ -74,7 +76,7 @@ struct alignas(16) PackedSphere
 #include "MaterialTypes.cuh"
 struct alignas(16) PackedTexture
 {
-    unsigned OffsetTexels, Width, Height, Padding;
+    unsigned OffsetTexels, Width, Height, Format;
 };
 // Existing CUDA scene upload ABI, independent of the selected estimator.
 struct alignas(16) FrameConstants
@@ -108,6 +110,9 @@ struct alignas(16) FrameConstants
     float LensRadius, FocusDistance;
     unsigned int SamplingSeed;
     unsigned int SamplingPadding[3];
+        const PackedMaterial* SurfaceMaterials;
+        const PackedTexture* SurfaceTextureDescriptors;
+        const unsigned* SurfaceTextureTexels;
 };
 struct alignas(16) GroupStatistics
 {
@@ -128,7 +133,7 @@ struct Hit
     float TexCoordX, TexCoordY;
     unsigned HasTexCoord, PrimitiveIndex;
 };
-static_assert(sizeof(FrameConstants) == 272 && offsetof(FrameConstants, InstanceRecords) == 224);
+static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224);
 static_assert(sizeof(PackedTriangle) == 192 && sizeof(PackedAccelerationNode) == 48 &&
               sizeof(GroupStatistics) == 32);
 __device__ Vec3 V(float3 p)
@@ -187,6 +192,8 @@ __device__ float Random01(unsigned seed)
 }
 #include "Sequence.cu"
 #include "Importance.cu"
+#include "SurfaceTextures.cu"
+#include "EmitterTextures.cu"
 #include "Triangle.cu"
 #include "Sphere.cu"
 #include "Bvh.cu"
@@ -263,27 +270,20 @@ __device__ bool Intersect(const World& world, Ray ray, Hit& hit, unsigned long l
     return IntersectScene(world.Nodes, world.References, world.Triangles, world.Spheres, world.Frame, ray,
                           any, hit, tests);
 }
-__device__ float Decode(unsigned value)
-{
-    constexpr float ByteRange = 255, Threshold = .04045f, LinearSlope = 12.92f;
-    constexpr float Offset = .055f, ScaleFactor = 1.055f, Exponent = 2.4f;
-    const float encoded = value / ByteRange;
-    return encoded <= Threshold ? encoded / LinearSlope : powf((encoded + Offset) / ScaleFactor, Exponent);
-}
 __device__ Vec3 Texel(const World& world, const PackedTexture& texture, int x, int y)
 {
     x = (x % int(texture.Width) + int(texture.Width)) % int(texture.Width);
     y = (y % int(texture.Height) + int(texture.Height)) % int(texture.Height);
-    const unsigned long long address = texture.OffsetTexels + (unsigned long long)y * texture.Width + x;
-    if (address >= world.Frame.TextureTexelCount)
+    const unsigned long long address = texture.OffsetTexels + (static_cast<unsigned long long>(y) * texture.Width + x) *
+        ArvoCudaTexture::WordStride(texture.Format);
+    if (address >= world.Frame.TextureTexelCount ||
+        ArvoCudaTexture::WordStride(texture.Format) > world.Frame.TextureTexelCount - address)
     {
         atomicOr(world.Errors, G::BoundsError);
         return {};
     }
-    constexpr unsigned ByteMask = 0xffu, GreenShift = 8, BlueShift = 16;
-    const unsigned rgba = world.Texels[address];
-    return {Decode(rgba & ByteMask), Decode((rgba >> GreenShift) & ByteMask),
-            Decode((rgba >> BlueShift) & ByteMask)};
+    const float3 linear = ArvoCudaTexture::ReadReflectance(world.Texels, unsigned(address), texture.Format);
+    return {linear.x, linear.y, linear.z};
 }
 __device__ double3 Rho(const World& world, const G::Surfel& point)
 {
@@ -292,7 +292,7 @@ __device__ double3 Rho(const World& world, const G::Surfel& point)
         atomicOr(world.Errors, G::BoundsError);
         return {};
     }
-    const auto& material = world.Materials[point.Material];
+    const PackedMaterial& material = world.Materials[point.Material];
     if (material.SampledEmitter)
         return {};
     if (material.Model == DielectricMaterial && material.Optical.W > 0)
@@ -307,7 +307,7 @@ __device__ double3 Rho(const World& world, const G::Surfel& point)
     Vec3 texture{1, 1, 1};
     if (point.HasTexCoord && material.DiffuseTextureIndex < world.Frame.TextureCount)
     {
-        const auto& descriptor = world.Textures[material.DiffuseTextureIndex];
+        const PackedTexture& descriptor = world.Textures[material.DiffuseTextureIndex];
         if (descriptor.Width && descriptor.Height)
         {
             const float u = point.TexCoord[0] - floorf(point.TexCoord[0]);
@@ -348,7 +348,7 @@ __device__ RectHit Rectangle(const World& world, Ray ray, double maximum, unsign
     RectHit hit;
     for (unsigned source = 0; source < world.Control.Sources; ++source)
     {
-        const auto& emitter = world.Sources[source];
+        const ArvoCudaEndpoint::PackedEmitter& emitter = world.Sources[source];
         if (emitter.Kind != E::Rectangle)
             continue;
         ++tests;
@@ -394,7 +394,7 @@ __device__ DiskHit Disks(const World& world, const G::Surfel* points, const G::N
             atomicOr(world.Errors, G::BoundsError);
             return {};
         }
-        const auto& node = nodes[slot];
+        const Arvo::RayTracing::CudaPointGi::Node& node = nodes[slot];
         double near = ray.MinimumDistance, far = fmin(hit.Distance, double(ray.MaximumDistance));
         bool overlaps = true;
         for (unsigned axis = 0; axis < Channels; ++axis)
@@ -441,7 +441,7 @@ __device__ DiskHit Disks(const World& world, const G::Surfel* points, const G::N
             if (identity == ignored)
                 continue;
             ++tests;
-            const auto& point = points[identity];
+            const Arvo::RayTracing::CudaPointGi::Surfel& point = points[identity];
             double denominator = Inner(Wide(point.GeometryNormal), Wide(ray.Direction));
             if (denominator == 0)
                 continue;
@@ -469,13 +469,13 @@ __device__ double3 Direct(const World& world, const G::Surfel& point, bool front
 {
     if (!world.Control.Sources)
         return {};
-    const auto selected = ArvoCudaSelection::Select(world.Control.Sources, Sample2D(sample, SourceDomain).x);
+    const ArvoCudaSelection::Selection selected = ArvoCudaSelection::Select(world.Sources, world.Control.Sources, Sample2D(sample, SourceDomain).x);
     if (!(selected.Probability > 0))
     {
         atomicOr(world.Errors, G::ConfigurationError);
         return {};
     }
-    const auto& emitter = world.Sources[selected.Index];
+    const ArvoCudaEndpoint::PackedEmitter& emitter = world.Sources[selected.Index];
     Vec3 n = Multiply(point.ShadingNormal, front ? 1.f : -1.f),
          ng = Multiply(point.GeometryNormal, front ? 1.f : -1.f);
     float2 uv = Sample2D(sample, PositionDomain);
@@ -487,14 +487,24 @@ __device__ double3 Direct(const World& world, const G::Surfel& point, bool front
         wi = Normalize(V(emitter.Direction));
     else if (emitter.Kind == E::Environment)
     {
-        wi = SampleDiffuseDirection(n, uv, world.Frame.TransportFlags);
-        double pdf = DiffusePdf(Dot(n, wi), world.Frame.TransportFlags);
+        const ArvoCudaEnvironment::View environment = ArvoCudaEnvironment::Read(world.Frame);
+        float pdf = 0;
+        if (ArvoCudaEnvironment::Has(environment))
+        {
+            wi = V(ArvoCudaEnvironment::Sample(environment, uv, pdf));
+        }
+        else
+        {
+            wi = SampleDiffuseDirection(n, uv, world.Frame.TransportFlags);
+            pdf = DiffusePdf(Dot(n, wi), world.Frame.TransportFlags);
+        }
         if (!(pdf > 0))
+        {
             return {};
+        }
         weight /= pdf;
-        double fraction = fmin(1., fmax(0., (double(wi.Y) + 1) / 2));
-        value = Plus(Scale(Wide(V(emitter.BackgroundBottom)), 1 - fraction),
-                     Scale(Wide(V(emitter.BackgroundTop)), fraction));
+        value = Wide(V(ArvoCudaEnvironment::Evaluate(environment, emitter.BackgroundBottom,
+            emitter.BackgroundTop, make_float3(wi.X, wi.Y, wi.Z))));
     }
     else
     {
@@ -512,7 +522,7 @@ __device__ double3 Direct(const World& world, const G::Surfel& point, bool front
                                             {},
                                             {},
                                             make_float2(emitter.Width, emitter.Height)};
-            auto location = ArvoCudaEmission::Emit(source, {}, uv, make_float2(.5f, .5f));
+            ArvoCudaEmission::Sample location = ArvoCudaEmission::Emit(source, {}, uv, make_float2(.5f, .5f));
             endpoint = V(location.Origin);
             sourceNormal = V(location.Normal);
             value = Wide(V(location.Value));
@@ -529,10 +539,12 @@ __device__ double3 Direct(const World& world, const G::Surfel& point, bool front
                                                    emitter.AxisY,
                                                    emitter.AxisZ,
                                                    emitter.Strength};
-            auto location = ArvoCudaSurfaceEmission::Emit(source, uv, make_float2(.5f, .5f));
+            ArvoCudaSurfaceEmission::Sample location = ArvoCudaSurfaceEmission::Emit(source, uv, make_float2(.5f, .5f));
             endpoint = V(location.Origin);
             sourceNormal = V(location.Normal);
-            value = Wide(V(location.Value));
+            const EmitterTextureCoverage appearance{world.Frame};
+            value = Scale(Product(Wide(V(location.Value)), Wide(V(appearance.Modulation(emitter, uv)))),
+                          appearance(emitter, uv));
             positionPdf = location.PositionPdf;
             valid = location.Flags;
         }
@@ -590,7 +602,7 @@ __device__ double3 Gather(const World& world, const G::Surfel* points, const G::
         return {};
     Ray ray{Add(receiver.Position, Multiply(ng, RayEpsilon)), wi, RayEpsilon, MaximumRayDistance};
     ++statistics.ReflectionRays;
-    auto hit = Disks(world, points, nodes, order, ray, identity, statistics.PrimitiveTests);
+    DiskHit hit = Disks(world, points, nodes, order, ray, identity, statistics.PrimitiveTests);
     if (hit.Surfel == G::Invalid ||
         Rectangle(world, ray, hit.Distance, statistics.PrimitiveTests).Source != G::Invalid)
         return {};
@@ -618,7 +630,7 @@ __device__ SubsurfaceExit WalkSubsurface(const World& world, Ray ray, Hit entry,
     const bool importance = (world.Frame.TransportFlags & ImportanceBit) != 0;
     if (!cameraInside)
     {
-        const PhysicalSurface surface = MakePhysicalSurface(material, entry,
+        const PhysicalSurface surface = MakePhysicalSurface(world.Frame, material, entry,
             Multiply(ray.Direction, -1), entry.Color);
         const PhysicalSample launch = SamplePhysical(surface, Sample2D(random, InterfaceDomain),
             Sample2D(random, BranchDomain).x, importance);
@@ -636,7 +648,7 @@ __device__ SubsurfaceExit WalkSubsurface(const World& world, Ray ray, Hit entry,
             boundary.MaterialIndex != entry.MaterialIndex)
             return result;
         const unsigned dimension = (bounce + 1) * BounceScramble;
-        const auto flight = SubsurfaceFreeFlight(material.Optical.W,
+        const SubsurfaceFlight flight = SubsurfaceFreeFlight(material.Optical.W,
             make_float3(material.AlbedoReflectivity.X * material.ConductorExtinction.W,
                         material.AlbedoReflectivity.Y * material.ConductorExtinction.W,
                         material.AlbedoReflectivity.Z * material.ConductorExtinction.W),
@@ -647,22 +659,24 @@ __device__ SubsurfaceExit WalkSubsurface(const World& world, Ray ray, Hit entry,
             return result;
         if (flight.Scattered)
         {
-            const auto phase = SubsurfaceSampleDirection(
+            const SubsurfaceDirection phase = SubsurfaceSampleDirection(
                 make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z), material.ConductorIndex.W,
                 Sample2D(random, dimension ^ PhaseDomain), importance);
-            if (!(phase.Pdf > 0)) return result;
+            if (!(phase.Pdf > 0))
+                return result;
             throughput = Scale(throughput, phase.Weight);
             ray = {Add(ray.Origin, Multiply(ray.Direction, flight.Distance)), V(phase.Direction),
                    RayEpsilon, MaximumRayDistance};
             continue;
         }
         const Vec3 boundaryPosition = Add(ray.Origin, Multiply(ray.Direction, boundary.Distance));
-        const PhysicalSurface surface = MakePhysicalSurface(material, boundary,
+        const PhysicalSurface surface = MakePhysicalSurface(world.Frame, material, boundary,
             Multiply(ray.Direction, -1), boundary.Color);
         const PhysicalSample event = SamplePhysical(surface,
             Sample2D(random, dimension ^ InterfaceDomain),
             Sample2D(random, dimension ^ BranchDomain).x, importance);
-        if (!event.Event || !(event.Pdf > 0)) return result;
+        if (!event.Event || !(event.Pdf > 0))
+            return result;
         throughput = Product(throughput, Wide(event.Weight));
         if (!Valid(throughput) || !(throughput.x > 0 || throughput.y > 0 || throughput.z > 0))
             return result;
@@ -710,9 +724,10 @@ __device__ double3 BakeSubsurface(const World& world, const G::Surfel* points,
                                    SampleContext random, GroupStatistics& statistics)
 {
     Ray launch{point.Position, Multiply(point.GeometryNormal, -1), RayEpsilon, MaximumRayDistance};
-    const auto exit = WalkSubsurface(world, launch, SurfelHit(point), point.Position,
+    const SubsurfaceExit exit = WalkSubsurface(world, launch, SurfelHit(point), point.Position,
                                      false, random, statistics);
-    if (!exit.Reached) return {};
+    if (!exit.Reached)
+        return {};
     const double3 incident = world.Control.Order
         ? Gather(world, points, nodes, order, previous, exit.Receiver, G::Invalid, true,
                  random, statistics)
@@ -733,7 +748,7 @@ __device__ void StoreRadiance(double* target, double3 value, unsigned* errors)
 __device__ bool ControlsValid(const World& world)
 {
     constexpr unsigned MaximumBakeSamples = 65536, MaximumSurfels = 1048576, PointGiAlgorithm = 8;
-    const auto& control = world.Control;
+    const Arvo::RayTracing::CudaPointGi::Controls& control = world.Control;
     if (world.Frame.Integrator != PointGiAlgorithm ||
         world.Frame.MaxReflectionBounces > G::MaximumReflections || world.Frame.AdaptiveEnabled ||
         world.Frame.ShadowStrength != 1 || (world.Frame.TransportFlags & ~ImportanceBit) != NeeBit ||
@@ -775,7 +790,7 @@ extern "C" __global__ void PointGiBakeKernel(
         atomicOr(errors, G::BoundsError);
         return;
     }
-    const auto& point = surfels[identity];
+    const Arvo::RayTracing::CudaPointGi::Surfel& point = surfels[identity];
     double3 rho = Rho(world, point);
     const bool subsurface = point.Material < frame->MaterialCount &&
         materials[point.Material].Model == DielectricMaterial &&
@@ -786,12 +801,13 @@ extern "C" __global__ void PointGiBakeKernel(
         for (unsigned side = 0; side < 2; ++side)
         {
             const bool front = side == 0;
-            if (subsurface && !front) continue;
+            if (subsurface && !front)
+                continue;
             double3 irradiance{};
             for (unsigned sample = controls->SampleBegin;
                  sample < controls->SampleBegin + controls->SampleCount; ++sample)
             {
-                auto random = BakeSample(world, identity, front, sample, count);
+                SampleContext random = BakeSample(world, identity, front, sample, count);
                 double3 value = subsurface
                     ? BakeSubsurface(world, surfels, hierarchy, order, previous, point, random, work)
                     : controls->Order ? Gather(world, surfels, hierarchy, order, previous, point,
@@ -859,7 +875,7 @@ extern "C" __global__ void PointGiCameraKernel(
     for (unsigned sample = controls->SampleBegin; sample < controls->SampleBegin + controls->SampleCount;
          ++sample)
     {
-        auto random =
+        SampleContext random =
             MakeSampleContext(x, y, frame->FullWidth, sample, frame->TotalSamples, frame->SamplingSequence, frame->SamplingSeed);
         float2 jitter = frame->TotalSamples > 1 || frame->SamplingSequence != IndependentSequence || frame->SamplingSeed != 0
                             ? Sample2D(random, 0)
@@ -886,15 +902,16 @@ extern "C" __global__ void PointGiCameraKernel(
         double3 value{};
         if (rectangle.Source != G::Invalid)
         {
-            const auto& emitter = sources[rectangle.Source];
+            const ArvoCudaEndpoint::PackedEmitter& emitter = sources[rectangle.Source];
             if (rectangle.Front)
                 value = Scale(Wide(V(emitter.Strength)), 1 / (double(emitter.Width) * emitter.Height));
         }
         else if (!found)
         {
-            double latitude = fmin(1., fmax(0., (double(ray.Direction.Y) + 1) / 2));
-            value = Plus(Scale(Wide(frame->BackgroundBottom), 1 - latitude),
-                         Scale(Wide(frame->BackgroundTop), latitude));
+            value = Wide(V(ArvoCudaEnvironment::Evaluate(ArvoCudaEnvironment::Read(*frame),
+                make_float3(frame->BackgroundBottom.X, frame->BackgroundBottom.Y, frame->BackgroundBottom.Z),
+                make_float3(frame->BackgroundTop.X, frame->BackgroundTop.Y, frame->BackgroundTop.Z),
+                make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z))));
         }
         else
         {
@@ -903,7 +920,8 @@ extern "C" __global__ void PointGiCameraKernel(
                 atomicOr(errors, G::BoundsError);
                 return;
             }
-            value = Wide(ToVec3(materials[hit.MaterialIndex].Emission));
+            value = Wide(SurfaceEmissionValue(world.Frame, materials[hit.MaterialIndex],
+                make_float2(hit.TexCoordX, hit.TexCoordY), hit.HasTexCoord));
             G::Surfel point{};
             point.Position = Add(ray.Origin, Multiply(ray.Direction, hit.Distance));
             point.GeometryNormal = Multiply(hit.GeometricNormal, hit.FrontFace ? 1.f : -1.f);
@@ -918,10 +936,10 @@ extern "C" __global__ void PointGiCameraKernel(
             point.HasTexCoord = hit.HasTexCoord;
             point.TexCoord[0] = hit.TexCoordX;
             point.TexCoord[1] = hit.TexCoordY;
-            const auto& material = materials[hit.MaterialIndex];
+            const PackedMaterial& material = materials[hit.MaterialIndex];
             if (material.Model == DielectricMaterial && material.Optical.W > 0)
             {
-                const auto exit = WalkSubsurface(world, ray, hit, point.Position,
+                const SubsurfaceExit exit = WalkSubsurface(world, ray, hit, point.Position,
                                                  !hit.FrontFace, random, work);
                 if (exit.Reached)
                 {

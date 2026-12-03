@@ -8,6 +8,10 @@ namespace Arvo::RayTracing::Cpu
 {
 namespace
 {
+std::uint8_t EncodeDisplay(float value, float scale, bool gamma)
+{
+    return gamma ? Maths::LinearToSRGB8(value * scale) : Maths::LinearToUNorm8(value * scale);
+}
 // Geometry-validated temporal reconstruction, independently authored for CPU.
 // Reproject bilinear taps, reject incompatible visibility, clip accepted history
 // to compatible current neighbors, then blend with bounded frame age. This is
@@ -50,7 +54,7 @@ bool Project(const GeometryGuide& guide, const TemporalData::Controls& c, Float3
     if (!(depth > 0) || !std::isfinite(depth))
         return false;
     const double halfY = std::tan(double(c.FieldOfView) * Pi / (2 * HalfTurn));
-    const double halfX = halfY * c.Width / c.Height;
+    const double halfX = halfY * c.Width / c.Height * c.PixelAspectRatio;
     x = (double(Dot(relative, right)) / depth / halfX + 1) * c.Width / 2 - PixelCenter;
     y = (1 - double(Dot(relative, up)) / depth / halfY) * c.Height / 2 - PixelCenter;
     return std::isfinite(x) && std::isfinite(y) && x > -1 && x < c.Width && y > -1 && y < c.Height;
@@ -88,7 +92,7 @@ bool TemporalDenoise(const TemporalData::Controls& c, const std::vector<Temporal
                 return false;
             }
             const size_t index = size_t(y) * c.Width + x;
-            const auto& guide = geometry[index];
+            const Arvo::RayTracing::GeometryGuide& guide = geometry[index];
             const Color center = Wide(current[index].Radiance);
             Color color = center;
             uint32_t age = 1;
@@ -111,7 +115,7 @@ bool TemporalDenoise(const TemporalData::Controls& c, const std::vector<Temporal
                         const size_t tap = size_t(sy) * c.Width + sx;
                         if (!Compatible(guide, oldGeometry[tap], depth, c))
                             continue;
-                        const auto value = Wide(previous[tap].Radiance);
+                        const Arvo::RayTracing::Cpu::Color value = Wide(previous[tap].Radiance);
                         for (size_t channel = 0; channel < history.size(); ++channel)
                             history[channel] += weight * value[channel];
                         accepted += weight;
@@ -129,7 +133,7 @@ bool TemporalDenoise(const TemporalData::Controls& c, const std::vector<Temporal
                             const size_t tap = size_t(sy) * c.Width + sx;
                             if (!Compatible(guide, geometry[tap], guide.CameraDepth, c))
                                 continue;
-                            const auto value = Wide(current[tap].Radiance);
+                            const Arvo::RayTracing::Cpu::Color value = Wide(current[tap].Radiance);
                             for (size_t channel = 0; channel < low.size(); ++channel)
                             {
                                 low[channel] = std::min(low[channel], value[channel]);
@@ -156,13 +160,10 @@ bool TemporalDenoise(const TemporalData::Controls& c, const std::vector<Temporal
             }
             pixels[index] = {value, age};
             const float scale = Maths::DisplayLinearScale(value.X, value.Y, value.Z);
-            const auto encode = [&](float v) {
-                return c.GammaCorrection ? Maths::LinearToSRGB8(v * scale) : Maths::LinearToUNorm8(v * scale);
-            };
-            auto* rgba = encoded.GetPixelsRGBA8().data() + index * Channels;
-            rgba[0] = encode(value.X);
-            rgba[1] = encode(value.Y);
-            rgba[2] = encode(value.Z);
+            unsigned char* rgba = encoded.GetPixelsRGBA8().data() + index * Channels;
+            rgba[0] = EncodeDisplay(value.X, scale, c.GammaCorrection);
+            rgba[1] = EncodeDisplay(value.Y, scale, c.GammaCorrection);
+            rgba[2] = EncodeDisplay(value.Z, scale, c.GammaCorrection);
             rgba[3] = Opaque;
         }
     result = std::move(pixels);

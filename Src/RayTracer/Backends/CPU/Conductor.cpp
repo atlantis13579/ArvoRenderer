@@ -32,7 +32,7 @@ BsdfSample SampleConductor(Float3 view, Float2 alpha, float eta, float absorptio
     const Float3 light = normal * (2 * Dot(view, normal)) - view;
     if (light.Z <= 0)
         return {}; // The null mass is part of the sampler; never retry.
-    const auto evaluation = EvaluateConductor(view, light, alpha, eta, absorption);
+    const Arvo::RayTracing::Cpu::BsdfEvaluation evaluation = EvaluateConductor(view, light, alpha, eta, absorption);
     return {light,
             evaluation.Value,
             evaluation.Pdf,

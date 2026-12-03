@@ -34,14 +34,14 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
         const Float3 scattering = medium.Enabled ? medium.Scattering : Float3();
         candidate.Sources.push_back({absorption, S::Role::Nonnegative});
         candidate.Sources.push_back({scattering, S::Role::Nonnegative});
-        auto& refs = candidate.References;
+        std::vector<uint32_t>& refs = candidate.References;
         refs.resize(S::HeaderWords);
         refs[S::BackgroundTop] = collected.BackgroundTop;
         refs[S::BackgroundBottom] = collected.BackgroundBottom;
         refs[S::Absorption] = candidate.SceneSourceCount;
         refs[S::Scattering] = candidate.SceneSourceCount + 1;
         refs[S::MaterialTable] = uint32_t(refs.size());
-        for (const auto& material : collected.Materials)
+        for (const Arvo::RayTracing::SpectralSceneData::Material& material : collected.Materials)
         {
             refs.push_back(material.Albedo);
             refs.push_back(material.Ambient);
@@ -49,32 +49,33 @@ RenderStatus BuildGpuInputs(const Scene& scene, const MediumOptions& medium,
             refs.push_back(material.Emission);
             refs.push_back(material.ConductorIndex);
             refs.push_back(material.ConductorExtinction);
+            refs.push_back(material.InteriorAbsorption);
         }
         refs[S::LightTable] = uint32_t(refs.size());
-        for (auto color : collected.DirectionalLights)
+        for (unsigned int color : collected.DirectionalLights)
             refs.push_back(color);
-        for (auto color : collected.PointLights)
+        for (unsigned int color : collected.PointLights)
             refs.push_back(color);
-        for (auto color : collected.RectAreaLights)
+        for (unsigned int color : collected.RectAreaLights)
             refs.push_back(color);
         refs[S::TextureTable] = uint32_t(refs.size());
-        for (const auto& texture : collected.Textures)
-            refs.insert(refs.end(), {texture.FirstTexel, texture.Width, texture.Height, 0});
+        for (const Arvo::RayTracing::SpectralSceneData::Texture& texture : collected.Textures)
+            refs.insert(refs.end(), {texture.FirstTexel, texture.Width, texture.Height, texture.Reserved});
         refs[S::TexelTable] = uint32_t(refs.size());
         refs.insert(refs.end(), collected.Texels.begin(), collected.Texels.end());
         size_t triangleIndex = 0;
-        for (const auto& triangle : collected.Triangles)
+        for (const Arvo::RayTracing::SpectralSceneData::Triangle& triangle : collected.Triangles)
         {
             if (triangleIndex++ % CancellationBlock == 0 && cancel && cancel())
             {
                 error = "CUDA spectral references cancelled.";
                 return RenderStatus::Cancelled;
             }
-            const auto a = candidate.Sources[triangle.Color[0]].Color;
-            const auto b = candidate.Sources[triangle.Color[1]].Color;
-            const auto c = candidate.Sources[triangle.Color[2]].Color;
+            const Arvo::RayTracing::Float3 a = candidate.Sources[triangle.Color[0]].Color;
+            const Arvo::RayTracing::Float3 b = candidate.Sources[triangle.Color[1]].Color;
+            const Arvo::RayTracing::Float3 c = candidate.Sources[triangle.Color[2]].Color;
             const std::array<float, 9> tuple{a.X, a.Y, a.Z, b.X, b.Y, b.Z, c.X, c.Y, c.Z};
-            const auto inserted = candidate.TriangleReferences.emplace(tuple, uint32_t(refs.size()));
+            const std::pair<std::map<std::array<float, 9>, uint32_t>::iterator, bool> inserted = candidate.TriangleReferences.emplace(tuple, uint32_t(refs.size()));
             if (!inserted.second)
                 continue;
             for (uint32_t entry : triangle.Color)

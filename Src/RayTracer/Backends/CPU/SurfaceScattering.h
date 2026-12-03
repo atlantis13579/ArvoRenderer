@@ -24,7 +24,7 @@ class SurfaceBsdf
   public:
     // Hit normals face view. Reverse queries flip the shading normal and medium
     // side on transmission; PDFs remain solid-angle densities or delta masses.
-    SurfaceBsdf(const Material& material, const SurfaceHit& hit, Float3 view, Float3 surface,
+    SurfaceBsdf(const Scene& scene, const Material& material, const SurfaceHit& hit, Float3 view, Float3 surface,
                 TransportMode mode = TransportMode::Radiance);
     bool IsDelta() const;
     SurfaceEvaluation Evaluate(Float3 light, bool importance) const;
@@ -33,6 +33,7 @@ class SurfaceBsdf
     float Cosine(Float3 direction) const;
     Float3 Offset(Float3 position, Float3 direction) const;
     float ConnectionMeanFreePath(Float3 direction, float currentInterior) const;
+    Float3 ConnectionAbsorption(Float3 direction, Float3 currentInterior) const;
 
   private:
     Float3 ToLocal(Float3 direction) const;
@@ -41,7 +42,7 @@ class SurfaceBsdf
     float AdjointCorrection(Float3 light) const;
     const Material& Material_;
     Float3 Normal_, GeometricNormal_, Tangent_, Bitangent_, View_, Reflectance_;
-    float IncidentIndex_, TransmittedIndex_;
+    float IncidentIndex_, TransmittedIndex_, MicrofacetSlope_;
     float ViewGeometryCosine_;
     TransportMode Mode_;
     bool FrontFace_;
@@ -51,5 +52,6 @@ Float3 PhysicalDirectLighting(const Scene& scene, const SceneAccelerator& accele
                               const SurfaceBsdf& bsdf, const RenderSettings& settings,
                               AtomicStatistics& statistics, const CancellationProbe& cancellation,
                               const SampleContext& samples, uint32_t bounce,
-                              const SpectralPath* spectral = nullptr, float interiorMeanFreePath = 0);
+                              const SpectralPath* spectral = nullptr, float interiorMeanFreePath = 0,
+                              Float3 interiorAbsorption = Float3());
 } // namespace Arvo::RayTracing::Cpu

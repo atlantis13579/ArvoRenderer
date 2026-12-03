@@ -39,7 +39,7 @@ struct PackedTextureDescriptor
     uint OffsetTexels;
     uint Width;
     uint Height;
-    uint Padding;
+    uint Format;
 };
 
 struct PackedLight
@@ -141,12 +141,6 @@ float Random01(uint seed)
 #include "Adaptive.hlsl"
 #include "ThinLens.hlsl"
 
-float SRGBToLinear(float value)
-{
-    return value <= 0.04045f
-        ? value / 12.92f
-        : pow((value + 0.055f) / 1.055f, 2.4f);
-}
 
 int WrapTextureCoordinate(int value, uint size)
 {
@@ -157,14 +151,10 @@ int WrapTextureCoordinate(int value, uint size)
 
 float3 LoadDiffuseTexel(PackedTextureDescriptor descriptor, int x, int y)
 {
-    const uint offset = descriptor.OffsetTexels
-        + uint(WrapTextureCoordinate(y, descriptor.Height)) * descriptor.Width
-        + uint(WrapTextureCoordinate(x, descriptor.Width));
-    const uint packed = TextureTexels[offset];
-    return float3(
-        SRGBToLinear(float(packed & 0xffu) / 255.0f),
-        SRGBToLinear(float((packed >> 8u) & 0xffu) / 255.0f),
-        SRGBToLinear(float((packed >> 16u) & 0xffu) / 255.0f));
+    const uint offset = descriptor.OffsetTexels +
+        (uint(WrapTextureCoordinate(y, descriptor.Height)) * descriptor.Width
+        + uint(WrapTextureCoordinate(x, descriptor.Width))) * TextureWordStride(descriptor.Format);
+    return TextureReadReflectance(TextureTexels, offset, descriptor.Format);
 }
 
 float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
@@ -184,7 +174,7 @@ float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
     }
     const uint pixelCount = descriptor.Width * descriptor.Height;
     if (descriptor.OffsetTexels > TextureTexelCount
-        || pixelCount > TextureTexelCount - descriptor.OffsetTexels)
+        || pixelCount > (TextureTexelCount - descriptor.OffsetTexels) / TextureWordStride(descriptor.Format))
     {
         return 1.0f.xxx;
     }
@@ -209,7 +199,8 @@ void IncrementCounter(inout uint2 counter)
 {
     const uint previousLow = counter.x;
     counter.x += 1u;
-    if (counter.x < previousLow) counter.y += 1u;
+    if (counter.x < previousLow)
+        counter.y += 1u;
 }
 
 uint2 AddCounter(uint2 left, uint2 right)
@@ -238,6 +229,7 @@ void AtomicAddCounter(uint byteOffset, uint2 value)
 #include "Conductor.hlsl"
 #include "Dielectric.hlsl"
 #include "SurfaceScattering.hlsl"
+#include "EnvironmentLighting.hlsl"
 
 static const uint SpecularBranchCount = 2;
 struct WhittedBranch
@@ -246,6 +238,7 @@ struct WhittedBranch
     float3 Weight;
     uint Depth;
     uint IncludeRegisteredEmission;
+    uint InteriorMaterial;
 };
 struct WhittedEvents
 {
@@ -258,17 +251,20 @@ struct WhittedEvents
 WhittedEvents WhittedDeltaEvents(SurfaceBsdf surface)
 {
     WhittedEvents events = (WhittedEvents)0;
-    if (!SurfaceDelta(surface)) return events;
+    if (!SurfaceDelta(surface))
+        return events;
     const float lastCdfVariate = asfloat(asuint(1.0f) - 1u);
     events.Values[0] = SampleSurface(surface, 0.0f.xx, 0);
     events.Values[1] = SampleSurface(surface, 0.0f.xx, lastCdfVariate);
-    if (events.Values[0].Event == events.Values[1].Event) events.Values[1] = (SurfaceSample)0;
+    if (events.Values[0].Event == events.Values[1].Event)
+        events.Values[1] = (SurfaceSample)0;
     return events;
 }
 float WhittedVisibility(SurfaceBsdf surface, float3 position, float3 direction,
     float3 endpoint, bool finiteLight, bool shadows, inout uint2 shadowRays, inout uint2 primitiveTests)
 {
-    if (!shadows || ShadowStrength <= 0) return 1;
+    if (!shadows || ShadowStrength <= 0)
+        return 1;
     RayData segment;
     segment.Origin = SurfaceOffset(surface, position, direction);
     segment.Direction = direction;
@@ -279,7 +275,8 @@ float WhittedVisibility(SurfaceBsdf surface, float3 position, float3 direction,
         const float3 toEndpoint = endpoint - segment.Origin;
         const float distance = length(toEndpoint);
         segment.MaximumDistance = distance - RayEpsilon;
-        if (segment.MaximumDistance <= segment.MinimumDistance) return 1;
+        if (segment.MaximumDistance <= segment.MinimumDistance)
+            return 1;
         segment.Direction = toEndpoint / distance;
     }
     HitData blocker = (HitData)0;
@@ -288,45 +285,60 @@ float WhittedVisibility(SurfaceBsdf surface, float3 position, float3 direction,
     IncrementCounter(shadowRays);
     return IntersectScene(segment, true, blocker, primitiveTests) ? 1 - saturate(ShadowStrength) : 1;
 }
+float3 WhittedBeam(SurfaceBsdf surface, float3 currentAbsorption, float3 direction, float distance)
+{
+    const float3 absorption = any(surface.Material.InteriorAbsorption.xyz > 0) ?
+        (dot(surface.GeometricNormal, direction) < 0 ? surface.Material.InteriorAbsorption.xyz : 0.0f.xxx) :
+        currentAbsorption;
+    return exp(-distance * absorption);
+}
 float3 WhittedDiffuseLight(SurfaceBsdf surface, float3 position, float3 direction, float3 radiance,
     float3 endpoint, bool finiteLight, bool shadows, float weight,
-    inout uint2 shadowRays, inout uint2 primitiveTests)
+    inout uint2 shadowRays, inout uint2 primitiveTests, float3 currentAbsorption)
 {
     const SurfaceEvaluation scattering = EvaluateSurface(surface, direction);
-    if (all(scattering.Value == 0)) return 0.0f.xxx;
+    if (all(scattering.Value == 0))
+        return 0.0f.xxx;
     const float visible = WhittedVisibility(surface, position, direction, endpoint, finiteLight,
                                            shadows, shadowRays, primitiveTests);
+    radiance *= WhittedBeam(surface, currentAbsorption, direction,
+        finiteLight ? length(endpoint - position) : MaximumRayDistance);
     return scattering.Value * radiance * (abs(dot(surface.Normal, direction)) * weight * visible);
 }
 // Whitted's direct term uses fixed area quadrature for diffuse reflectance and
 // exact directional connections for ideal events. This owns registered emission
 // after physical continuation, independently of the stochastic direct estimator.
 float3 WhittedPhysicalLighting(SurfaceBsdf surface, WhittedEvents events, float3 position,
-    inout uint2 shadowRays, inout uint2 primitiveTests)
+    inout uint2 shadowRays, inout uint2 primitiveTests, SampleContext samples, uint depth,
+    float3 currentAbsorption)
 {
     float3 result = 0.0f.xxx;
     [loop]
     for (uint index = 0; index < LightCount; ++index)
     {
         const PackedLight light = Lights[index];
-        if (light.Intensity <= 0) continue;
+        if (light.Intensity <= 0)
+            continue;
         if (light.Type == DirectionalLightType)
         {
             result += WhittedDiffuseLight(surface, position, light.Direction, light.Color * light.Intensity,
-                0.0f.xxx, false, light.CastShadows != 0u, 1, shadowRays, primitiveTests);
+                0.0f.xxx, false, light.CastShadows != 0u, 1, shadowRays, primitiveTests,
+                currentAbsorption);
             continue;
         }
         if (light.Type == PointLightType)
         {
             const float3 offset = light.Position - position;
             const float distanceSquared = dot(offset, offset);
-            if (distanceSquared <= RayEpsilon * RayEpsilon) continue;
+            if (distanceSquared <= RayEpsilon * RayEpsilon)
+                continue;
             result += WhittedDiffuseLight(surface, position, offset / sqrt(distanceSquared),
                 light.Color * (light.Intensity / distanceSquared), light.Position, true,
-                light.CastShadows != 0u, 1, shadowRays, primitiveTests);
+                light.CastShadows != 0u, 1, shadowRays, primitiveTests, currentAbsorption);
             continue;
         }
-        if (light.Type != RectAreaLightType || light.Width <= 0 || light.Height <= 0) continue;
+        if (light.Type != RectAreaLightType || light.Width <= 0 || light.Height <= 0)
+            continue;
         const float area = light.Width * light.Height;
         const float3 emitted = light.Color * (light.Intensity / area);
         const float3 helper = abs(light.Direction.y) < BasisParallelThreshold
@@ -339,18 +351,23 @@ float3 WhittedPhysicalLighting(SurfaceBsdf surface, WhittedEvents events, float3
             for (uint eventIndex = 0; eventIndex < SpecularBranchCount; ++eventIndex)
             {
                 const SurfaceSample event = events.Values[eventIndex];
-                if (event.Event == 0u || event.Pdf <= 0) continue;
+                if (event.Event == 0u || event.Pdf <= 0)
+                    continue;
                 const float facing = -dot(light.Direction, event.Direction);
-                if (facing <= 0) continue;
+                if (facing <= 0)
+                    continue;
                 const float distance = dot(position - light.Position, light.Direction) / facing;
-                if (distance <= RayEpsilon) continue;
+                if (distance <= RayEpsilon)
+                    continue;
                 const float3 endpoint = position + distance * event.Direction;
                 const float3 offset = endpoint - light.Position;
                 if (abs(dot(offset, tangent)) > light.Width * 0.5f ||
-                    abs(dot(offset, bitangent)) > light.Height * 0.5f) continue;
+                    abs(dot(offset, bitangent)) > light.Height * 0.5f)
+                    continue;
                 const float visible = WhittedVisibility(surface, position, event.Direction, endpoint, true,
                     light.CastShadows != 0u, shadowRays, primitiveTests);
-                result += event.Weight * emitted * (event.Pdf * visible);
+                result += event.Weight * emitted * WhittedBeam(surface, currentAbsorption, event.Direction,
+                    distance) * (event.Pdf * visible);
             }
             continue;
         }
@@ -364,13 +381,43 @@ float3 WhittedPhysicalLighting(SurfaceBsdf surface, WhittedEvents events, float3
                 + bitangent * (uv.y * light.Height);
             const float3 offset = endpoint - position;
             const float distanceSquared = dot(offset, offset);
-            if (distanceSquared <= RayEpsilon * RayEpsilon) continue;
+            if (distanceSquared <= RayEpsilon * RayEpsilon)
+                continue;
             const float3 direction = offset / sqrt(distanceSquared);
             const float facing = -dot(light.Direction, direction);
-            if (facing <= 0) continue;
+            if (facing <= 0)
+                continue;
             const float weight = area * facing / (AreaLightSamples * distanceSquared);
             result += WhittedDiffuseLight(surface, position, direction, emitted, endpoint, true,
-                light.CastShadows != 0u, weight, shadowRays, primitiveTests);
+                light.CastShadows != 0u, weight, shadowRays, primitiveTests, currentAbsorption);
+        }
+    }
+    if (HasEnvironmentMap())
+    {
+        if (SurfaceDelta(surface))
+        {
+            for (uint index = 0; index < SpecularBranchCount; ++index)
+            {
+                const SurfaceSample event = events.Values[index];
+                if (event.Event != 0u && event.Pdf > 0)
+                {
+                    result += event.Weight * EnvironmentMapRadiance(event.Direction) *
+                        WhittedBeam(surface, currentAbsorption, event.Direction, MaximumRayDistance) *
+                        (event.Pdf * WhittedVisibility(surface, position, event.Direction, float3(0, 0, 0), false, true, shadowRays, primitiveTests));
+                }
+            }
+        }
+        else
+        {
+            float pdf = 0;
+            const float3 direction = SampleEnvironmentMap(Sample2D(samples,
+                (depth + 1u) * BounceSeedMultiplier ^ 0x454e564cu), pdf);
+            if (pdf > 0)
+            {
+                result += WhittedDiffuseLight(surface, position, direction, EnvironmentMapRadiance(direction),
+                    float3(0, 0, 0), false, true, 1 / pdf, shadowRays, primitiveTests,
+                    currentAbsorption);
+            }
         }
     }
     return result;
@@ -379,7 +426,7 @@ float3 WhittedPhysicalLighting(SurfaceBsdf surface, WhittedEvents events, float3
 float3 Background(float3 direction)
 {
     const float blend = saturate(direction.y * 0.5f + 0.5f);
-    return lerp(BackgroundBottom, BackgroundTop, blend);
+    return EnvironmentRadiance(BackgroundBottom, BackgroundTop, direction);
 }
 
 float3 LinearToSRGB(float3 color)
@@ -540,7 +587,8 @@ void TracePixelsKernel(
         for (uint sampleOffset = 0; sampleOffset < SampleCount; ++sampleOffset)
         {
             const uint sample = SampleBegin + sampleOffset;
-            if (sample >= targetSamples) break;
+            if (sample >= targetSamples)
+                break;
             IncrementCounter(primaryRays);
             const SampleContext samples = AdaptiveSamples(x + TileX, y + TileY, sample, targetSamples, pilot);
             float jitterX = 0.5f;
@@ -558,7 +606,8 @@ void TracePixelsKernel(
             RayData ray;
             ray.Origin = CameraPosition;
             ray.Direction = normalize(CameraForward + CameraRight * screenX + CameraUp * screenY);
-            if (LensRadius > 0) ApplyThinLens(ray, Sample2D(samples, LensSampleDimension));
+            if (LensRadius > 0)
+                ApplyThinLens(ray, Sample2D(samples, LensSampleDimension));
             ray.MinimumDistance = RayEpsilon;
             ray.MaximumDistance = MaximumRayDistance;
             float3 radiance = 0.0f.xxx;
@@ -570,6 +619,7 @@ void TracePixelsKernel(
             root.Ray = ray;
             root.Weight = 1.0f.xxx;
             root.IncludeRegisteredEmission = 1u;
+            root.InteriorMaterial = InvalidPrimitiveIndex;
             pending[0] = root;
             uint pendingCount = 1;
             [loop]
@@ -577,8 +627,9 @@ void TracePixelsKernel(
             {
                 const WhittedBranch branch = pending[--pendingCount];
                 ray = branch.Ray;
-                const float3 throughput = branch.Weight;
+                float3 throughput = branch.Weight;
                 const uint bounce = branch.Depth;
+                uint interiorMaterial = branch.InteriorMaterial;
                 HitData hit = (HitData)0;
                 hit.Distance = ray.MaximumDistance;
                 hit.PrimitiveIndex = InvalidPrimitiveIndex;
@@ -587,13 +638,23 @@ void TracePixelsKernel(
                 hit.MaterialIndex = 0;
                 hit.TexCoord = 0.0f.xx;
                 hit.HasTexCoord = 0u;
-                if (!IntersectScene(ray, false, hit, primitiveTests))
+                const bool found = IntersectScene(ray, false, hit, primitiveTests);
+                if (bounce == 0 && found && hit.FrontFace == 0 &&
+                    any(Materials[hit.MaterialIndex].InteriorAbsorption.xyz > 0))
+                    interiorMaterial = hit.MaterialIndex;
+                const float3 absorption = interiorMaterial == InvalidPrimitiveIndex ? 0.0f.xxx :
+                    Materials[interiorMaterial].InteriorAbsorption.xyz;
+                throughput *= exp(-absorption * (found ? hit.Distance : ray.MaximumDistance));
+                if (!found)
                 {
-                    radiance += throughput * Background(ray.Direction);
+                    if (branch.IncludeRegisteredEmission != 0u || !HasEnvironmentMap())
+                    {
+                        radiance += throughput * Background(ray.Direction);
+                    }
                     continue;
                 }
-                const PackedMaterial material = Materials[
-                    hit.MaterialIndex < MaterialCount ? hit.MaterialIndex : 0];
+                const PackedMaterial material = ApplyEmissionTexture(Materials[
+                    hit.MaterialIndex < MaterialCount ? hit.MaterialIndex : 0], hit.TexCoord, hit.HasTexCoord);
                 const float3 surface = hit.Color * SampleDiffuse(
                         material.DiffuseTextureIndex,
                         hit.TexCoord,
@@ -608,15 +669,18 @@ void TracePixelsKernel(
                     const float3 emission = branch.IncludeRegisteredEmission != 0u || material.SampledEmitter == 0u
                         ? material.Emission.xyz : 0.0f.xxx;
                     radiance += throughput * (emission + WhittedPhysicalLighting(surfaceBsdf, events,
-                        position, shadowRays, primitiveTests));
-                    if (bounce == MaxReflectionBounces) continue;
+                        position, shadowRays, primitiveTests, samples, bounce, absorption));
+                    if (bounce == MaxReflectionBounces)
+                        continue;
                     [unroll]
                     for (uint eventIndex = 0; eventIndex < SpecularBranchCount; ++eventIndex)
                     {
                         const SurfaceSample event = events.Values[eventIndex];
-                        if (event.Event == 0u || event.Pdf <= 0) continue;
+                        if (event.Event == 0u || event.Pdf <= 0)
+                            continue;
                         const float3 weight = throughput * event.Weight * event.Pdf;
-                        if (all(weight == 0)) continue;
+                        if (all(weight == 0))
+                            continue;
                         WhittedBranch continuation;
                         continuation.Ray.Origin = SurfaceOffset(surfaceBsdf, position, event.Direction);
                         continuation.Ray.Direction = event.Direction;
@@ -625,6 +689,10 @@ void TracePixelsKernel(
                         continuation.Weight = weight;
                         continuation.Depth = bounce + 1;
                         continuation.IncludeRegisteredEmission = 0u;
+                        continuation.InteriorMaterial =
+                            (event.Event & ScatteringTransmission) != 0u &&
+                            any(material.InteriorAbsorption.xyz > 0) ?
+                            (hit.FrontFace != 0 ? hit.MaterialIndex : InvalidPrimitiveIndex) : interiorMaterial;
                         pending[pendingCount++] = continuation;
                         IncrementCounter(reflectionRays);
                     }
@@ -743,10 +811,13 @@ void TracePixelsKernel(
                 }
                 if (branch.IncludeRegisteredEmission == 0u && material.SampledEmitter != 0u)
                     direct -= material.Emission.xyz;
+                direct += LegacyEnvironmentLighting(position, hit.Normal, viewDirection, diffuse,
+                    material.Specular.xyz, material.AmbientShininess.w, false, samples, bounce, shadowRays, primitiveTests);
                 const float reflectivity = saturate(material.AlbedoReflectivity.w);
 
                 radiance += throughput * direct * (1.0f - reflectivity);
-                if (reflectivity <= 0.0f || bounce == MaxReflectionBounces) continue;
+                if (reflectivity <= 0.0f || bounce == MaxReflectionBounces)
+                    continue;
                 const float3 reflectedDirection =
                     normalize(reflect(ray.Direction, hit.Normal));
                 const float3 reflectionNormal =
@@ -760,6 +831,7 @@ void TracePixelsKernel(
                 continuation.Weight = throughput * reflectivity;
                 continuation.Depth = bounce + 1;
                 continuation.IncludeRegisteredEmission = 1u;
+                continuation.InteriorMaterial = interiorMaterial;
                 pending[pendingCount++] = continuation;
                 IncrementCounter(reflectionRays);
             }

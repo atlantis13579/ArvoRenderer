@@ -41,7 +41,7 @@ float SampleSpectralTexture(SpectralTextureDescriptor descriptor, float2 uv, flo
             uint tx = column == 0 ? left : right, ty = row == 0 ? top : bottom;
             float weight = (column == 0 ? 1 - (x - fx) : x - fx) * (row == 0 ? 1 - (y - fy) : y - fy);
             uint index = texels[descriptor.FirstTexel + ty * descriptor.Width + tx];
-            sum += weight * EvaluateRgbReflectance(spectra[index], wavelength);
+            sum += weight * EvaluateSceneSpectrum(spectra[index], descriptor.Reserved, wavelength);
         }
     return sum;
 }

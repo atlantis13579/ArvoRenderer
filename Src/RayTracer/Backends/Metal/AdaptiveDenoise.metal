@@ -52,13 +52,15 @@ uint FilteredAllocation(AllocationPilot p, AllocationSettings c)
         const float tolerance = c.AbsoluteError + c.RelativeError * (a / 2 + b / 2);
         const float errorRatio = deviation * sqrt(credit) / tolerance;
         required = errorRatio * errorRatio;
-        if (!isfinite(required)) return c.MaximumSamples;
+        if (!isfinite(required))
+            return c.MaximumSamples;
     }
     uint count = uint(ceil(clamp(required, float(c.MinimumSamples), float(c.MaximumSamples))));
     if (c.Sequence == AllocationSobol || c.Sequence == AllocationBlueNoise)
     {
         uint net = 1;
-        while (net < count) net *= 2;
+        while (net < count)
+            net *= 2;
         count = min(net, c.MaximumSamples);
     }
     return count;

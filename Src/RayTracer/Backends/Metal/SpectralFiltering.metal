@@ -43,10 +43,10 @@ float SampleSpectralTexture(SpectralTextureDescriptor texture, float2 uv, float 
     const uint y1 = y0 + 1 < texture.Height ? y0 + 1 : 0;
     const uint top = texture.FirstTexel + y0 * texture.Width;
     const uint bottom = texture.FirstTexel + y1 * texture.Width;
-    const float a = EvaluateRgbReflectance(coefficients[indices[top + x0]], wavelength);
-    const float b = EvaluateRgbReflectance(coefficients[indices[top + x1]], wavelength);
-    const float c = EvaluateRgbReflectance(coefficients[indices[bottom + x0]], wavelength);
-    const float d = EvaluateRgbReflectance(coefficients[indices[bottom + x1]], wavelength);
+    const float a = EvaluateSceneSpectrum(coefficients[indices[top + x0]], texture.Reserved, wavelength);
+    const float b = EvaluateSceneSpectrum(coefficients[indices[top + x1]], texture.Reserved, wavelength);
+    const float c = EvaluateSceneSpectrum(coefficients[indices[bottom + x0]], texture.Reserved, wavelength);
+    const float d = EvaluateSceneSpectrum(coefficients[indices[bottom + x1]], texture.Reserved, wavelength);
     const float u = x - fx, v = y - fy;
     return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
 }
