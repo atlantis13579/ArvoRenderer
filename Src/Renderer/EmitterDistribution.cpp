@@ -1,3 +1,4 @@
+#include "Renderer/SubsurfaceValidation.h"
 #include "Renderer/EmitterData.h"
 #include <algorithm>
 #include <array>
@@ -76,8 +77,26 @@ double EnvironmentIntegral(const Scene& scene)
 }
 }
 
+const std::vector<PackedEmitter>& PreparedEmissionScene::PhotonRows(std::vector<PackedEmitter>& storage) const
+{
+    if (Enclosing.empty())
+    {
+        return Sources;
+    }
+    storage.reserve(Sources.size() + Enclosing.size());
+    storage = Sources;
+    for (const InteriorLink& link : Enclosing)
+    {
+        PackedEmitter& row = storage.emplace_back();
+        row.MaterialIndex = link.MaterialIndex;
+        row.Instance = link.Next;
+    }
+    return storage;
+}
+
 void PrepareEmitterDistribution(const Scene& scene, PreparedEmissionScene& prepared)
 {
+    prepared.Enclosing.clear();
     const size_t count = prepared.Sources.size();
     if (count == 0)
     {
@@ -96,8 +115,29 @@ void PrepareEmitterDistribution(const Scene& scene, PreparedEmissionScene& prepa
     const double diskArea = Pi * double(prepared.Radius) * prepared.Radius;
     double environmentIntegral = -1;
     std::vector<Vector> textureMeans(scene.Textures.size(), Vector{-1, 0, 0});
-    for (const PackedEmitter& source : prepared.Sources)
+    const bool classify = HasAttenuatingInterior(scene);
+    for (PackedEmitter& source : prepared.Sources)
     {
+        if (classify && (source.Kind == EmitterKind::Point || source.Kind == EmitterKind::Rectangle))
+        {
+            const InteriorStack layers = InitialInterior(scene, source.Origin);
+            source.MaterialIndex = layers.front();
+            source.Instance = InvalidEmitterIndex;
+            for (size_t layer = layers.size(); layer > 1; --layer)
+            {
+                if (layers[layer - 1] == InvalidRayPrimitiveIndex)
+                {
+                    continue;
+                }
+                const size_t index = count + prepared.Enclosing.size();
+                if (index >= InvalidEmitterIndex)
+                {
+                    throw std::overflow_error("Emitter layer table exceeds the addressable range.");
+                }
+                prepared.Enclosing.push_back({layers[layer - 1], source.Instance});
+                source.Instance = uint32_t(index);
+            }
+        }
         double intensity = Luminance(source.Strength);
         if ((source.Kind == EmitterKind::Triangle || source.Kind == EmitterKind::Sphere) &&
             source.MaterialIndex < scene.Materials.size())
@@ -120,10 +160,10 @@ void PrepareEmitterDistribution(const Scene& scene, PreparedEmissionScene& prepa
                             mean[2] += texel.Z;
                         }
                     }
-                    const double count = double(image.Width) * image.Height;
+                    const double texelCount = double(image.Width) * image.Height;
                     for (double& channel : mean)
                     {
-                        channel /= count;
+                        channel /= texelCount;
                     }
                 }
                 // Texture mean estimates allocation, not a change to the surface-area PDF.

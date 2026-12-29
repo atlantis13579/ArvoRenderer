@@ -9,6 +9,7 @@
 // describe correlated passes and cannot justify independent-sample adaptive stops.
 // No path-tracing or BDPT integrator is included or invoked.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -329,14 +330,7 @@ __device__ Vec3 SourceRadiance(const SceneView& scene, const Emitter& source, Ve
 }
 __device__ unsigned SourceIndex(const SceneView& scene, unsigned primitive, bool sky)
 {
-    for (unsigned index = 0; index < scene.Controls.EmitterCount; ++index)
-    {
-        const ArvoCudaEndpoint::PackedEmitter& source = scene.Emitters[index];
-        if (sky ? source.Kind == ArvoCudaEndpoint::Environment
-                : primitive != InvalidPrimitiveIndex && source.Primitive == primitive)
-            return index;
-    }
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(scene.Emitters, scene.Controls.EmitterCount, sky, primitive);
 }
 __device__ bool HitRectangle(const Emitter& source, const Ray& ray, float& nearest)
 {
@@ -367,7 +361,9 @@ __device__ bool Unoccluded(const SceneView& scene, Ray ray, GroupStatistics& sta
                        blocker, statistics.PrimitiveTests))
         return false;
     float nearest = ray.MaximumDistance;
-    for (unsigned index = 0; index < scene.Controls.EmitterCount; ++index)
+    for (unsigned index = EmitterGroupBegin(scene.Emitters, scene.Controls.EmitterCount, ArvoCudaEndpoint::Rectangle),
+         rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Controls.EmitterCount, ArvoCudaEndpoint::Environment);
+         index < rectangleEnd; ++index)
         if (scene.Emitters[index].Kind == ArvoCudaEndpoint::Rectangle)
         {
             ++statistics.PrimitiveTests;
@@ -569,9 +565,12 @@ __device__ Mlt::PathValue EvaluateCameraPath(const SceneView& scene, const Mlt::
                                     false, hit, statistics.PrimitiveTests);
         // The demo may contain a mesh coincident with an analytic rectangle.
         // Select the analytic endpoint once, including its one-sided emission.
-        float endpointDistance = found ? hit.Distance + RayEpsilon : MaximumRayDistance;
+        const bool emitterProxy = found && scene.Materials[hit.MaterialIndex].SampledEmitter != 0;
+        float endpointDistance = found ? hit.Distance + (emitterProxy ? RayEpsilon : 0) : MaximumRayDistance;
         unsigned rectangle = InvalidPrimitiveIndex;
-        for (unsigned index = 0; index < scene.Controls.EmitterCount; ++index)
+        for (unsigned index = EmitterGroupBegin(scene.Emitters, scene.Controls.EmitterCount, ArvoCudaEndpoint::Rectangle),
+             rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Controls.EmitterCount, ArvoCudaEndpoint::Environment);
+             index < rectangleEnd; ++index)
             if (scene.Emitters[index].Kind == ArvoCudaEndpoint::Rectangle)
             {
                 ++statistics.PrimitiveTests;
@@ -755,14 +754,14 @@ __device__ void Splat(const FrameConstants& frame, const Mlt::PathValue& value, 
 }
 } // namespace
 
-extern "C" __global__ void MetropolisBootstrapKernel(
+ARVO_KERNEL void MetropolisBootstrapKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
     const FrameConstants* frame, const Mlt::Controls* controls, Mlt::PathValue* bootstrap,
     GroupStatistics* statistics, unsigned* error)
 {
-    unsigned slot = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned slot = TransportLane();
     if (slot >= controls->Count || controls->Begin + slot >= controls->BootstrapCount)
         return;
     SceneView scene{nodes,  references, triangles, spheres,   materials, textures,
@@ -773,11 +772,11 @@ extern "C" __global__ void MetropolisBootstrapKernel(
     bootstrap[controls->Begin + slot] = EvaluateCameraPath(scene, primary, counted);
     statistics[slot] = counted;
 }
-extern "C" __global__ void MetropolisDistributionKernel(const Mlt::Controls* controls,
+ARVO_KERNEL void MetropolisDistributionKernel(const Mlt::Controls* controls,
                                                         const Mlt::PathValue* bootstrap, double* cdf,
                                                         Mlt::Distribution* distribution, unsigned* error)
 {
-    if (blockIdx.x || threadIdx.x)
+    if (TransportLane() != 0)
         return;
     // One bounded, fixed-order scan avoids scheduling-dependent bootstrap choices.
     double total = 0;
@@ -793,12 +792,12 @@ extern "C" __global__ void MetropolisDistributionKernel(const Mlt::Controls* con
         atomicOr(error, Mlt::NumericalFailure);
     *distribution = {controls->BootstrapCount ? total / controls->BootstrapCount : 0, total};
 }
-extern "C" __global__ void MetropolisInitializeKernel(const Mlt::Controls* controls,
+ARVO_KERNEL void MetropolisInitializeKernel(const Mlt::Controls* controls,
                                                       const Mlt::PathValue* bootstrap, const double* cdf,
                                                       const Mlt::Distribution* distribution,
                                                       Mlt::Chain* chains)
 {
-    unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned index = TransportLane();
     if (index >= controls->ChainCount)
         return;
     Arvo::RayTracing::CudaMlt::Chain& chain = chains[index];
@@ -820,14 +819,14 @@ extern "C" __global__ void MetropolisInitializeKernel(const Mlt::Controls* contr
     IndependentPrimary(chain.Primary, BootstrapSeed(*controls, lower));
     chain.Current = bootstrap[lower];
 }
-extern "C" __global__ void MetropolisMutateKernel(
+ARVO_KERNEL void MetropolisMutateKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
     const FrameConstants* frame, const Mlt::Controls* controls, const Mlt::Distribution* distribution,
     Mlt::Chain* chains, Mlt::PassPixel* film, GroupStatistics* statistics, unsigned* error)
 {
-    unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned index = TransportLane();
     if (index >= controls->ChainCount)
         return;
     GroupStatistics counted{};
@@ -861,10 +860,10 @@ extern "C" __global__ void MetropolisMutateKernel(
         }
     statistics[index] = counted;
 }
-extern "C" __global__ void MetropolisCommitKernel(const FrameConstants* frame, const Mlt::PassPixel* pass,
+ARVO_KERNEL void MetropolisCommitKernel(const FrameConstants* frame, const Mlt::PassPixel* pass,
                                                   Vec4* accumulation, unsigned* counts, unsigned* error)
 {
-    unsigned pixel = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned pixel = TransportLane();
     if (pixel >= frame->Width * frame->Height)
         return;
     const Arvo::RayTracing::CudaMlt::PassPixel value = pass[pixel];
@@ -881,3 +880,7 @@ extern "C" __global__ void MetropolisCommitKernel(const FrameConstants* frame, c
     if (!Finite(ToVec3(moments)) || !isfinite(moments.W))
         atomicOr(error, Mlt::NumericalFailure);
 }
+
+ARVO_RAYGEN(MetropolisBootstrapKernel)
+
+ARVO_RAYGEN(MetropolisMutateKernel)

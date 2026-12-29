@@ -65,14 +65,10 @@ float SurfaceBsdf::ConnectionMeanFreePath(Float3 direction, float currentInterio
         return currentInterior;
     return Dot(GeometricNormal_, direction) < 0 ? Material_.SubsurfaceMeanFreePath : 0;
 }
-Float3 SurfaceBsdf::ConnectionAbsorption(Float3 direction, Float3 currentInterior) const
+Float3 SurfaceBsdf::ConnectionAbsorption(Float3 direction, Float3 exterior) const
 {
-    if (Material_.Model != MaterialModel::Dielectric ||
-        !HasInteriorAbsorption(Material_.InteriorAbsorption))
-    {
-        return currentInterior;
-    }
-    return Dot(GeometricNormal_, direction) < 0 ? Material_.InteriorAbsorption : Float3();
+    return Material_.Model == MaterialModel::Dielectric && Dot(GeometricNormal_, direction) < 0
+        ? Material_.InteriorAbsorption : exterior;
 }
 float SurfaceBsdf::AdjointCorrection(Float3 light) const
 {

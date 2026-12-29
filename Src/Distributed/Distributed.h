@@ -51,7 +51,7 @@ struct RenderConfig
     std::string Token;
     std::string Scene = "cornell";
     std::string ModelPath;
-    std::string Backend = "compute";
+    std::string Backend = "auto";
     std::string EnvironmentPath;
     float EnvironmentIntensity = 1;
     float EnvironmentRotation = 0;
@@ -100,6 +100,7 @@ struct ServerProgress
 {
     std::string Url;
     std::string Backend;
+    std::string GpuCompute, HardwareRt, Traversal;
     std::string Status = "Waiting";
     // From an accepted raw film tile, independent of status-monitor display text.
     std::optional<RayTracing::BackendType> NativeBackend;
@@ -150,7 +151,7 @@ struct WorkerConfig
 {
     std::string BindAddress = "127.0.0.1";
     std::uint16_t Port = 7831;
-    std::string Backend = "compute";
+    std::string Backend = "auto";
     std::string Token;
     std::filesystem::path ContentRoot;
 };

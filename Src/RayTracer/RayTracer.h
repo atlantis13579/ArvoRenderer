@@ -21,6 +21,9 @@ namespace RayTracing
     class ComputeShaderRayTracingRHI;
     class MetalRayTracingRHI;
 
+    // Automatic selection probes the actual driver and retains the selected device.
+    ARVO_RAYTRACER_API std::shared_ptr<IRayTracingRHI> CreateRayTracingRHI();
+
     // Offline factory: CPU, CUDA, Compute Shader, Metal and the shared Renderer DXR implementation.
     ARVO_RAYTRACER_API std::shared_ptr<IRayTracingRHI> CreateRayTracingRHI(
         BackendType type);

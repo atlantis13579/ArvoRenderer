@@ -2,6 +2,7 @@
 #include "Distributed/Http.h"
 #include "Distributed/Protocol.h"
 #include "Distributed/FilmTransfer.h"
+#include "Distributed/TransportBatch.h"
 #include "Distributed/TemporalTransfer.h"
 #include "Distributed/MicropolygonTransfer.h"
 #include "Renderer/MicropolygonPreparation.h"
@@ -48,6 +49,42 @@ RayTracing::BackendType Backend(const std::string& name)
     if (name == "dxr")
         return RayTracing::BackendType::DXR;
     throw std::runtime_error("Unknown offline backend: " + name);
+}
+
+const char* BackendName(RayTracing::BackendType type)
+{
+    using B = RayTracing::BackendType;
+    switch (type)
+    {
+    case B::CPU: return "cpu";
+    case B::CUDA: return "cuda";
+    case B::ComputeShader: return "compute";
+    case B::DXR: return "dxr";
+    case B::Metal: return "metal";
+    }
+    throw std::runtime_error("Unknown offline backend");
+}
+
+const char* TraversalName(RayTracing::TraversalBackend type)
+{
+    using T = RayTracing::TraversalBackend;
+    switch (type)
+    {
+    case T::DXR: return "DXR";
+    case T::OptiX: return "OptiX";
+    case T::Metal: return "Metal RT";
+    case T::Software: return "software";
+    }
+    return "unknown";
+}
+
+std::map<std::string, std::string> Capabilities(const RayTracing::BackendInfo& info, const std::string& traversal)
+{
+    return {{"backend", BackendName(info.Type)},
+            {"gpu_compute", info.IsHardwareAccelerated ? "yes" : "no"},
+            {"hardware_rt", info.HardwareTraversal == RayTracing::TraversalBackend::Software
+                                ? "none" : TraversalName(info.HardwareTraversal)},
+            {"traversal", traversal}};
 }
 
 double CpuSeconds()
@@ -142,7 +179,8 @@ struct WorkerState
     std::mutex StatusMutex;
     std::mutex RenderMutex;
     std::string CurrentJob;
-    std::string ActiveBackend;
+    RayTracing::BackendInfo ActiveBackend;
+    std::string Traversal = "idle";
     std::string Status = "Ready";
     RayTracing::CancellationSource Cancellation;
     std::set<std::string> CancelledJobs;
@@ -165,6 +203,14 @@ struct WorkerState
         std::string Backend, Key;
         RayTracing::MicropolygonResult Prepared;
     } DicedScene;
+    // RenderMutex protects one completed batch, including all progressive
+    // passes. Cache identity excludes only the requested delivery rectangle.
+    struct BatchResult
+    {
+        std::map<std::string, std::string> Key;
+        std::weak_ptr<const RayTracing::Scene> Scene;
+        RayTracing::RenderResult Result;
+    } Batch;
     std::uint32_t CompletedTiles = 0;
     double CpuPercent = -1.0, GpuPercent = -1.0;
     std::atomic<unsigned int> Connections{0};
@@ -181,16 +227,27 @@ void FinishRender(WorkerState& state, bool completed)
 
 std::shared_ptr<RayTracing::IRayTracingRHI> GetBackend(WorkerState& state, const std::string& name)
 {
+    std::shared_ptr<RayTracing::IRayTracingRHI> rhi;
     if (const auto found = state.Backends.find(name); found != state.Backends.end())
-        return found->second;
-    std::shared_ptr<RayTracing::IRayTracingRHI> rhi = RayTracing::CreateRayTracingRHI(Backend(name));
-    if (!rhi || !rhi->GetBackendInfo().IsAvailable)
-        throw std::runtime_error("The requested native backend is unavailable: " + name);
-    state.Backends.emplace(name, rhi);
+    {
+        rhi = found->second;
+    }
+    else
+    {
+        rhi = name == "auto" ? RayTracing::CreateRayTracingRHI() : RayTracing::CreateRayTracingRHI(Backend(name));
+        if (!rhi || !rhi->GetBackendInfo().IsAvailable)
+        {
+            throw std::runtime_error("The requested native backend is unavailable: " + name);
+        }
+        state.Backends.emplace(BackendName(rhi->GetBackendInfo().Type), rhi);
+    }
+    std::lock_guard<std::mutex> lock(state.StatusMutex);
+    state.ActiveBackend = rhi->GetBackendInfo();
+    state.Traversal = state.CurrentJob.empty() ? "idle" : "pending";
     return rhi;
 }
 
-void Render(WorkerState& state, Http::Socket socket, const std::map<std::string, std::string>& fields,
+void Render(WorkerState& state, Http::Socket socket, std::map<std::string, std::string> fields,
             bool planOnly = false)
 {
     if (fields.at("version") != Protocol::Version)
@@ -393,11 +450,12 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
             return;
         }
         state.CurrentJob = jobId;
-        state.ActiveBackend = backend;
         state.Cancellation = RayTracing::CancellationSource{};
         cancellation = state.Cancellation.GetToken();
         state.Status = "Loading " + sceneName;
     }
+    Http::Bytes bytes;
+    std::map<std::string, std::string> metadata;
     try
     {
         if (!state.Scenes.count(sceneKey) ||
@@ -495,7 +553,7 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
                      {"input_triangles", std::to_string(cache.Prepared.InputTriangles)},
                      {"output_triangles", std::to_string(cache.Prepared.OutputTriangles)},
                      {"clamped_components", std::to_string(cache.Prepared.ClampedComponents)}});
-                const Http::Bytes bytes(reply.begin(), reply.end());
+                bytes.assign(reply.begin(), reply.end());
                 Http::Reply(socket, 200, bytes, "text/plain",
                             [&] { return cancellation.IsCancellationRequested(); });
                 std::lock_guard<std::mutex> lock(state.StatusMutex);
@@ -512,14 +570,53 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
             state.Status = "Rendering " + std::to_string(settings.TileX) + "," + std::to_string(settings.TileY);
         }
         const Clock::time_point start = Clock::now();
-        Arvo::RayTracing::RenderJob job = rhi->RenderAsync(scene, camera, settings);
-        while (!job.IsReady())
+        RayTracing::RenderSettings domain = settings;
+        // Hash the complete tile request before removing delivery coordinates from the cache key.
+        const uint64_t requestHash = output == RenderOutput::Png ? 0 : FilmRequestHash(Http::EncodeFields(fields));
+        const bool batched = fields.count("batch_width") != 0;
+        if (batched)
         {
-            if (cancellation.IsCancellationRequested())
-                job.Cancel();
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            domain.TileX = Protocol::UInt(fields, "batch_x", 0, 16383);
+            domain.TileY = Protocol::UInt(fields, "batch_y", 0, 16383);
+            domain.Width = Protocol::UInt(fields, "batch_width", 1, settings.FullWidth);
+            domain.Height = Protocol::UInt(fields, "batch_height", 1, settings.FullHeight);
+            const RayTracing::TransportSchedule schedule = RayTracing::FindIntegrator(settings.Integrator)->Schedule;
+            if (schedule == RayTracing::TransportSchedule::CameraSamples ||
+                uint64_t(domain.Width) * domain.Height > BatchPixelLimit(schedule) ||
+                domain.TileX + domain.Width > settings.FullWidth || domain.TileY + domain.Height > settings.FullHeight ||
+                !ContainsTile(domain, settings))
+            {
+                throw std::runtime_error("Invalid transport batch");
+            }
+            for (const char* key : {"x", "y", "width", "height"})
+            {
+                fields.erase(key);
+            }
         }
-        Arvo::RayTracing::RenderResult result = job.GetResult();
+        RayTracing::RenderResult result;
+        if (!batched || state.Batch.Key != fields || state.Batch.Scene.lock() != scene)
+        {
+            state.Batch = {};
+            RayTracing::RenderJob job = rhi->RenderAsync(scene, camera, domain);
+            while (!job.IsReady())
+            {
+                if (cancellation.IsCancellationRequested())
+                {
+                    job.Cancel();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            result = job.GetResult();
+            if (batched && result.Status == RayTracing::RenderStatus::Completed &&
+                !cancellation.IsCancellationRequested())
+            {
+                state.Batch = {std::move(fields), scene, std::move(result)};
+            }
+        }
+        if (batched && !state.Batch.Key.empty() && !cancellation.IsCancellationRequested())
+        {
+            result = CropTransportBatch(state.Batch.Result, domain, settings);
+        }
         RayTracing::GeometryGuideResult guides;
         if (result.Status == RayTracing::RenderStatus::Completed &&
             (output == RenderOutput::GuidedFilm || output == RenderOutput::Exr))
@@ -540,9 +637,13 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
         }
         if (result.Status != RayTracing::RenderStatus::Completed)
             throw std::runtime_error(result.Error);
+        const char* traversal = TraversalName(result.Statistics.Traversal);
+        {
+            std::lock_guard<std::mutex> lock(state.StatusMutex);
+            state.Traversal = traversal;
+        }
         if (result.Output.GetWidth() != settings.Width || result.Output.GetHeight() != settings.Height)
             throw std::runtime_error("Backend returned invalid tile dimensions");
-        Http::Bytes bytes;
         if (output != RenderOutput::Png)
         {
             FilmTile tile;
@@ -557,7 +658,7 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
             tile.Radiometry = settings.Radiometry;
             tile.SamplingSeed = settings.SamplingSeed;
             tile.RenderMilliseconds = static_cast<uint64_t>(milliseconds); tile.SceneHash = sceneHash;
-            tile.RequestHash = FilmRequestHash(Http::EncodeFields(fields));
+            tile.RequestHash = requestHash;
             bytes = EncodeFilmTile(tile);
         }
         else
@@ -575,8 +676,8 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
             Http::Reply(socket, 409, "Job cancelled");
             return;
         }
+        metadata = Capabilities(rhi->GetBackendInfo(), traversal);
         FinishRender(state, true);
-        Http::Reply(socket, 200, bytes, "application/octet-stream");
     }
     catch (...)
     {
@@ -585,6 +686,10 @@ void Render(WorkerState& state, Http::Socket socket, const std::map<std::string,
         state.Status = "Render failed";
         throw;
     }
+    // A client can request its next tile as soon as the last byte arrives.
+    // Send only the local snapshot so an old socket error cannot reset a new job.
+    rendering.unlock();
+    Http::Reply(socket, 200, bytes, "application/octet-stream", {}, metadata);
 }
 
 struct RequestFailure : std::runtime_error
@@ -601,21 +706,9 @@ void Temporal(WorkerState& state, Http::Socket socket, Http::Message& request,
     if (packet.Job != request.Headers.at("x-arvo-job"))
         throw std::runtime_error("Temporal job header mismatch");
     Http::Bytes{}.swap(request.Body);
-    const char* name = nullptr;
-    using B = RayTracing::BackendType;
-    switch (packet.Backend)
-    {
-    case B::CPU: name = "cpu"; break;
-    case B::CUDA: name = "cuda"; break;
-    case B::ComputeShader: name = "compute"; break;
-    case B::DXR: name = "dxr"; break;
-    case B::Metal: name = "metal"; break;
-    }
-    if (!name)
-        throw std::runtime_error("Unknown temporal backend");
+    const char* name = BackendName(packet.Backend);
     {
         std::lock_guard<std::mutex> lock(state.StatusMutex);
-        state.ActiveBackend = name;
         state.Status = "Reconstructing complete temporal frame";
     }
     if (cancellation.IsCancellationRequested())
@@ -680,13 +773,13 @@ void Handle(WorkerState& state, Http::Socket socket)
                     {"temporal_wire", TemporalWireVersion},
                     {"micropolygon_wire", MicropolygonWireVersion},
                     {"status", state.Status},
-                    {"backend", state.ActiveBackend.empty() ? state.Config.Backend : state.ActiveBackend},
                     {"job", state.CurrentJob},
                     {"cpu", Protocol::Number(state.CpuPercent)},
                     {"gpu", Protocol::Number(state.GpuPercent)},
                     {"gpu_scope", "device0"},
                     {"cpu_scope", "process_normalized"},
                     {"completed", std::to_string(state.CompletedTiles)}};
+                fields.merge(Capabilities(state.ActiveBackend, state.Traversal));
             }
             Http::Reply(socket, 200, Http::EncodeFields(fields));
         }
@@ -755,9 +848,10 @@ int RunWorker(const WorkerConfig& config)
     const std::shared_ptr<WorkerState> stateOwner = std::make_shared<WorkerState>(config);
     Arvo::Distributed::WorkerState& state = *stateOwner;
     GetBackend(state, config.Backend);
+    state.Config.Backend = BackendName(state.ActiveBackend.Type);
     const Arvo::Distributed::Http::Socket listener = Http::Listen(config.BindAddress, config.Port);
     std::cout << "Arvo worker ready at http://" << config.BindAddress << ':' << config.Port
-              << " backend=" << config.Backend << " assets=" << config.ContentRoot.string() << std::endl;
+              << " backend=" << state.Config.Backend << " assets=" << config.ContentRoot.string() << std::endl;
     std::thread telemetry([stateOwner] {
         Arvo::Distributed::WorkerState& state = *stateOwner;
         GpuMeter gpu;

@@ -55,11 +55,10 @@ float3 PhysicalConnectionBeam(DirectLightContext context, SurfaceBsdf surface, f
         const bool inside = (currentInterior > 0) != transmitted;
         interior = inside ? surface.Material.Optical.w : 0;
     }
-    if (any(surface.Material.InteriorAbsorption.xyz > float3(0)))
+    if (surface.Material.Model == MaterialDielectric &&
+        ((dot(surface.GeometricNormal, direction) < 0) == surface.FrontFace))
     {
-        const bool transmitted = dot(surface.GeometricNormal, direction) < 0;
-        const bool inside = any(currentAbsorption > float3(0)) != transmitted;
-        absorption = inside ? surface.Material.InteriorAbsorption.xyz : float3(0);
+        absorption = surface.Material.InteriorAbsorption.xyz;
     }
     const float3 beer = exp(-distance * absorption);
     if (interior > 0)

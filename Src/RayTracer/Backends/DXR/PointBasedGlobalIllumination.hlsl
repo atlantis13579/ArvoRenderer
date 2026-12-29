@@ -186,7 +186,9 @@ PointRay PointSpawn(PointReceiver receiver, float3 direction)
 uint PointRectangle(PointRay ray, inout double nearest, out bool front)
 {
     uint identity = PointInvalid; front = false;
-    [loop] for (uint source = 0; source < PointSourceCount; ++source)
+    [loop] for (uint source = EmitterGroupBegin(Emitters, PointSourceCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, PointSourceCount, PackedEmitterEnvironment);
+         source < rectangleEnd; ++source)
     {
         PackedEmitter light = Emitters[source];
         if (light.Kind != PackedEmitterRectangle)
@@ -562,6 +564,7 @@ void PointBakeSurface(uint identity)
             {
                 SampleContext random = MakeSampleContext(identity, side, PointSurfaceCount, i, samples, SamplingSequence, SamplingSeed);
                 random.PixelSeed = Hash(random.PixelSeed ^ Hash(PointSeed) ^ Hash(PointOrder) ^ PointBakeDomain);
+                random.SamplingSeed ^= Hash(PointSeed) ^ Hash(PointOrder) ^ PointBakeDomain ^ Hash(identity >> 14u);
                 if (subsurface)
                     reflected += PointSubsurfaceBake(surface, random, counters) / double(samples);
                 else
@@ -614,6 +617,7 @@ double3 PointCameraRadiance(uint pixel, uint sampleIndex, inout PointCounters co
     ray.Minimum = RayEpsilon; ray.Maximum = MaximumRayDistance;
     ApplyThinLens(ray.Origin, ray.Direction, Sample2D(random, LensSampleDimension));
     random.PixelSeed = Hash(random.PixelSeed ^ Hash(PointSeed) ^ PointGatherDimension);
+    random.SamplingSeed ^= Hash(PointSeed) ^ PointGatherDimension;
     IncrementLocalCounter(counters.Primary);
     Payload hit = CastRay(ray.Origin, ray.Direction, ray.Minimum, ray.Maximum);
     bool found = (hit.Flags & SurfaceHitFlag) != 0;

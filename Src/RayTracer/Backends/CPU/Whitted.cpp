@@ -3,6 +3,7 @@
 #include "EnvironmentMap.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
 #include "RayTracer/Backends/CPU/InteriorAbsorption.h"
+#include "RectLightIntersection.h"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -187,7 +188,7 @@ struct Branch
     Float3 Throughput;
     uint32_t Depth;
     bool IncludeRegisteredEmission;
-    uint32_t InteriorMaterial;
+    uint32_t InteriorMaterial, ParentLayer;
 };
 } // namespace
 
@@ -201,9 +202,10 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
                const CancellationProbe &cancellation, const SampleContext &samples)
 {
     Float3 radiance;
+    InteriorLayers layers;
     std::vector<Branch> pending;
     pending.reserve(static_cast<size_t>(settings.MaxReflectionBounces) + 1);
-    pending.push_back({ray, {1, 1, 1}, 0, true, InvalidRayPrimitiveIndex});
+    pending.push_back({ray, {1, 1, 1}, 0, true, samples.CameraInterior, 0});
     while (!pending.empty())
     {
         if (cancellation && cancellation())
@@ -214,16 +216,28 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         SurfaceHit hit;
         uint64_t tests = 0;
         const bool found = accelerator.Intersect(ray, hit, tests);
+        float segmentEnd = found ? hit.Distance : ray.MaxDistance;
+        const RectAreaLight* rectangle = IntersectRectLights(scene, ray, segmentEnd);
         statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         uint32_t interiorMaterial = branch.InteriorMaterial;
-        if (branch.Depth == 0 && found && !hit.FrontFace && HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
+        if (interiorMaterial == ~0u && found && !hit.FrontFace && HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
         {
             interiorMaterial = hit.MaterialIndex;
         }
         const Float3 currentAbsorption = interiorMaterial == InvalidRayPrimitiveIndex ? Float3() :
             scene.Materials[interiorMaterial].InteriorAbsorption;
         const Float3 throughput = Multiply(branch.Throughput,
-            InteriorTransmittance(currentAbsorption, found ? hit.Distance : ray.MaxDistance));
+            InteriorTransmittance(currentAbsorption, segmentEnd));
+        if (rectangle)
+        {
+            if (branch.IncludeRegisteredEmission)
+            {
+                const Float3 color = rectangle->Color;
+                const float scale = rectangle->Intensity / (rectangle->Size.X * rectangle->Size.Y);
+                radiance = radiance + Multiply(throughput, color * scale);
+            }
+            continue;
+        }
         if (!found)
         {
             if (branch.IncludeRegisteredEmission || !scene.Environment.Image.IsValid())
@@ -240,6 +254,10 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         const Float3 position = ray.Origin + ray.Direction * hit.Distance;
         if (material.Model != MaterialModel::Legacy)
         {
+            const uint32_t exterior = material.Model == MaterialModel::Dielectric && !hit.FrontFace ?
+                CameraParent(layers, branch.ParentLayer, samples.CameraParents) : interiorMaterial;
+            const Float3 exteriorAbsorption = exterior == ~0u ? Float3{} :
+                scene.Materials[exterior].InteriorAbsorption;
             const SurfaceBsdf bsdf(scene, material, hit, -ray.Direction, surface);
             const std::array<SurfaceSample, 2> events = bsdf.DeltaBranches();
             const Float3 emission =
@@ -248,7 +266,7 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
                 radiance + Multiply(throughput,
                                     emission + PhysicalDirect(scene, accelerator, position, bsdf, events,
                                                               settings, statistics, cancellation, samples, branch.Depth,
-                                                              currentAbsorption));
+                                                              exteriorAbsorption));
             if (branch.Depth == settings.MaxReflectionBounces)
                 continue;
             for (const Arvo::RayTracing::Cpu::SurfaceSample &event : events)
@@ -263,10 +281,14 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
                 continuation.Direction = event.Direction;
                 continuation.MinDistance = RayEpsilon;
                 continuation.MaxDistance = MaximumRayDistance;
-                const uint32_t nextInterior = HasMaterialInterior(material) &&
-                    (event.Event & ScatteringTransmission) != 0 ?
-                    (hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex) : interiorMaterial;
-                pending.push_back({continuation, nextThroughput, branch.Depth + 1, false, nextInterior});
+                uint32_t nextInterior = interiorMaterial;
+                uint32_t nextParent = branch.ParentLayer;
+                if ((event.Event & ScatteringTransmission) != 0)
+                {
+                    CrossCameraInterior(layers, nextInterior, nextParent,
+                                        branch.Depth, hit.FrontFace != 0, hit.MaterialIndex, samples.CameraParents);
+                }
+                pending.push_back({continuation, nextThroughput, branch.Depth + 1, false, nextInterior, nextParent});
                 statistics.ReflectionRays.fetch_add(1, std::memory_order_relaxed);
             }
             continue;
@@ -286,7 +308,7 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         ray.Origin = position + offsetNormal * RayEpsilon;
         ray.MinDistance = RayEpsilon;
         ray.MaxDistance = MaximumRayDistance;
-        pending.push_back({ray, throughput * reflectivity, branch.Depth + 1, true, interiorMaterial});
+        pending.push_back({ray, throughput * reflectivity, branch.Depth + 1, true, interiorMaterial, branch.ParentLayer});
         statistics.ReflectionRays.fetch_add(1, std::memory_order_relaxed);
     }
     return radiance;

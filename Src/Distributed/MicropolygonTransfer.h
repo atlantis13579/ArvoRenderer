@@ -7,7 +7,7 @@
 namespace Arvo::Distributed
 {
 struct RenderConfig;
-inline constexpr const char* MicropolygonWireVersion = "1";
+inline constexpr const char* MicropolygonWireVersion = "2";
 inline constexpr size_t MaximumMicropolygonReplyBytes = 3u * 1024u * 1024u;
 std::string EncodeMicropolygons(const RayTracing::MicropolygonOptions&);
 RayTracing::MicropolygonOptions ParseMicropolygons(const std::string&);

@@ -89,13 +89,22 @@ namespace RayTracing
                         if (prepared.Status != RenderStatus::Completed)
                             return prepared;
                     }
+                    // Borrowed synchronous scenes may be edited between calls. Only
+                    // an immutable, owned snapshot can survive this submission.
+                    Detail::CpuScenePreparation local;
+                    if (owner && PreparedOwner != owner)
+                    {
+                        Prepared = {};
+                        PreparedOwner = owner;
+                    }
+                    Detail::CpuScenePreparation& preparation = owner ? Prepared : local;
                     Detail::SpatialGuideCache spatialGuides;
                     return Detail::RenderWithDenoisedSampling(
                         *scene, camera, settings, cancelled,
                         [&](const RenderSettings &expanded)
                         {
                             return Detail::RenderCpuTiles(*scene, camera, expanded, Executor, cancelled,
-                                                          spectralScene ? &spectralFrame : nullptr);
+                                                          spectralScene ? &spectralFrame : nullptr, &preparation);
                         },
                         [&](const RenderSettings &raster, const LinearFilm &film, ReconstructedImage &image,
                             std::string &error)
@@ -105,7 +114,7 @@ namespace RayTracing
                             {
                                 guides = spatialGuides.Get(
                                     raster,
-                                    [&] { return CaptureGuidesNative(*scene, camera, raster, cancelled, true); },
+                                    [&] { return CaptureGuidesNative(*scene, camera, raster, cancelled, true, &preparation); },
                                     error);
                                 if (!guides)
                                     return false;
@@ -134,8 +143,11 @@ namespace RayTracing
 
         GeometryGuideResult CaptureGuidesNative(const Scene &scene, const Camera &camera,
                                                 const RenderSettings &settings,
-                                                const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const
+                                                const Detail::CancellationProbe &stopped, bool spatialAlbedo = false,
+                                                Detail::CpuScenePreparation* shared = nullptr) const
         {
+            Detail::CpuScenePreparation local;
+            Detail::CpuScenePreparation& preparation = shared ? *shared : local;
             return Detail::CaptureGeometryGuides(
                 scene, camera, settings, spatialAlbedo, stopped,
                 [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
@@ -145,7 +157,7 @@ namespace RayTracing
                 },
                 [&](const std::vector<::Arvo::RayTracing::Ray>& rays)
                 {
-                    return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped);
+                    return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped, preparation);
                 },
                 [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
                     const std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays,
@@ -158,12 +170,13 @@ namespace RayTracing
 
         RayQueryResult QueryNative(const Scene& scene, const std::vector<Ray>& rays,
                                    AccelerationOptions acceleration,
-                                   const Detail::CancellationProbe& cancelled) const
+                                   const Detail::CancellationProbe& cancelled,
+                                   Detail::CpuScenePreparation& preparation) const
         {
             RayQueryResult result;
             if (!ValidateAcceleration(acceleration, result.Error) ||
                 !ValidateRayQueries(rays, result.Error) ||
-                !Detail::ValidateRenderInput(scene, Camera{}, RenderSettings{}, result.Error, false))
+                (!preparation.Traversal && !Detail::ValidateRenderInput(scene, Camera{}, RenderSettings{}, result.Error, false)))
                 return result;
             if (cancelled())
             {
@@ -175,12 +188,12 @@ namespace RayTracing
                 result.Status = RenderStatus::Completed;
                 return result;
             }
-            const std::unique_ptr<Cpu::SceneAccelerator> accelerator = Cpu::BuildAccelerator(scene, acceleration, cancelled);
-            if (accelerator->WasCancelled())
+            if (!preparation.PrepareTraversal(scene, acceleration, cancelled))
             {
                 result.Status = RenderStatus::Cancelled;
                 return result;
             }
+            const Cpu::SceneAccelerator& accelerator = *preparation.Traversal;
             result.Hits.resize(rays.size());
             for (size_t index = 0; index < rays.size(); ++index)
             {
@@ -195,7 +208,7 @@ namespace RayTracing
                 uint64_t primitiveTests = 0;
                 RayQueryHit& output = result.Hits[index];
                 output.Distance = rays[index].MaxDistance;
-                if (accelerator->Intersect(rays[index], hit, primitiveTests))
+                if (accelerator.Intersect(rays[index], hit, primitiveTests))
                 {
                     output.Normal = hit.Normal;
                     output.GeometricNormal = hit.GeometricNormal;
@@ -213,6 +226,8 @@ namespace RayTracing
         }
 
         mutable Detail::PersistentExecutor Executor;
+        mutable std::shared_ptr<const Scene> PreparedOwner;
+        mutable Detail::CpuScenePreparation Prepared;
         mutable std::weak_ptr<const Scene> SpectralOwner;
         mutable std::shared_ptr<const Cpu::PreparedSpectralScene> SpectralCache;
         mutable Detail::PersistentRenderQueue Queue;
@@ -257,7 +272,10 @@ namespace RayTracing
         const RenderResult task = m_Impl->Queue.Submit([&](const CancellationToken& queued)
         {
             const Arvo::RayTracing::Detail::CancellationProbe cancelled = Detail::CombineCancellation(queued, cancellation);
-            result = m_Impl->QueryNative(scene, rays, acceleration, cancelled);
+            Detail::CpuScenePreparation local;
+            Detail::CpuScenePreparation& preparation =
+                m_Impl->PreparedOwner.get() == &scene ? m_Impl->Prepared : local;
+            result = m_Impl->QueryNative(scene, rays, acceleration, cancelled, preparation);
             RenderResult completed;
             completed.Status = result.Status;
             completed.Error = result.Error;
@@ -354,7 +372,9 @@ namespace RayTracing
             m_Impl->Queue
                 .Submit([&](const CancellationToken& queued) {
                     const Arvo::RayTracing::Detail::CancellationProbe stopped = Detail::CombineCancellation(queued, cancellation);
-                    result = m_Impl->CaptureGuidesNative(scene, camera, settings, stopped);
+                    Detail::CpuScenePreparation* preparation =
+                        m_Impl->PreparedOwner.get() == &scene ? &m_Impl->Prepared : nullptr;
+                    result = m_Impl->CaptureGuidesNative(scene, camera, settings, stopped, false, preparation);
                     RenderResult completion;
                     completion.Status = result.Status;
                     completion.Error = result.Error;

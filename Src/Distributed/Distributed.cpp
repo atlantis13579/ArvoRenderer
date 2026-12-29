@@ -1,5 +1,6 @@
 #include "Distributed/Distributed.h"
 #include "Distributed/Http.h"
+#include "Distributed/TransportBatch.h"
 #include "Distributed/Protocol.h"
 #include "Distributed/FilmTransfer.h"
 #include "Distributed/MicropolygonTransfer.h"
@@ -24,16 +25,42 @@ namespace Arvo::Distributed
 namespace
 {
 using Clock = std::chrono::steady_clock;
-struct Tile
-{
-    std::uint32_t X = 0, Y = 0, Width = 0, Height = 0, Attempts = 0;
-};
-
 std::string JobIdentifier()
 {
     std::random_device random;
     return std::to_string(Clock::now().time_since_epoch().count()) + "-" +
         std::to_string(random()) + "-" + std::to_string(random());
+}
+
+bool RetryableResponse(const Http::Response& response)
+{
+    return (response.Status == 409 && Http::Text(response.Body).find("busy") != std::string::npos) ||
+           response.Status == 408 || response.Status == 429 || response.Status == 502 ||
+           response.Status == 503 || response.Status == 504;
+}
+
+std::chrono::milliseconds RetryDelay(uint32_t retry)
+{
+    return std::chrono::milliseconds(50u << std::min(4u, retry - 1u));
+}
+
+void UpdateBackend(ServerProgress& server, const std::map<std::string, std::string>& fields,
+                   const std::string& prefix = {})
+{
+    const auto backend = fields.find(prefix + "backend");
+    if (backend != fields.end())
+    {
+        server.Backend = backend->second;
+    }
+    const auto compute = fields.find(prefix + "gpu_compute");
+    const auto hardware = fields.find(prefix + "hardware_rt");
+    const auto traversal = fields.find(prefix + "traversal");
+    if (compute != fields.end() && hardware != fields.end() && traversal != fields.end())
+    {
+        server.GpuCompute = compute->second;
+        server.HardwareRt = hardware->second;
+        server.Traversal = traversal->second;
+    }
 }
 
 double Utilization(const std::string& text)
@@ -45,7 +72,7 @@ double Utilization(const std::string& text)
     return value;
 }
 
-std::string RequestBody(const RenderConfig& config, const std::string& id, const Tile& tile)
+std::string RequestBody(const RenderConfig& config, const std::string& id, const TransportBatch& tile)
 {
     std::map<std::string, std::string> fields{
         {"version", Protocol::Version},
@@ -140,6 +167,13 @@ std::string RequestBody(const RenderConfig& config, const std::string& id, const
         {"uz", Protocol::Number(config.Camera.Up.Z)},
         {"fov", Protocol::Number(config.Camera.VerticalFieldOfViewDegrees)},
         {"pixel_aspect", Protocol::Number(config.Camera.PixelAspectRatio)}};
+    if (tile.ExtentX > tile.Width || tile.ExtentY > tile.Height)
+    {
+        fields["batch_x"] = std::to_string(tile.OriginX);
+        fields["batch_y"] = std::to_string(tile.OriginY);
+        fields["batch_width"] = std::to_string(tile.ExtentX);
+        fields["batch_height"] = std::to_string(tile.ExtentY);
+    }
     if (config.Micropolygons.Enabled)
     {
         fields["micropolygons"] = EncodeMicropolygons(config.Micropolygons);
@@ -262,27 +296,60 @@ void PrepareRemoteMicropolygons(RenderConfig& config, const RayTracing::Cancella
     if (!config.Micropolygons.Enabled || config.DicingPlan)
         return;
     ValidateRenderConfig(config);
-    // Planning has its own cancellation identity. A failed planning attempt
-    // must not blacklist the later tile job on that worker.
-    const std::string id = jobId.empty() ? JobIdentifier() : jobId + "-dicing";
-    const std::string request = RequestBody(config, id, {0, 0, 1, 1, 0});
-    const Http::Bytes body(request.begin(), request.end());
-    std::string lastError = "No micropolygon planning worker is available";
-    for (const std::string& endpoint : config.Servers)
+    // Try each worker once before spending the shared retry allowance.
+    // A lost response can leave the previous dispatch running. Its cancel
+    // token must never blacklist a subsequent attempt or the tile job.
+    const std::string prefix = jobId.empty() ? JobIdentifier() : jobId + "-dicing";
+    std::deque<size_t> workers;
+    for (size_t i = 0; i < config.Servers.size(); ++i)
     {
+        workers.push_back(i);
+    }
+    uint32_t retries = 0;
+    size_t attempt = 0;
+    std::string lastError = "No micropolygon planning worker is available";
+    while (!workers.empty())
+    {
+        if (attempt >= config.Servers.size())
+        {
+            const Clock::time_point until = Clock::now() + RetryDelay(uint32_t(attempt - config.Servers.size()) + 1);
+            while (Clock::now() < until && !cancellation.IsCancellationRequested())
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
         if (cancellation.IsCancellationRequested())
+        {
             throw std::runtime_error("Micropolygon planning cancelled");
+        }
+        const size_t worker = workers.front();
+        workers.pop_front();
+        const std::string& endpoint = config.Servers[worker];
+        const std::string id = prefix + "-" + std::to_string(++attempt);
+        bool transient = true;
+        bool dispatched = false;
         try
         {
-            const Arvo::Distributed::Http::Response status = Http::Request(endpoint, "GET", "/status", {}, config.Token, 2);
+            const Http::Response status = Http::Request(endpoint, "GET", "/status", {}, config.Token, 2);
+            transient = RetryableResponse(status);
             if (status.Status != 200)
-                throw std::runtime_error("Cannot inspect micropolygon worker");
+            {
+                throw std::runtime_error("Cannot inspect micropolygon worker, HTTP " + std::to_string(status.Status));
+            }
             RequireMicropolygonWorker(Http::ParseFields(Http::Text(status.Body)));
-            const Arvo::Distributed::Http::Response response = Http::RequestBinary(
+            const std::string request = RequestBody(config, id, {0, 0, 1, 1, 0});
+            const Http::Bytes body(request.begin(), request.end());
+            transient = true;
+            dispatched = true;
+            const Http::Response response = Http::RequestBinary(
                 endpoint, "POST", "/micropolygon-plan", body, config.Token, 600,
                 [&] { return cancellation.IsCancellationRequested(); }, MaximumMicropolygonReplyBytes, id);
+            dispatched = false;
+            transient = RetryableResponse(response);
             if (response.Status != 200)
-                throw std::runtime_error(Http::Text(response.Body));
+            {
+                throw std::runtime_error("HTTP " + std::to_string(response.Status) + ": " + Http::Text(response.Body));
+            }
             const std::map<std::string, std::string> fields = Http::ParseFields(Http::Text(response.Body));
             if (fields.at("micropolygon_wire") != MicropolygonWireVersion)
                 throw std::runtime_error("Micropolygon plan wire mismatch");
@@ -296,21 +363,29 @@ void PrepareRemoteMicropolygons(RenderConfig& config, const RayTracing::Cancella
             std::shared_ptr<const RayTracing::MicropolygonPlan> plan = ParseDicingPlan(fields.at("dicing_plan"));
             if (cancellation.IsCancellationRequested())
                 throw std::runtime_error("Micropolygon planning cancelled");
+            // The plan and every subsequently rendered tile must use the
+            // same assets even when the caller did not supply a preview hash.
+            config.ExpectedSceneHash = sceneHash;
             config.DicingPlan = std::move(plan);
             return;
         }
         catch (const std::exception& error)
         {
             lastError = endpoint + ": " + error.what();
-            // Cancel the exact planning job when its observation connection
-            // fails; otherwise an abandoned native dispatch can hold the worker.
-            try
+            if (dispatched)
             {
-                Http::Request(endpoint, "POST", "/cancel", Http::EncodeFields({{"job", id}}), config.Token,
-                              2);
+                try
+                {
+                    Http::Request(endpoint, "POST", "/cancel", Http::EncodeFields({{"job", id}}), config.Token, 2);
+                }
+                catch (...)
+                {
+                }
             }
-            catch (...)
+            if (transient && retries < config.MaxRetries)
             {
+                workers.push_back(worker);
+                ++retries;
             }
         }
     }
@@ -353,10 +428,7 @@ struct RenderClient::Impl
     void Render()
     {
         PrepareRemoteMicropolygons(Config, PreparationCancellation.GetToken(), Id);
-        std::deque<Tile> tiles;
-        for (std::uint32_t y = 0; y < Config.Height; y += Config.TileSize)
-            for (std::uint32_t x = 0; x < Config.Width; x += Config.TileSize)
-                tiles.push_back({x, y, std::min(Config.TileSize, Config.Width - x), std::min(Config.TileSize, Config.Height - y), 0});
+        TransportBatchQueue tiles = PlanTransportBatches(Config);
         const bool rawFilm = Config.Output != RenderOutput::Png;
         std::unique_ptr<FilmAssembly> assembly;
         std::vector<std::uint8_t> pixels;
@@ -395,7 +467,10 @@ struct RenderClient::Impl
                         Arvo::Distributed::ServerProgress& server = Current.Servers[index];
                         server.CpuPercent = Utilization(fields.at("cpu"));
                         server.GpuPercent = Utilization(fields.at("gpu"));
-                        server.Backend = fields.at("backend");
+                        if (!server.CompletedTiles)
+                        {
+                            UpdateBackend(server, fields);
+                        }
                     }
                     catch (...)
                     {
@@ -417,24 +492,25 @@ struct RenderClient::Impl
             workers.emplace_back([&, index] {
               try {
                   bool micropolygonReady = false;
-                  for (;;)
+                  bool active = false;
+                  TransportBatch tile;
+                  while (!AbortRequests.load())
                   {
-                      Tile tile;
+                      if (!active)
                       {
                           std::unique_lock<std::mutex> lock(queueMutex);
                           ready.wait_for(lock, std::chrono::milliseconds(200), [&] {
-                              return !tiles.empty() || inFlight == 0 || AbortRequests.load() || fatal.load();
+                              return !tiles.Empty() || inFlight == 0 || AbortRequests.load() || fatal.load();
                           });
                           if (AbortRequests.load() || fatal.load())
                               return;
-                          if (tiles.empty())
+                          if (tiles.Empty())
                           {
                               if (inFlight == 0)
                                   return;
                               continue;
                           }
-                          tile = tiles.front();
-                          tiles.pop_front();
+                          tile = tiles.Take();
                           ++inFlight;
                       }
                       {
@@ -442,12 +518,15 @@ struct RenderClient::Impl
                           Current.Servers[index].Status =
                               "Rendering " + std::to_string(tile.X) + "," + std::to_string(tile.Y);
                       }
+                      bool transient = false;
                       try
                       {
                           if (Config.Micropolygons.Enabled && !micropolygonReady)
                           {
-                              const Arvo::Distributed::Http::Response status = Http::Request(Config.Servers[index], "GET", "/status", {},
+                              transient = true;
+                              const Http::Response status = Http::Request(Config.Servers[index], "GET", "/status", {},
                                                                 Config.Token, 2, &AbortRequests);
+                              transient = RetryableResponse(status);
                               if (status.Status != 200)
                                   throw std::runtime_error("Cannot inspect micropolygon worker");
                               RequireMicropolygonWorker(Http::ParseFields(Http::Text(status.Body)));
@@ -455,12 +534,19 @@ struct RenderClient::Impl
                           }
                           const std::string request = RequestBody(Config, Id, tile);
                           constexpr size_t DisplayResponseLimit = 16 * 1024 * 1024;
+                          // Network failures can be retried. Once a response arrives,
+                          // only transient statuses qualify; corrupt payloads retire the worker.
+                          transient = true;
                           const Arvo::Distributed::Http::Response response = Http::Request(Config.Servers[index], "POST", "/render",
                                                               request, Config.Token, 600, &AbortRequests,
                                                               rawFilm ? MaximumFilmTileBytes : DisplayResponseLimit);
+                          transient = false;
                           if (response.Status != 200)
-                              throw std::runtime_error("HTTP " + std::to_string(response.Status) + ": " +
-                                                       Http::Text(response.Body));
+                          {
+                              const std::string message = Http::Text(response.Body);
+                              transient = RetryableResponse(response);
+                              throw std::runtime_error("HTTP " + std::to_string(response.Status) + ": " + message);
+                          }
                           const Arvo::Distributed::Http::Bytes& bytes = response.Body;
                           FilmTile film;
                           uint64_t hash = 0, milliseconds = 0;
@@ -505,12 +591,17 @@ struct RenderClient::Impl
                                                           4);
                               sceneHash = hash;
                               hasSceneHash = true;
-                              --inFlight;
+                              active = tile.Advance(Config.TileSize);
+                              if (!active)
+                              {
+                                  --inFlight;
+                              }
                           }
                           {
                               std::lock_guard<std::mutex> lock(Mutex);
                               ++Current.CompletedTiles;
                               Arvo::Distributed::ServerProgress& server = Current.Servers[index];
+                              UpdateBackend(server, response.Headers, "x-arvo-");
                               ++server.CompletedTiles;
                               if (rawFilm)
                                   server.NativeBackend = film.Backend;
@@ -523,13 +614,14 @@ struct RenderClient::Impl
                       {
                           {
                               std::lock_guard<std::mutex> lock(queueMutex);
+                              active = false;
                               --inFlight;
                               if (lastError.empty() || !AbortRequests.load())
                                   lastError = Config.Servers[index] + ": " + error.what();
                               if (!AbortRequests.load())
                               {
                                   if (++tile.Attempts <= Config.MaxRetries)
-                                      tiles.push_front(tile);
+                                      tiles.Retry(tile);
                                   else
                                   {
                                       fatal.store(true);
@@ -544,6 +636,16 @@ struct RenderClient::Impl
                               server.Status = CancelRequested.load() ? "Cancelled" : error.what();
                           }
                           ready.notify_all();
+                          if (transient && !AbortRequests.load())
+                          {
+                              // A busy worker has not accepted this tile. Cancelling the job here
+                              // would blacklist every later attempt on the same endpoint.
+                              std::unique_lock<std::mutex> lock(queueMutex);
+                              ready.wait_for(lock, RetryDelay(tile.Attempts), [&] {
+                                  return AbortRequests.load() || (tiles.Empty() && inFlight == 0);
+                              });
+                              continue;
+                          }
                           // Cancellation runs on the corresponding endpoint thread, so many
                           // unreachable cloud workers do not serialize the shutdown timeout.
                           try
@@ -554,8 +656,7 @@ struct RenderClient::Impl
                           catch (...)
                           {
                           }
-                        // A failed endpoint is retired for this job. Other workers retry its tile.
-                        return;
+                          return;
                     }
                 }
               }

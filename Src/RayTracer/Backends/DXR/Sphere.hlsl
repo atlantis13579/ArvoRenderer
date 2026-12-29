@@ -28,7 +28,9 @@ bool IntersectSphere(uint sphereIndex, float3 origin, float3 originalDirection, 
     float a = dot(direction, direction);
     float halfB = dot(offset, direction);
     float c = dot(offset, offset) - sphere.Radius * sphere.Radius;
-    float discriminant = halfB * halfB - a * c;
+    // Evaluate the discriminant at the closest point, retaining small radii.
+    precise const float3 closestOffset = offset - direction * (halfB / a);
+    precise const float discriminant = a * (sphere.Radius * sphere.Radius - dot(closestOffset, closestOffset));
     if (discriminant < 0.0)
         return false;
     float rootDiscriminant = sqrt(discriminant);
@@ -48,7 +50,7 @@ bool IntersectSphere(uint sphereIndex, float3 origin, float3 originalDirection, 
         {
             continue;
         }
-        normal = normalize(offset + distance * originalDirection);
+        normal = normalize(closestOffset + direction * ((rootIndex == 0 ? -rootDiscriminant : rootDiscriminant) / a));
         if (SurfaceCovered(sphere.MaterialIndex, SphereCoordinates(normal), origin, originalDirection, distance))
         {
             return true;

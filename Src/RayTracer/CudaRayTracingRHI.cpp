@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -44,6 +45,14 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+#  if defined(ARVO_OPTIX)
+#    include <deque>
+#    include "Core/OptixPipeline.h"
+#    include "Backends/CUDA/OptixLaunch.h"
+#    define ARVO_OPTIX_PTX(name) Detail::Optix##name##Ptx
+#  else
+#    define ARVO_OPTIX_PTX(name) nullptr
+#  endif
 #endif
 
 namespace Arvo
@@ -68,6 +77,9 @@ namespace RayTracing
             return uint64_t(size) + added <= std::numeric_limits<uint32_t>::max();
         }
 
+#if defined(ARVO_OPTIX)
+        constexpr CUresult CudaSuccess = CUDA_SUCCESS;
+#else
         using CUdevice = int;
         using CUdeviceptr = unsigned long long;
         using CUresult = int;
@@ -80,6 +92,7 @@ namespace RayTracing
         using CUfunction = CUfunc_st*;
         using CUstream = CUstream_st*;
         constexpr CUresult CudaSuccess = 0;
+#endif
 
         struct Vec3
         {
@@ -224,10 +237,12 @@ namespace RayTracing
             float LensRadius = 0;
             float FocusDistance = 0;
             std::uint32_t SamplingSeed = 0;
-            std::uint32_t SamplingPadding[3]{};
+            std::uint32_t CameraInterior = InvalidRayPrimitiveIndex, SamplingPadding[2]{};
             CUdeviceptr SurfaceMaterials = 0;
             CUdeviceptr SurfaceTextureDescriptors = 0;
             CUdeviceptr SurfaceTextureTexels = 0;
+            InteriorParents CameraParents{};
+            std::uint32_t TailPadding[2]{};
         };
 
         // Lens values occupy the former trailing padding, preserving instance-pointer offsets.
@@ -274,7 +289,7 @@ namespace RayTracing
                 && offsetof(PackedLight, Width) == 48,
             "CUDA light field ABI mismatch.");
         static_assert(
-            sizeof(FrameConstants) == 304
+            sizeof(FrameConstants) == 432 && offsetof(FrameConstants, CameraParents) == 296
                 && offsetof(FrameConstants, ShadowStrength) == 124,
             "CUDA constants ABI mismatch.");
         static_assert(offsetof(FrameConstants, FullWidth) == 160, "Tile constant ABI mismatch.");
@@ -389,6 +404,7 @@ namespace RayTracing
 
         struct PackedScene
         {
+            std::vector<const SceneGeometry*> Objects;
             std::vector<CudaInstances::Record> Instances;
             std::vector<CudaInstances::Node> InstanceNodes;
             std::vector<PackedAccelerationNode> Nodes;
@@ -743,6 +759,7 @@ namespace RayTracing
                     record.TriangleCount = location.TriangleCount;
                     record.SphereOffset = location.SphereOffset;
                 }
+                output.Objects = std::move(hierarchy.Objects);
                 output.Instances = std::move(hierarchy.Records);
                 output.InstanceNodes = std::move(hierarchy.Nodes);
                 return !IsCancelled() || Cancel(error);
@@ -1179,38 +1196,19 @@ namespace RayTracing
                 Api.CtxSetCurrent(Context);
             ReleaseFrameBuffers();
             ReleaseSceneBuffers();
-            if (WhittedModule)
-                Api.ModuleUnload(WhittedModule);
-            if (PathTracingModule)
-                Api.ModuleUnload(PathTracingModule);
-            if (DistributedRayModule)
-                Api.ModuleUnload(DistributedRayModule);
-            if (FilmModule)
-                Api.ModuleUnload(FilmModule);
-            if (BidirectionalModule)
-                Api.ModuleUnload(BidirectionalModule);
-            if (MetropolisModule)
-                Api.ModuleUnload(MetropolisModule);
-            if (PhotonModule)
-                Api.ModuleUnload(PhotonModule);
-            if (ProgressivePhotonModule)
-                Api.ModuleUnload(ProgressivePhotonModule);
-            if (VcmModule)
-                Api.ModuleUnload(VcmModule);
-            if (PointGiModule)
-                Api.ModuleUnload(PointGiModule);
-            if (SpatialDenoiseModule)
-                Api.ModuleUnload(SpatialDenoiseModule);
-            if (AdaptiveDenoiseModule)
-                Api.ModuleUnload(AdaptiveDenoiseModule);
-            if (GeometryGuidesModule)
-                Api.ModuleUnload(GeometryGuidesModule);
-            if (DicingModule)
-                Api.ModuleUnload(DicingModule);
-            if (TemporalDenoiseModule)
-                Api.ModuleUnload(TemporalDenoiseModule);
-            if (SpectralModule)
-                Api.ModuleUnload(SpectralModule);
+#if defined(ARVO_OPTIX)
+            ReleaseOptix();
+#endif
+            for (CUmodule module : {WhittedModule, PathTracingModule, DistributedRayModule, FilmModule,
+                                    BidirectionalModule, MetropolisModule, PhotonModule, ProgressivePhotonModule,
+                                    VcmModule, PointGiModule, SpatialDenoiseModule, AdaptiveDenoiseModule,
+                                    GeometryGuidesModule, DicingModule, TemporalDenoiseModule, SpectralModule})
+            {
+                if (module)
+                {
+                    Api.ModuleUnload(module);
+                }
+            }
             if (Stream)
                 Api.StreamDestroy(Stream);
             if (Context)
@@ -1352,32 +1350,13 @@ namespace RayTracing
             if (!Check(Api.DevicePrimaryCtxRetain(&Context, Device),
                     "cuDevicePrimaryCtxRetain", AvailabilityError)
                 || !Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent", AvailabilityError)
-                || !Check(Api.StreamCreate(&Stream, 1u), "cuStreamCreate", AvailabilityError)
-                || !Check(Api.ModuleLoadDataEx(
-                    &WhittedModule, Detail::CudaWhittedPtx, 0, nullptr, nullptr),
-                    "cuModuleLoadDataEx(Whitted)", AvailabilityError)
-                || !Check(Api.ModuleLoadDataEx(
-                    &PathTracingModule, Detail::CudaPathTracingPtx, 0, nullptr, nullptr),
-                    "cuModuleLoadDataEx(PathTracing)", AvailabilityError)
-                || !Check(Api.ModuleLoadDataEx(
-                    &DistributedRayModule, Detail::CudaDistributedRayPtx, 0, nullptr, nullptr),
-                    "cuModuleLoadDataEx(DistributedRayTracing)", AvailabilityError)
-                || !Check(Api.ModuleLoadDataEx(
-                    &FilmModule, Detail::CudaFilmPtx, 0, nullptr, nullptr),
-                    "cuModuleLoadDataEx(Film)", AvailabilityError)
-                || !Check(Api.ModuleGetFunction(&WhittedFunction, WhittedModule, "TracePixelsKernel"),
-                    "cuModuleGetFunction(Whitted)", AvailabilityError)
-                || !Check(Api.ModuleGetFunction(&QueryFunction, WhittedModule, "QueryRaysKernel"),
-                    "cuModuleGetFunction(QueryRays)", AvailabilityError)
-                || !Check(Api.ModuleGetFunction(&PathTracingFunction, PathTracingModule, "TracePixelsKernel"),
-                    "cuModuleGetFunction(PathTracing)", AvailabilityError)
-                || !Check(Api.ModuleGetFunction(&DistributedRayFunction, DistributedRayModule, "TracePixelsKernel"),
-                    "cuModuleGetFunction(DistributedRayTracing)", AvailabilityError)
-                || !Check(Api.ModuleGetFunction(&ResolveFunction, FilmModule, "ResolvePixelsKernel"),
-                    "cuModuleGetFunction(ResolvePixelsKernel)", AvailabilityError))
+                || !Check(Api.StreamCreate(&Stream, 1u), "cuStreamCreate", AvailabilityError))
             {
                 return false;
             }
+#if defined(ARVO_OPTIX)
+            OptixContext = Optix::CreateHardwareContext(Context);
+#endif
             Available = true;
             return true;
         }
@@ -1458,6 +1437,9 @@ namespace RayTracing
 
         void ReleaseSceneBuffers() const
         {
+#if defined(ARVO_OPTIX)
+            ReleaseOptixScene();
+#endif
             FreeBuffer(InstanceRecords);
             FreeBuffer(InstanceNodes);
             FreeBuffer(InstanceError);
@@ -1509,20 +1491,12 @@ namespace RayTracing
                 error = "CUDA spectral preparation received an empty palette.";
                 return false;
             }
-            if (!SpectralModule &&
-                !Check(Api.ModuleLoadDataEx(&SpectralModule, Detail::CudaSpectralPreparePtx, 0, nullptr,
-                                            nullptr),
-                       "Loading CUDA spectral preparation", error))
+            if (!EnsureKernels(SpectralModule, Detail::CudaSpectralPreparePtx,
+                               {{SpectralResponseFunction, "SpectralPrepareResponse"},
+                                {SpectralPaletteFunction, "SpectralPreparePalette"}}, error))
+            {
                 return false;
-            if ((!SpectralResponseFunction &&
-                 !Check(Api.ModuleGetFunction(&SpectralResponseFunction, SpectralModule,
-                                              "SpectralPrepareResponse"),
-                        "Finding CUDA spectral quadrature", error)) ||
-                (!SpectralPaletteFunction &&
-                 !Check(Api.ModuleGetFunction(&SpectralPaletteFunction, SpectralModule,
-                                              "SpectralPreparePalette"),
-                        "Finding CUDA spectral fitting", error)))
-                return false;
+            }
             struct Temporary
             {
                 const Impl& Owner;
@@ -1644,6 +1618,9 @@ namespace RayTracing
                          AccelerationOptions acceleration, const Detail::CancellationProbe& cancellation,
                          std::string& error, const MediumOptions* spectralMedium = nullptr) const
         {
+#if defined(ARVO_OPTIX)
+            UsedOptix = false;
+#endif
             if (OwnerMatches(owner) && CachedAcceleration == acceleration &&
                 (!spectralMedium || SpectralPalette.Pointer != 0))
                 return !spectralMedium || UpdateSpectralMedium(*spectralMedium, cancellation, error);
@@ -1739,6 +1716,21 @@ namespace RayTracing
                 ReleaseSceneBuffers();
                 return false;
             }
+#if defined(ARVO_OPTIX)
+            if (OptixContext && acceleration == AccelerationOptions{} && (!packed.Triangles.empty() || !packed.Spheres.empty()))
+            {
+                if (scene.Instances.empty())
+                {
+                    packed.Objects.push_back(&scene);
+                }
+                BuildOptixScene(scene, packed, cancellation);
+                if (cancellation())
+                {
+                    ReleaseSceneBuffers();
+                    return false;
+                }
+            }
+#endif
             InstanceNodeCount = static_cast<uint32_t>(packed.InstanceNodes.size());
             NodeCount = static_cast<std::uint32_t>(packed.Nodes.size());
             PrimitiveRefCount = static_cast<std::uint32_t>(packed.PrimitiveRefs.size());
@@ -1751,6 +1743,7 @@ namespace RayTracing
             TextureTexelCount = static_cast<std::uint32_t>(
                 packed.TextureAtlas.Texels.size());
             CachedOwner = owner;
+            Interior = {};
             CachedAcceleration = acceleration;
             SpectralPalette = std::exchange(spectral.Palette, {});
             SpectralReferences = std::exchange(spectral.References, {});
@@ -1827,6 +1820,94 @@ namespace RayTracing
             return true;
         }
 
+        struct OptixProgram;
+        struct TransportKernel
+        {
+            CUfunction Cuda = nullptr;
+            OptixProgram* Native = nullptr;
+        };
+
+        struct KernelEntry
+        {
+            KernelEntry(CUfunction& kernel, const char* name) : Function(kernel), Name(name) {}
+            KernelEntry(TransportKernel& kernel, const char* name, const unsigned char* ptx = nullptr)
+                : Function(kernel.Cuda), Name(name), Transport(&kernel), OptixPtx(ptx) {}
+
+            CUfunction& Function;
+            const char* Name;
+            TransportKernel* Transport = nullptr;
+            const unsigned char* OptixPtx = nullptr;
+        };
+
+        // Resolve the active path first. A native pass needs no driver JIT of
+        // the software module unless it also dispatches ordinary CUDA kernels.
+        bool EnsureKernels(CUmodule& module, const unsigned char* ptx,
+                           std::initializer_list<KernelEntry> entries, std::string& error) const
+        {
+            for (const KernelEntry& entry : entries)
+            {
+#if defined(ARVO_OPTIX)
+                if (entry.Transport)
+                {
+                    entry.Transport->Native = ResolveOptixProgram(entry.OptixPtx, entry.Name);
+                    if (entry.Transport->Native)
+                    {
+                        continue;
+                    }
+                }
+#endif
+                if (entry.Function)
+                {
+                    continue;
+                }
+                if (!module)
+                {
+                    CUmodule loaded = nullptr;
+                    if (!Check(Api.ModuleLoadDataEx(&loaded, ptx, 0, nullptr, nullptr), "cuModuleLoadDataEx", error))
+                    {
+                        return false;
+                    }
+                    module = loaded;
+                }
+                CUfunction resolved = nullptr;
+                if (!Check(Api.ModuleGetFunction(&resolved, module, entry.Name), entry.Name, error))
+                {
+                    return false;
+                }
+                entry.Function = resolved;
+            }
+            return true;
+        }
+
+        struct KernelArguments
+        {
+            void** Values;
+            size_t Count;
+
+            template<size_t N>
+            KernelArguments(void* (&arguments)[N]) : Values(arguments), Count(N)
+            {
+                static_assert(N <= 24);
+            }
+        };
+
+#if defined(ARVO_OPTIX)
+#include "Dispatch/CUDAOptix.inl"
+#endif
+
+        bool LaunchTransport(TransportKernel kernel, unsigned groups, unsigned threads, KernelArguments arguments,
+                             const char* operation, std::string& error) const
+        {
+#if defined(ARVO_OPTIX)
+            if (kernel.Native)
+            {
+                return LaunchOptix(*kernel.Native, groups, threads, arguments, error);
+            }
+#endif
+            return Check(Api.LaunchKernel(kernel.Cuda, groups, 1, 1, threads, 1, 1, 0, Stream,
+                                          arguments.Values, nullptr), operation, error);
+        }
+
         bool LaunchTrace(const FrameConstants& constants, MediumData medium,
                          MotionData::FrameExposure cameraExposure, std::vector<GroupStatistics>& hostStatistics,
                          std::string& error) const
@@ -1854,13 +1935,36 @@ namespace RayTracing
                                   &sampleTargets,  &medium,        &spectralPalette,    &spectralReferences,
                                   &cameraExposure};
             const std::uint32_t groups = constants.GroupCount;
-            CUfunction traceFunction = nullptr;
+            TransportKernel traceFunction;
             switch (static_cast<Algorithm>(constants.Integrator))
             {
-            case Algorithm::RayTracing: traceFunction = WhittedFunction; break;
-            case Algorithm::PathTracing: traceFunction = PathTracingFunction; break;
+            case Algorithm::RayTracing:
+            {
+                if (!EnsureKernels(WhittedModule, Detail::CudaWhittedPtx,
+                                   {{WhittedFunction, "TracePixelsKernel", ARVO_OPTIX_PTX(Whitted)}}, error))
+                {
+                    return false;
+                }
+                traceFunction = WhittedFunction;
+                break;
+            }
+            case Algorithm::PathTracing:
+            {
+                if (!EnsureKernels(PathTracingModule, Detail::CudaPathTracingPtx,
+                                   {{PathTracingFunction, "TracePixelsKernel", ARVO_OPTIX_PTX(PathTracing)}}, error))
+                {
+                    return false;
+                }
+                traceFunction = PathTracingFunction;
+                break;
+            }
             case Algorithm::DistributedRayTracing:
             {
+                if (!EnsureKernels(DistributedRayModule, Detail::CudaDistributedRayPtx,
+                                   {{DistributedRayFunction, "TracePixelsKernel", ARVO_OPTIX_PTX(DistributedRay)}}, error))
+                {
+                    return false;
+                }
                 traceFunction = DistributedRayFunction;
                 // Exposure follows this kernel's ordinary transport arguments.
                 constexpr size_t DistributedExposureArgument = 13;
@@ -1869,10 +1973,7 @@ namespace RayTracing
             }
             default: error = "No native CUDA kernel for the integrator"; return false;
             }
-            if (!Check(Api.LaunchKernel(
-                    traceFunction, groups, 1, 1, ThreadsPerBlock, 1, 1, 0,
-                    Stream, parameters, nullptr),
-                "cuLaunchKernel(TracePixelsKernel)", error))
+            if (!LaunchTransport(traceFunction, groups, ThreadsPerBlock, parameters, "TracePixelsKernel", error))
             {
                 return false;
             }
@@ -1894,6 +1995,11 @@ namespace RayTracing
             const Detail::CancellationProbe& cancellation,
             std::string& error) const
         {
+            if (!EnsureKernels(FilmModule, Detail::CudaFilmPtx,
+                               {{ResolveFunction, "ResolvePixelsKernel"}}, error))
+            {
+                return false;
+            }
             for (std::uint32_t pixelBegin = 0; pixelBegin < pixelCount; pixelBegin += PixelChunkSize)
             {
                 if (cancellation())
@@ -1944,7 +2050,9 @@ namespace RayTracing
             }
             if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(query)", result.Error))
                 return result;
-            if (!EnsureScene(scene, {}, acceleration, cancellation, result.Error))
+            if (!EnsureScene(scene, {}, acceleration, cancellation, result.Error) ||
+                !EnsureKernels(WhittedModule, Detail::CudaWhittedPtx,
+                               {{QueryFunction, "QueryRaysKernel", ARVO_OPTIX_PTX(Whitted)}}, result.Error))
             {
                 if (cancellation())
                     result.Status = RenderStatus::Cancelled;
@@ -1992,12 +2100,18 @@ namespace RayTracing
                 CUdeviceptr globals = Constants.Pointer, queryInput = buffers.Input.Pointer, queryOutput = buffers.Output.Pointer;
                 void* parameters[] = {&nodes, &references, &triangles, &spheres, &globals, &queryInput, &queryOutput};
                 const std::uint32_t groups = (constants.PixelCount + ThreadsPerBlock - 1) / ThreadsPerBlock;
-                if (!Check(Api.LaunchKernel(QueryFunction, groups, 1, 1, ThreadsPerBlock, 1, 1, 0,
-                        Stream, parameters, nullptr), "cuLaunchKernel(QueryRays)", result.Error)
+                if (!LaunchTransport(QueryFunction, groups, ThreadsPerBlock, parameters,
+                                     "QueryRaysKernel", result.Error)
                     || !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(query)", result.Error)
                     || !CheckInstanceError(result.Error))
                     return result;
             }
+#if defined(ARVO_OPTIX)
+            if (UsedOptix)
+            {
+                result.Traversal = TraversalBackend::OptiX;
+            }
+#endif
             result.Hits.resize(rays.size());
             if (!DownloadBuffer(result.Hits.data(), buffers.Output.Pointer, result.Hits.size() * sizeof(RayQueryHit),
                 cancellation, result.Error))
@@ -2011,1227 +2125,27 @@ namespace RayTracing
         }
 
         bool RenderBidirectional(const Scene& scene, FrameConstants constants, const RenderSettings& settings,
-                                 const Detail::CancellationProbe& cancellation, RenderResult& result) const
-        {
-            if (settings.Adaptive.Enabled || settings.Transport.RussianRoulette ||
-                !settings.Transport.NextEventEstimation || !settings.ShadowsEnabled ||
-                settings.ShadowStrength != 1)
-            {
-                result.Error = "CUDA BDPT requires fixed samples/depth, NEE and full physical visibility.";
-                return false;
-            }
-            const Arvo::RayTracing::PreparedEmissionScene emitters = CudaEmissionHost::PrepareEmitters(scene);
-            for (const Arvo::RayTracing::PackedEmitter& emitter : emitters.Sources)
-                if (!(emitter.Flags & EmitterCastsShadows))
-                {
-                    result.Error = "CUDA BDPT requires shadow casting on every emitter.";
-                    return false;
-                }
-            // Compile/load this independent program only when BDPT is selected.
-            // A module failure does not invalidate the other CUDA integrators.
-            if (!BidirectionalModule &&
-                !Check(Api.ModuleLoadDataEx(&BidirectionalModule, Detail::CudaBidirectionalPtx, 0, nullptr,
-                                            nullptr),
-                       "cuModuleLoadDataEx(BDPT)", result.Error))
-                return false;
-            if (!Check(Api.ModuleGetFunction(&BidirectionalPairs, BidirectionalModule,
-                                             "BidirectionalPairsKernel"),
-                       "cuModuleGetFunction(BidirectionalPairs)", result.Error) ||
-                !Check(Api.ModuleGetFunction(&BidirectionalCommit, BidirectionalModule,
-                                             "BidirectionalCommitKernel"),
-                       "cuModuleGetFunction(BidirectionalCommit)", result.Error))
-                return false;
-            struct Buffers
-            {
-                const Impl& Owner;
-                DeviceBuffer Emitters, Controls, Scratch, Pass, Statistics, Error;
-                ~Buffers()
-                {
-                    // Also retire partially queued work on a launch/readback failure.
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    Owner.FreeBuffer(Emitters);
-                    Owner.FreeBuffer(Controls);
-                    Owner.FreeBuffer(Scratch);
-                    Owner.FreeBuffer(Pass);
-                    Owner.FreeBuffer(Statistics);
-                    Owner.FreeBuffer(Error);
-                }
-            } buffers{*this};
-            const uint32_t fullPixels = constants.FullWidth * constants.FullHeight;
-            const uint32_t pixels = constants.Width * constants.Height;
-            const uint32_t capacity = std::min(CudaBdpt::BatchCapacity, fullPixels);
-            if (!UploadBuffer(buffers.Emitters, emitters.Sources.data(),
-                              emitters.Sources.size() * sizeof(PackedEmitter), cancellation, result.Error) ||
-                !AllocateBuffer(buffers.Controls, sizeof(CudaBdpt::Controls), result.Error) ||
-                !AllocateBuffer(buffers.Scratch, size_t(capacity) * sizeof(CudaBdpt::Pair), result.Error) ||
-                !AllocateBuffer(buffers.Pass, size_t(pixels) * CudaBdpt::PassPixelBytes, result.Error) ||
-                !AllocateBuffer(buffers.Statistics, size_t(capacity) * sizeof(GroupStatistics),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Error, sizeof(uint32_t), result.Error))
-                return false;
-            CudaBdpt::Controls controls{{emitters.Center.X, emitters.Center.Y, emitters.Center.Z},
-                                        emitters.Radius,
-                                        uint32_t(emitters.Sources.size()),
-                                        0,
-                                        0,
-                                        0};
-            std::vector<GroupStatistics> statistics(capacity);
-            std::vector<uint32_t> targets(pixels, constants.TotalSamples);
-            struct HostTransferLifetime
-            {
-                const Impl& Owner;
-                ~HostTransferLifetime() { Owner.Api.StreamSynchronize(Owner.Stream); }
-            } retireTransfers{*this};
-            if (!Check(Api.MemcpyHtoDAsync(SampleTargets.Pointer, targets.data(),
-                                           size_t(pixels) * sizeof(uint32_t), Stream),
-                       "cuMemcpyHtoDAsync(BDPT targets)", result.Error))
-                return false;
-            void* pairArguments[] = {&Nodes.Pointer,
-                                     &PrimitiveRefs.Pointer,
-                                     &Triangles.Pointer,
-                                     &Spheres.Pointer,
-                                     &Materials.Pointer,
-                                     &TextureDescriptors.Pointer,
-                                     &TextureTexels.Pointer,
-                                     &buffers.Emitters.Pointer,
-                                     &Constants.Pointer,
-                                     &buffers.Controls.Pointer,
-                                     &buffers.Scratch.Pointer,
-                                     &buffers.Pass.Pointer,
-                                     &buffers.Statistics.Pointer,
-                                     &buffers.Error.Pointer};
-            void* commitArguments[] = {&Constants.Pointer, &buffers.Pass.Pointer, &Accumulation.Pointer,
-                                       &SampleCounts.Pointer, &buffers.Error.Pointer};
-            for (uint32_t sample = 0; sample < constants.TotalSamples; ++sample)
-            {
-                if (cancellation())
-                    return false;
-                constants.SampleBegin = sample;
-                if (!UploadConstants(constants, result.Error) ||
-                    !Check(Api.MemsetD8Async(buffers.Pass.Pointer, 0, buffers.Pass.Size, Stream),
-                           "cuMemsetD8Async(BDPT pass)", result.Error) ||
-                    !Check(Api.MemsetD8Async(buffers.Error.Pointer, 0, buffers.Error.Size, Stream),
-                           "cuMemsetD8Async(BDPT error)", result.Error))
-                    return false;
-                for (uint32_t begin = 0; begin < fullPixels; begin += capacity)
-                {
-                    if (cancellation())
-                        return false;
-                    controls.PathBegin = begin;
-                    controls.PathCount = std::min(capacity, fullPixels - begin);
-                    const uint32_t groups =
-                        (controls.PathCount + CudaBdpt::ThreadsPerBlock - 1) / CudaBdpt::ThreadsPerBlock;
-                    uint32_t flags = 0;
-                    if (!Check(Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &controls, sizeof(controls),
-                                                   Stream),
-                               "cuMemcpyHtoDAsync(BDPT controls)", result.Error) ||
-                        !Check(Api.LaunchKernel(BidirectionalPairs, groups, 1, 1, CudaBdpt::ThreadsPerBlock,
-                                                1, 1, 0, Stream, pairArguments, nullptr),
-                               "cuLaunchKernel(BDPT pairs)", result.Error) ||
-                        !Check(Api.MemcpyDtoHAsync(statistics.data(), buffers.Statistics.Pointer,
-                                                   size_t(controls.PathCount) * sizeof(GroupStatistics),
-                                                   Stream),
-                               "cuMemcpyDtoHAsync(BDPT statistics)", result.Error) ||
-                        !Check(Api.MemcpyDtoHAsync(&flags, buffers.Error.Pointer, sizeof(flags), Stream),
-                               "cuMemcpyDtoHAsync(BDPT error)", result.Error) ||
-                        !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(BDPT pairs)",
-                               result.Error) ||
-                        !CheckInstanceError(result.Error))
-                        return false;
-                    if (flags)
-                    {
-                        result.Error = "CUDA BDPT encountered nonfinite path arithmetic.";
-                        return false;
-                    }
-                    for (uint32_t i = 0; i < controls.PathCount; ++i)
-                    {
-                        result.Statistics.PrimaryRays += statistics[i].PrimaryRays;
-                        result.Statistics.ShadowRays += statistics[i].ShadowRays;
-                        result.Statistics.ReflectionRays += statistics[i].ReflectionRays;
-                        result.Statistics.PrimitiveTests += statistics[i].PrimitiveTests;
-                    }
-                }
-                if (cancellation())
-                    return false;
-                uint32_t flags = 0;
-                const uint32_t groups = (pixels + CudaBdpt::ThreadsPerBlock - 1) / CudaBdpt::ThreadsPerBlock;
-                if (!Check(Api.LaunchKernel(BidirectionalCommit, groups, 1, 1, CudaBdpt::ThreadsPerBlock, 1,
-                                            1, 0, Stream, commitArguments, nullptr),
-                           "cuLaunchKernel(BDPT commit)", result.Error) ||
-                    !Check(Api.MemcpyDtoHAsync(&flags, buffers.Error.Pointer, sizeof(flags), Stream),
-                           "cuMemcpyDtoHAsync(BDPT film error)", result.Error) ||
-                    !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(BDPT commit)", result.Error))
-                    return false;
-                if (flags)
-                {
-                    result.Error = "CUDA BDPT sample pass overflowed the film.";
-                    return false;
-                }
-            }
-            return true;
-        }
+                                 const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
         bool RenderMetropolis(const Scene& scene, const FrameConstants& constants,
                               const RenderSettings& settings, const Detail::CancellationProbe& cancellation,
-                              RenderResult& result) const
-        {
-            if (settings.MaxReflectionBounces > CudaMlt::MaximumReflections || settings.Adaptive.Enabled ||
-                !settings.ShadowsEnabled || settings.ShadowStrength != 1)
-            {
-                result.Error =
-                    "CUDA MLT requires bounded depth, fixed mutation budgets and full physical visibility.";
-                return false;
-            }
-            const Arvo::RayTracing::PreparedEmissionScene emitters = CudaEmissionHost::PrepareEmitters(scene);
-            for (const Arvo::RayTracing::PackedEmitter& source : emitters.Sources)
-                if (!(source.Flags & EmitterCastsShadows))
-                {
-                    result.Error = "CUDA MLT requires shadow casting on every emitter.";
-                    return false;
-                }
-            if (!MetropolisModule && !Check(Api.ModuleLoadDataEx(&MetropolisModule, Detail::CudaMetropolisPtx,
-                                                                 0, nullptr, nullptr),
-                                            "cuModuleLoadDataEx(MLT)", result.Error))
-                return false;
-            CUfunction bootstrapKernel{}, distributionKernel{}, initializeKernel{}, mutateKernel{},
-                commitKernel{};
-            if (!Check(Api.ModuleGetFunction(&bootstrapKernel, MetropolisModule, "MetropolisBootstrapKernel"),
-                       "cuModuleGetFunction(MLT bootstrap)", result.Error) ||
-                !Check(Api.ModuleGetFunction(&distributionKernel, MetropolisModule,
-                                             "MetropolisDistributionKernel"),
-                       "cuModuleGetFunction(MLT distribution)", result.Error) ||
-                !Check(
-                    Api.ModuleGetFunction(&initializeKernel, MetropolisModule, "MetropolisInitializeKernel"),
-                    "cuModuleGetFunction(MLT initialization)", result.Error) ||
-                !Check(Api.ModuleGetFunction(&mutateKernel, MetropolisModule, "MetropolisMutateKernel"),
-                       "cuModuleGetFunction(MLT mutation)", result.Error) ||
-                !Check(Api.ModuleGetFunction(&commitKernel, MetropolisModule, "MetropolisCommitKernel"),
-                       "cuModuleGetFunction(MLT film)", result.Error))
-                return false;
-            struct Buffers
-            {
-                const Impl& Owner;
-                DeviceBuffer Emitters, Controls, Bootstrap, Cdf, Distribution, Chains, Pass, Statistics,
-                    Error;
-                ~Buffers()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Controls, &Bootstrap, &Cdf, &Distribution, &Chains,
-                                         &Pass, &Statistics, &Error})
-                        Owner.FreeBuffer(*buffer);
-                }
-            } buffers{*this};
-            const Arvo::RayTracing::MetropolisOptions& options = settings.Metropolis;
-            const uint32_t pixels = constants.Width * constants.Height;
-            const uint32_t fullPixels = constants.FullWidth * constants.FullHeight;
-            const uint32_t chains = std::min(options.ChainCount, fullPixels);
-            const uint32_t statisticsCapacity = std::max(chains, CudaMlt::BootstrapBatch);
-            if (!UploadBuffer(buffers.Emitters, emitters.Sources.data(),
-                              emitters.Sources.size() * sizeof(PackedEmitter), cancellation, result.Error) ||
-                !AllocateBuffer(buffers.Controls, sizeof(CudaMlt::Controls), result.Error) ||
-                !AllocateBuffer(buffers.Bootstrap,
-                                size_t(options.BootstrapSamples) * sizeof(CudaMlt::PathValue),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Cdf, size_t(options.BootstrapSamples) * sizeof(double),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Distribution, sizeof(CudaMlt::Distribution), result.Error) ||
-                !AllocateBuffer(buffers.Chains, size_t(chains) * sizeof(CudaMlt::Chain), result.Error) ||
-                !AllocateBuffer(buffers.Pass, size_t(pixels) * sizeof(CudaMlt::PassPixel), result.Error) ||
-                !AllocateBuffer(buffers.Statistics, size_t(statisticsCapacity) * sizeof(GroupStatistics),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Error, sizeof(uint32_t), result.Error))
-                return false;
-            CudaMlt::Controls controls{{emitters.Center.X, emitters.Center.Y, emitters.Center.Z},
-                                       emitters.Radius,
-                                       uint32_t(emitters.Sources.size()),
-                                       options.Seed ^ settings.SamplingSeed,
-                                       options.BootstrapSamples,
-                                       chains,
-                                       0,
-                                       0,
-                                       options.LargeStepProbability,
-                                       options.MutationScale};
-            std::vector<GroupStatistics> statistics(statisticsCapacity);
-            std::vector<uint32_t> targets(pixels, constants.TotalSamples);
-            uint32_t flags = 0;
-            // Keep every asynchronous host operand alive even when a later API fails.
-            struct TransferLifetime
-            {
-                const Impl& Owner;
-                ~TransferLifetime() { Owner.Api.StreamSynchronize(Owner.Stream); }
-            } retire{*this};
-            if (!UploadConstants(constants, result.Error) ||
-                !Check(Api.MemcpyHtoDAsync(SampleTargets.Pointer, targets.data(),
-                                           targets.size() * sizeof(uint32_t), Stream),
-                       "cuMemcpyHtoDAsync(MLT targets)", result.Error) ||
-                !Check(Api.MemsetD8Async(buffers.Error.Pointer, 0, buffers.Error.Size, Stream),
-                       "cuMemsetD8Async(MLT errors)", result.Error))
-                return false;
-            void* bootstrapArguments[] = {&Nodes.Pointer,
-                                          &PrimitiveRefs.Pointer,
-                                          &Triangles.Pointer,
-                                          &Spheres.Pointer,
-                                          &Materials.Pointer,
-                                          &TextureDescriptors.Pointer,
-                                          &TextureTexels.Pointer,
-                                          &buffers.Emitters.Pointer,
-                                          &Constants.Pointer,
-                                          &buffers.Controls.Pointer,
-                                          &buffers.Bootstrap.Pointer,
-                                          &buffers.Statistics.Pointer,
-                                          &buffers.Error.Pointer};
-            void* distributionArguments[] = {&buffers.Controls.Pointer, &buffers.Bootstrap.Pointer,
-                                             &buffers.Cdf.Pointer, &buffers.Distribution.Pointer,
-                                             &buffers.Error.Pointer};
-            void* initializeArguments[] = {&buffers.Controls.Pointer, &buffers.Bootstrap.Pointer,
-                                           &buffers.Cdf.Pointer, &buffers.Distribution.Pointer,
-                                           &buffers.Chains.Pointer};
-            void* mutationArguments[] = {&Nodes.Pointer,
-                                         &PrimitiveRefs.Pointer,
-                                         &Triangles.Pointer,
-                                         &Spheres.Pointer,
-                                         &Materials.Pointer,
-                                         &TextureDescriptors.Pointer,
-                                         &TextureTexels.Pointer,
-                                         &buffers.Emitters.Pointer,
-                                         &Constants.Pointer,
-                                         &buffers.Controls.Pointer,
-                                         &buffers.Distribution.Pointer,
-                                         &buffers.Chains.Pointer,
-                                         &buffers.Pass.Pointer,
-                                         &buffers.Statistics.Pointer,
-                                         &buffers.Error.Pointer};
-            void* commitArguments[] = {&Constants.Pointer, &buffers.Pass.Pointer, &Accumulation.Pointer,
-                                       &SampleCounts.Pointer, &buffers.Error.Pointer};
-            struct DispatchCallable
-            {
-                const Impl* capturedOwner;
-                const Detail::CancellationProbe& cancellation;
-                struct Buffers& buffers;
-                CudaMlt::Controls& controls;
-                RenderResult& result;
-                uint32_t& flags;
-                std::vector<GroupStatistics>& statistics;
-
-                bool operator()(CUfunction kernel, uint32_t lanes, void** arguments,
-                                          uint32_t statisticsCount) const
-                {
-                    if (cancellation())
-                        return false;
-                    uint32_t groups = (lanes + CudaMlt::ThreadsPerBlock - 1) / CudaMlt::ThreadsPerBlock;
-                    if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &controls, sizeof(controls), capturedOwner->Stream),
-                               "cuMemcpyHtoDAsync(MLT controls)", result.Error) ||
-                        !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, CudaMlt::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
-                                                arguments, nullptr),
-                               "cuLaunchKernel(MLT)", result.Error) ||
-                        !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                        result.Error) ||
-                        !capturedOwner->CheckInstanceError(result.Error))
-                        return false;
-                    if (flags)
-                    {
-                        result.Error = "CUDA MLT encountered invalid or nonfinite path/film arithmetic.";
-                        return false;
-                    }
-                    if (statisticsCount && !capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                                           size_t(statisticsCount) * sizeof(GroupStatistics),
-                                                           cancellation, result.Error))
-                        return false;
-                    for (uint32_t index = 0; index < statisticsCount; ++index)
-                    {
-                        result.Statistics.PrimaryRays += statistics[index].PrimaryRays;
-                        result.Statistics.ShadowRays += statistics[index].ShadowRays;
-                        result.Statistics.ReflectionRays += statistics[index].ReflectionRays;
-                        result.Statistics.PrimitiveTests += statistics[index].PrimitiveTests;
-                    }
-                    return true;
-                }
-            };
-            const DispatchCallable dispatch{this, cancellation, buffers, controls, result, flags, statistics};
-            for (uint32_t begin = 0; begin < options.BootstrapSamples; begin += CudaMlt::BootstrapBatch)
-            {
-                controls.Begin = begin;
-                controls.Count = std::min(CudaMlt::BootstrapBatch, options.BootstrapSamples - begin);
-                if (!dispatch(bootstrapKernel, controls.Count, bootstrapArguments, controls.Count))
-                    return false;
-            }
-            if (!dispatch(distributionKernel, 1, distributionArguments, 0) ||
-                !dispatch(initializeKernel, chains, initializeArguments, 0))
-                return false;
-            const uint32_t longestChain = (fullPixels + chains - 1) / chains;
-            for (uint32_t pass = 0; pass < constants.TotalSamples; ++pass)
-            {
-                if (cancellation())
-                    return false;
-                if (!Check(Api.MemsetD8Async(buffers.Pass.Pointer, 0, buffers.Pass.Size, Stream),
-                           "cuMemsetD8Async(MLT pass)", result.Error))
-                    return false;
-                for (uint32_t begin = 0; begin < longestChain; begin += CudaMlt::MutationsPerBatch)
-                {
-                    controls.Begin = begin;
-                    controls.Count = std::min(CudaMlt::MutationsPerBatch, longestChain - begin);
-                    if (!dispatch(mutateKernel, chains, mutationArguments, chains))
-                        return false;
-                }
-                if (!dispatch(commitKernel, pixels, commitArguments, 0))
-                    return false;
-            }
-            return true;
-        }
+                              RenderResult& result) const;
 
         bool RenderPhotons(const Scene& scene, const FrameConstants& constants,
                            const RenderSettings& settings, const Detail::CancellationProbe& cancellation,
-                           RenderResult& result) const
-        {
-            namespace Photon = CudaPhoton;
-            if (settings.MaxReflectionBounces > Photon::MaximumReflections || settings.Adaptive.Enabled ||
-                settings.Transport.Mis != MisHeuristic::None || !settings.ShadowsEnabled ||
-                settings.ShadowStrength != 1)
-            {
-                result.Error = "CUDA photon mapping requires fixed budgets, bounded depth, no connection MIS "
-                               "and full visibility.";
-                return false;
-            }
-            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
-                if (!(source.Flags & EmitterCastsShadows))
-                {
-                    result.Error = "CUDA photon mapping requires shadows on every emitter.";
-                    return false;
-                }
-            if (!PhotonModule &&
-                !Check(Api.ModuleLoadDataEx(&PhotonModule, Detail::CudaPhotonPtx, 0, nullptr, nullptr),
-                       "cuModuleLoadDataEx(Photon mapping)", result.Error))
-                return false;
-            CUfunction emit{}, index{}, camera{};
-            if (!Check(Api.ModuleGetFunction(&emit, PhotonModule, "PhotonEmitKernel"),
-                       "cuModuleGetFunction(Photon emit)", result.Error) ||
-                !Check(Api.ModuleGetFunction(&index, PhotonModule, "PhotonIndexKernel"),
-                       "cuModuleGetFunction(Photon index)", result.Error) ||
-                !Check(Api.ModuleGetFunction(&camera, PhotonModule, "PhotonCameraKernel"),
-                       "cuModuleGetFunction(Photon camera)", result.Error))
-                return false;
-            struct Buffers
-            {
-                const Impl& Owner;
-                DeviceBuffer Emitters, Controls, Photons, Heads, Statistics, Error;
-                ~Buffers()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Controls, &Photons, &Heads, &Statistics, &Error})
-                        Owner.FreeBuffer(*buffer);
-                }
-            } buffers{*this};
-            const Arvo::RayTracing::PhotonMappingOptions& options = settings.Photons;
-            uint32_t buckets = 1;
-            while (buckets < options.PhotonPaths)
-                buckets *= 2;
-            const uint32_t slotsPerPath = settings.MaxReflectionBounces + 1;
-            const uint32_t records = options.PhotonPaths * slotsPerPath;
-            const uint32_t pixels = constants.Width * constants.Height;
-            constexpr uint32_t StatisticsCapacity = std::max(Photon::EmissionBatch, Photon::CameraBatch);
-            if (!UploadBuffer(buffers.Emitters, sources.Sources.data(),
-                              sources.Sources.size() * sizeof(PackedEmitter), cancellation, result.Error) ||
-                !AllocateBuffer(buffers.Controls, sizeof(Photon::Controls), result.Error) ||
-                !AllocateBuffer(buffers.Photons, size_t(records) * sizeof(Photon::Photon), result.Error) ||
-                !AllocateBuffer(buffers.Heads, size_t(buckets) * sizeof(uint32_t), result.Error) ||
-                !AllocateBuffer(buffers.Statistics, size_t(StatisticsCapacity) * sizeof(GroupStatistics),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Error, sizeof(uint32_t), result.Error))
-                return false;
-            Photon::Controls control{{sources.Center.X, sources.Center.Y, sources.Center.Z},
-                                     sources.Radius,
-                                     double(sources.Radius) * options.RadiusScale,
-                                     uint32_t(sources.Sources.size()),
-                                     options.PhotonPaths,
-                                     slotsPerPath,
-                                     buckets,
-                                     options.Seed ^ settings.SamplingSeed,
-                                     (options.Caustics ? Photon::CausticEnabled : 0u) |
-                                         (options.Indirect ? Photon::IndirectEnabled : 0u)};
-            std::vector<GroupStatistics> statistics(StatisticsCapacity);
-            std::vector<uint32_t> targets(pixels, constants.TotalSamples);
-            uint32_t flags = 0;
-            struct TransferLifetime
-            {
-                const Impl& Owner;
-                ~TransferLifetime() { Owner.Api.StreamSynchronize(Owner.Stream); }
-            } retire{*this};
-            constexpr unsigned char EmptyBucketByte = 0xff;
-            if (!UploadConstants(constants, result.Error) ||
-                !Check(Api.MemcpyHtoDAsync(SampleTargets.Pointer, targets.data(),
-                                           targets.size() * sizeof(uint32_t), Stream),
-                       "cuMemcpyHtoDAsync(Photon targets)", result.Error) ||
-                !Check(Api.MemsetD8Async(buffers.Heads.Pointer, EmptyBucketByte, buffers.Heads.Size, Stream),
-                       "cuMemsetD8Async(Photon buckets)", result.Error) ||
-                !Check(Api.MemsetD8Async(buffers.Error.Pointer, 0, buffers.Error.Size, Stream),
-                       "cuMemsetD8Async(Photon errors)", result.Error))
-                return false;
-            void* emitArguments[] = {&Nodes.Pointer,           &PrimitiveRefs.Pointer,
-                                     &Triangles.Pointer,       &Spheres.Pointer,
-                                     &Materials.Pointer,       &TextureDescriptors.Pointer,
-                                     &TextureTexels.Pointer,   &buffers.Emitters.Pointer,
-                                     &Constants.Pointer,       &buffers.Controls.Pointer,
-                                     &buffers.Photons.Pointer, &buffers.Statistics.Pointer,
-                                     &buffers.Error.Pointer};
-            void* indexArguments[] = {&buffers.Controls.Pointer, &buffers.Photons.Pointer,
-                                      &buffers.Heads.Pointer, &buffers.Error.Pointer};
-            void* cameraArguments[] = {&Nodes.Pointer,
-                                       &PrimitiveRefs.Pointer,
-                                       &Triangles.Pointer,
-                                       &Spheres.Pointer,
-                                       &Materials.Pointer,
-                                       &TextureDescriptors.Pointer,
-                                       &TextureTexels.Pointer,
-                                       &buffers.Emitters.Pointer,
-                                       &Constants.Pointer,
-                                       &buffers.Controls.Pointer,
-                                       &buffers.Photons.Pointer,
-                                       &buffers.Heads.Pointer,
-                                       &Accumulation.Pointer,
-                                       &SampleCounts.Pointer,
-                                       &buffers.Statistics.Pointer,
-                                       &buffers.Error.Pointer};
-            struct DispatchCallable2
-            {
-                const Impl* capturedOwner;
-                const Detail::CancellationProbe& cancellation;
-                Photon::Controls& control;
-                struct Buffers& buffers;
-                RenderResult& result;
-                uint32_t& flags;
-                std::vector<GroupStatistics>& statistics;
-
-                bool operator()(CUfunction kernel, void** arguments, bool countStatistics) const
-                {
-                    if (cancellation())
-                        return false;
-                    const uint32_t groups =
-                        (control.Count + Photon::ThreadsPerBlock - 1) / Photon::ThreadsPerBlock;
-                    if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control), capturedOwner->Stream),
-                               "cuMemcpyHtoDAsync(Photon controls)", result.Error) ||
-                        !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, Photon::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
-                                                arguments, nullptr),
-                               "cuLaunchKernel(Photon mapping)", result.Error) ||
-                        !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                        result.Error) ||
-                        !capturedOwner->CheckInstanceError(result.Error))
-                        return false;
-                    if (flags)
-                    {
-                        result.Error = "CUDA photon mapping encountered invalid indexing or nonfinite transport.";
-                        return false;
-                    }
-                    if (countStatistics)
-                    {
-                        if (!capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                            size_t(control.Count) * sizeof(GroupStatistics), cancellation,
-                                            result.Error))
-                            return false;
-                        for (uint32_t lane = 0; lane < control.Count; ++lane)
-                        {
-                            result.Statistics.PrimaryRays += statistics[lane].PrimaryRays;
-                            result.Statistics.ReflectionRays += statistics[lane].ReflectionRays;
-                            result.Statistics.ShadowRays += statistics[lane].ShadowRays;
-                            result.Statistics.PrimitiveTests += statistics[lane].PrimitiveTests;
-                        }
-                    }
-                    return true;
-                }
-            };
-            const DispatchCallable2 dispatch{this, cancellation, control, buffers, result, flags, statistics};
-            // Light population, index and camera stages share one stream. Camera
-            // sampling starts only after every light record and bucket link exists.
-            for (uint32_t begin = 0; begin < options.PhotonPaths; begin += Photon::EmissionBatch)
-            {
-                control.Begin = begin;
-                control.Count = std::min(Photon::EmissionBatch, options.PhotonPaths - begin);
-                if (!dispatch(emit, emitArguments, true))
-                    return false;
-            }
-            for (uint32_t begin = 0; begin < records; begin += Photon::IndexBatch)
-            {
-                control.Begin = begin;
-                control.Count = std::min(Photon::IndexBatch, records - begin);
-                if (!dispatch(index, indexArguments, false))
-                    return false;
-            }
-            for (uint32_t sample = 0; sample < constants.TotalSamples; ++sample)
-                for (uint32_t begin = 0; begin < pixels; begin += Photon::CameraBatch)
-                {
-                    control.Begin = begin;
-                    control.Count = std::min(Photon::CameraBatch, pixels - begin);
-                    control.Sample = sample;
-                    if (!dispatch(camera, cameraArguments, true))
-                        return false;
-                }
-            return true;
-        }
+                           RenderResult& result) const;
 
         bool RenderProgressivePhotons(const Scene& scene, const FrameConstants& constants,
                                       const RenderSettings& settings,
                                       const Detail::CancellationProbe& cancellation,
-                                      RenderResult& result) const
-        {
-            namespace Ppm = CudaPpm;
-            if (settings.MaxReflectionBounces > Ppm::MaximumReflections || settings.Adaptive.Enabled ||
-                settings.Transport.Mis != MisHeuristic::None || !settings.ShadowsEnabled ||
-                settings.ShadowStrength != 1)
-            {
-                result.Error = "CUDA PPM requires fixed pass budgets, bounded depth, no connection MIS and "
-                               "full visibility.";
-                return false;
-            }
-            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
-                if (!(source.Flags & EmitterCastsShadows))
-                {
-                    result.Error = "CUDA PPM requires shadows on every emitter.";
-                    return false;
-                }
-            if (!ProgressivePhotonModule &&
-                !Check(Api.ModuleLoadDataEx(&ProgressivePhotonModule, Detail::CudaProgressivePhotonPtx, 0,
-                                            nullptr, nullptr),
-                       "cuModuleLoadDataEx(PPM)", result.Error))
-                return false;
-            CUfunction initialize{}, camera{}, index{}, photon{}, update{};
-            const std::pair<CUfunction*, const char*> entries[] = {{&initialize, "PpmInitializeKernel"},
-                                                                   {&camera, "PpmCameraKernel"},
-                                                                   {&index, "PpmIndexKernel"},
-                                                                   {&photon, "PpmPhotonKernel"},
-                                                                   {&update, "PpmUpdateKernel"}};
-            for (const std::pair<Arvo::RayTracing::CUfunc_st **, const char *>& entry : entries)
-                if (!Check(Api.ModuleGetFunction(entry.first, ProgressivePhotonModule, entry.second),
-                           "cuModuleGetFunction(PPM)", result.Error))
-                    return false;
-            struct Buffers
-            {
-                const Impl& Owner;
-                DeviceBuffer Emitters, Controls, Points, Pixels, Heads, Statistics, Error;
-                ~Buffers()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Controls, &Points, &Pixels, &Heads, &Statistics, &Error})
-                        Owner.FreeBuffer(*buffer);
-                }
-            } buffers{*this};
-            const uint32_t pixels = constants.Width * constants.Height;
-            uint32_t buckets = 1;
-            while (buckets < pixels)
-                buckets *= 2;
-            if (!UploadBuffer(buffers.Emitters, sources.Sources.data(),
-                              sources.Sources.size() * sizeof(PackedEmitter), cancellation, result.Error) ||
-                !AllocateBuffer(buffers.Controls, sizeof(Ppm::Controls), result.Error) ||
-                !AllocateBuffer(buffers.Points, size_t(pixels) * sizeof(Ppm::VisiblePoint), result.Error) ||
-                !AllocateBuffer(buffers.Pixels, size_t(pixels) * sizeof(Ppm::Pixel), result.Error) ||
-                !AllocateBuffer(buffers.Heads, size_t(buckets) * sizeof(uint32_t), result.Error) ||
-                !AllocateBuffer(buffers.Statistics, size_t(Ppm::TransportBatch) * sizeof(GroupStatistics),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Error, sizeof(uint32_t), result.Error))
-                return false;
-            const Arvo::RayTracing::ProgressivePhotonOptions& options = settings.ProgressivePhotons;
-            Ppm::Controls control{{sources.Center.X, sources.Center.Y, sources.Center.Z},
-                                  sources.Radius,
-                                  double(sources.Radius) * options.InitialRadiusScale,
-                                  options.Alpha,
-                                  uint32_t(sources.Sources.size()),
-                                  options.PathsPerPass,
-                                  buckets,
-                                  options.Seed ^ settings.SamplingSeed,
-                                  (options.Caustics ? Ppm::Caustics : 0u) |
-                                      (options.Indirect ? Ppm::Indirect : 0u)};
-            std::vector<GroupStatistics> statistics(Ppm::TransportBatch);
-            uint32_t flags = 0;
-            // Cancellation can leave asynchronous work in flight. Retire it before
-            // host upload sources and device resources leave their scopes.
-            struct TransferLifetime
-            {
-                const Impl& Owner;
-                ~TransferLifetime() { Owner.Api.StreamSynchronize(Owner.Stream); }
-            } retire{*this};
-            if (!UploadConstants(constants, result.Error) ||
-                !Check(Api.MemsetD8Async(buffers.Error.Pointer, 0, buffers.Error.Size, Stream),
-                       "cuMemsetD8Async(PPM errors)", result.Error))
-                return false;
-            void* initializeArguments[] = {&Constants.Pointer,      &buffers.Controls.Pointer,
-                                           &buffers.Pixels.Pointer, &buffers.Points.Pointer,
-                                           &Accumulation.Pointer,   &SampleCounts.Pointer,
-                                           &SampleTargets.Pointer,  &buffers.Error.Pointer};
-            void* cameraArguments[] = {&Nodes.Pointer,
-                                       &PrimitiveRefs.Pointer,
-                                       &Triangles.Pointer,
-                                       &Spheres.Pointer,
-                                       &Materials.Pointer,
-                                       &TextureDescriptors.Pointer,
-                                       &TextureTexels.Pointer,
-                                       &buffers.Emitters.Pointer,
-                                       &Constants.Pointer,
-                                       &buffers.Controls.Pointer,
-                                       &buffers.Points.Pointer,
-                                       &buffers.Pixels.Pointer,
-                                       &buffers.Statistics.Pointer,
-                                       &buffers.Error.Pointer};
-            void* indexArguments[] = {&Constants.Pointer,      &buffers.Controls.Pointer,
-                                      &buffers.Points.Pointer, &buffers.Pixels.Pointer,
-                                      &buffers.Heads.Pointer,  &buffers.Error.Pointer};
-            void* photonArguments[] = {&Nodes.Pointer,          &PrimitiveRefs.Pointer,
-                                       &Triangles.Pointer,      &Spheres.Pointer,
-                                       &Materials.Pointer,      &TextureDescriptors.Pointer,
-                                       &TextureTexels.Pointer,  &buffers.Emitters.Pointer,
-                                       &Constants.Pointer,      &buffers.Controls.Pointer,
-                                       &buffers.Points.Pointer, &buffers.Pixels.Pointer,
-                                       &buffers.Heads.Pointer,  &buffers.Statistics.Pointer,
-                                       &buffers.Error.Pointer};
-            void* updateArguments[] = {&Constants.Pointer,      &buffers.Controls.Pointer,
-                                       &buffers.Pixels.Pointer, &Accumulation.Pointer,
-                                       &SampleCounts.Pointer,   &buffers.Error.Pointer};
-            struct StageCallable
-            {
-                const Impl* capturedOwner;
-                const Detail::CancellationProbe& cancellation;
-                Ppm::Controls& control;
-                struct Buffers& buffers;
-                RenderResult& result;
-                uint32_t& flags;
-                std::vector<GroupStatistics>& statistics;
-
-                bool operator()(CUfunction kernel, void** arguments, uint32_t total, bool transport) const
-                {
-                    const uint32_t batch = transport ? Ppm::TransportBatch : Ppm::LinearBatch;
-                    for (uint32_t begin = 0; begin < total; begin += batch)
-                    {
-                        if (cancellation())
-                            return false;
-                        control.Begin = begin;
-                        control.Count = std::min(batch, total - begin);
-                        const uint32_t groups = (control.Count + Ppm::ThreadsPerBlock - 1) / Ppm::ThreadsPerBlock;
-                        if (!capturedOwner->Check(
-                                capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control), capturedOwner->Stream),
-                                "cuMemcpyHtoDAsync(PPM controls)", result.Error) ||
-                            !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, Ppm::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
-                                                    arguments, nullptr),
-                                   "cuLaunchKernel(PPM)", result.Error) ||
-                            !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                            result.Error) ||
-                            !capturedOwner->CheckInstanceError(result.Error))
-                            return false;
-                        if (flags)
-                        {
-                            result.Error =
-                                "CUDA PPM encountered invalid configuration, indexing or nonfinite transport.";
-                            return false;
-                        }
-                        if (transport)
-                        {
-                            if (!capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                                size_t(control.Count) * sizeof(GroupStatistics), cancellation,
-                                                result.Error))
-                                return false;
-                            for (uint32_t lane = 0; lane < control.Count; ++lane)
-                            {
-                                result.Statistics.PrimaryRays += statistics[lane].PrimaryRays;
-                                result.Statistics.ShadowRays += statistics[lane].ShadowRays;
-                                result.Statistics.ReflectionRays += statistics[lane].ReflectionRays;
-                                result.Statistics.PrimitiveTests += statistics[lane].PrimitiveTests;
-                            }
-                        }
-                    }
-                    return true;
-                }
-            };
-            const StageCallable stage{this, cancellation, control, buffers, result, flags, statistics};
-            if (!stage(initialize, initializeArguments, pixels, false))
-                return false;
-            constexpr unsigned char EmptyBucketByte = 0xff;
-            for (uint32_t pass = 0; pass < constants.TotalSamples; ++pass)
-            {
-                control.Pass = pass;
-                // One stream establishes camera -> index -> deposits -> update.
-                // Only incoming flux and visible points reset; N, R and tau persist.
-                if (!stage(camera, cameraArguments, pixels, true) ||
-                    !Check(
-                        Api.MemsetD8Async(buffers.Heads.Pointer, EmptyBucketByte, buffers.Heads.Size, Stream),
-                        "cuMemsetD8Async(PPM buckets)", result.Error) ||
-                    !stage(index, indexArguments, pixels, false) ||
-                    !stage(photon, photonArguments, options.PathsPerPass, true) ||
-                    !stage(update, updateArguments, pixels, false))
-                    return false;
-            }
-            return true;
-        }
+                                      RenderResult& result) const;
 
         bool RenderVcm(const Scene& scene, const FrameConstants& constants, const RenderSettings& settings,
-                       const Detail::CancellationProbe& cancellation, RenderResult& result) const
-        {
-            namespace Vcm = CudaVcm;
-            const Arvo::RayTracing::VertexConnectionMergingOptions& options = settings.Vcm;
-            if (settings.MaxReflectionBounces > Vcm::MaximumReflections || settings.Adaptive.Enabled ||
-                settings.Transport.RussianRoulette || !settings.ShadowsEnabled ||
-                settings.ShadowStrength != 1 ||
-                !ValidateVertexConnectionMergingOptions(options, result.Error))
-            {
-                if (result.Error.empty())
-                    result.Error =
-                        "CUDA VCM requires fixed passes/depth, at most 32 reflections, no adaptive "
-                        "stopping or roulette, and full visibility.";
-                return false;
-            }
-            if (uint64_t(options.LightPathsPerPass) * sizeof(Vcm::Path) > Vcm::MaximumPathCacheBytes)
-            {
-                result.Error =
-                    "CUDA VCM light paths exceed the 512 MiB path-cache budget; reduce paths per pass.";
-                return false;
-            }
-            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
-                if (!(source.Flags & EmitterCastsShadows))
-                {
-                    result.Error = "CUDA VCM requires shadow casting on every emitter.";
-                    return false;
-                }
-            if (!VcmModule &&
-                !Check(Api.ModuleLoadDataEx(&VcmModule, Detail::CudaVcmPtx, 0, nullptr, nullptr),
-                       "cuModuleLoadDataEx(VCM)", result.Error))
-                return false;
-            CUfunction initialize{}, traceLight{}, traceCamera{}, buildIndex{}, sortIndex{}, buildRanges{},
-                cameraEstimate{}, splatEstimate{}, commit{};
-            const std::pair<CUfunction*, const char*> kernels[] = {
-                {&initialize, "VcmInitializeFrameKernel"},
-                {&traceLight, "VcmTraceLightPathsKernel"},
-                {&traceCamera, "VcmTraceCameraPathsKernel"},
-                {&buildIndex, "VcmBuildIndexKernel"},
-                {&sortIndex, "VcmSortIndexKernel"},
-                {&buildRanges, "VcmBuildRangesKernel"},
-                {&cameraEstimate, "VcmCameraEstimateKernel"},
-                {&splatEstimate, "VcmSplatEstimateKernel"},
-                {&commit, "VcmCommitPassKernel"}};
-            for (const std::pair<Arvo::RayTracing::CUfunc_st **, const char *>& kernel : kernels)
-                if (!Check(Api.ModuleGetFunction(kernel.first, VcmModule, kernel.second),
-                           "cuModuleGetFunction(VCM)", result.Error))
-                    return false;
-            struct Buffers
-            {
-                const Impl& Owner;
-                DeviceBuffer Emitters, Walks, Controls, Lights, Cameras, LensRoot, Index, Ranges, Splats,
-                    Pixels, Statistics, Error;
-                ~Buffers()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Emitters, &Walks, &Controls, &Lights, &Cameras, &LensRoot, &Index,
-                                         &Ranges, &Splats, &Pixels, &Statistics, &Error})
-                        Owner.FreeBuffer(*buffer);
-                }
-            } buffers{*this};
-            Vcm::WalkControls walk{{sources.Center.X, sources.Center.Y, sources.Center.Z},
-                                   sources.Radius,
-                                   uint32_t(sources.Sources.size()),
-                                   0,
-                                   0,
-                                   options.Seed ^ settings.SamplingSeed,
-                                   0,
-                                   settings.MaxReflectionBounces + 3,
-                                   {}};
-            const uint32_t vertices = options.LightPathsPerPass * (walk.VertexLimit - 2);
-            uint32_t capacity = 1;
-            while (capacity < vertices)
-                capacity *= 2;
-            const Vcm::FrameControls control{double(sources.Radius) * options.InitialRadiusScale,
-                                             options.Alpha,
-                                             options.LightPathsPerPass,
-                                             capacity,
-                                             capacity,
-                                             uint32_t(settings.Transport.Mis),
-                                             settings.Transport.NextEventEstimation ? 1u : 0u,
-                                             {}};
-            const uint32_t pixels = constants.Width * constants.Height;
-            if (!UploadBuffer(buffers.Emitters, sources.Sources.data(),
-                              sources.Sources.size() * sizeof(PackedEmitter), cancellation, result.Error) ||
-                !UploadBuffer(buffers.Controls, &control, sizeof(control), cancellation, result.Error) ||
-                !AllocateBuffer(buffers.Walks, sizeof(walk), result.Error) ||
-                !AllocateBuffer(buffers.Lights, size_t(options.LightPathsPerPass) * sizeof(Vcm::Path),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Cameras, size_t(Vcm::TransportBatch) * sizeof(Vcm::Path),
-                                result.Error) ||
-                !AllocateBuffer(buffers.LensRoot, sizeof(Vcm::Path), result.Error) ||
-                !AllocateBuffer(buffers.Index, size_t(capacity) * sizeof(Vcm::IndexEntry), result.Error) ||
-                !AllocateBuffer(buffers.Ranges, size_t(control.Buckets) * sizeof(Vcm::BucketRange),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Splats, size_t(vertices) * sizeof(Vcm::Contribution), result.Error) ||
-                !AllocateBuffer(buffers.Pixels, size_t(pixels) * sizeof(Vcm::PixelState), result.Error) ||
-                !AllocateBuffer(buffers.Statistics, size_t(Vcm::TransportBatch) * sizeof(GroupStatistics),
-                                result.Error) ||
-                !AllocateBuffer(buffers.Error, sizeof(uint32_t), result.Error))
-                return false;
-            uint32_t flags = 0, span = 0, stride = 0;
-            CUdeviceptr lightDestination = buffers.Lights.Pointer;
-            std::vector<GroupStatistics> statistics(Vcm::TransportBatch);
-            // Host transfer storage outlives asynchronous commands, even when a
-            // cancellation interrupts the next readback. All pass storage is per job.
-            struct TransferLifetime
-            {
-                const Impl& Owner;
-                ~TransferLifetime() { Owner.Api.StreamSynchronize(Owner.Stream); }
-            } retire{*this};
-            if (!UploadConstants(constants, result.Error) ||
-                !Check(Api.MemsetD8Async(buffers.Error.Pointer, 0, buffers.Error.Size, Stream),
-                       "cuMemsetD8Async(VCM errors)", result.Error))
-                return false;
-            void* initializeArgs[] = {
-                &Constants.Pointer,      &buffers.Walks.Pointer,    &buffers.Controls.Pointer,
-                &buffers.Pixels.Pointer, &buffers.LensRoot.Pointer, &Accumulation.Pointer,
-                &SampleCounts.Pointer,   &SampleTargets.Pointer,    &buffers.Error.Pointer};
-            void* lightArgs[] = {
-                &Nodes.Pointer,         &PrimitiveRefs.Pointer,    &Triangles.Pointer,
-                &Spheres.Pointer,       &Materials.Pointer,        &TextureDescriptors.Pointer,
-                &TextureTexels.Pointer, &buffers.Emitters.Pointer, &Constants.Pointer,
-                &buffers.Walks.Pointer, &lightDestination,         &buffers.Statistics.Pointer,
-                &buffers.Error.Pointer};
-            void* cameraWalkArgs[] = {
-                &Nodes.Pointer,         &PrimitiveRefs.Pointer,    &Triangles.Pointer,
-                &Spheres.Pointer,       &Materials.Pointer,        &TextureDescriptors.Pointer,
-                &TextureTexels.Pointer, &buffers.Emitters.Pointer, &Constants.Pointer,
-                &buffers.Walks.Pointer, &buffers.Cameras.Pointer,  &buffers.Statistics.Pointer,
-                &buffers.Error.Pointer};
-            void* indexArgs[] = {&buffers.Walks.Pointer, &buffers.Controls.Pointer, &buffers.Lights.Pointer,
-                                 &buffers.Index.Pointer, &buffers.Ranges.Pointer,   &buffers.Error.Pointer};
-            void* sortArgs[] = {&buffers.Walks.Pointer, &buffers.Controls.Pointer, &buffers.Index.Pointer,
-                                &span, &stride};
-            void* rangeArgs[] = {&buffers.Walks.Pointer, &buffers.Controls.Pointer, &buffers.Index.Pointer,
-                                 &buffers.Ranges.Pointer, &buffers.Error.Pointer};
-            void* cameraArgs[] = {
-                &Nodes.Pointer,           &PrimitiveRefs.Pointer,      &Triangles.Pointer,
-                &Spheres.Pointer,         &Materials.Pointer,          &TextureDescriptors.Pointer,
-                &TextureTexels.Pointer,   &buffers.Emitters.Pointer,   &Constants.Pointer,
-                &buffers.Walks.Pointer,   &buffers.Controls.Pointer,   &buffers.Lights.Pointer,
-                &buffers.Cameras.Pointer, &buffers.Index.Pointer,      &buffers.Ranges.Pointer,
-                &buffers.Pixels.Pointer,  &buffers.Statistics.Pointer, &buffers.Error.Pointer};
-            void* splatArgs[] = {&Nodes.Pointer,
-                                 &PrimitiveRefs.Pointer,
-                                 &Triangles.Pointer,
-                                 &Spheres.Pointer,
-                                 &Materials.Pointer,
-                                 &TextureDescriptors.Pointer,
-                                 &TextureTexels.Pointer,
-                                 &buffers.Emitters.Pointer,
-                                 &Constants.Pointer,
-                                 &buffers.Walks.Pointer,
-                                 &buffers.Controls.Pointer,
-                                 &buffers.Lights.Pointer,
-                                 &buffers.LensRoot.Pointer,
-                                 &buffers.Index.Pointer,
-                                 &buffers.Splats.Pointer,
-                                 &buffers.Statistics.Pointer,
-                                 &buffers.Error.Pointer};
-            void* commitArgs[] = {&Constants.Pointer,     &buffers.Walks.Pointer,  &buffers.Controls.Pointer,
-                                  &buffers.Index.Pointer, &buffers.Splats.Pointer, &buffers.Pixels.Pointer,
-                                  &Accumulation.Pointer,  &SampleCounts.Pointer,   &buffers.Error.Pointer};
-            struct LaunchCallable
-            {
-                const Impl* capturedOwner;
-                const Detail::CancellationProbe& cancellation;
-                Vcm::WalkControls& walk;
-                struct Buffers& buffers;
-                RenderResult& result;
-                uint32_t& flags;
-                std::vector<GroupStatistics>& statistics;
-
-                bool operator()(CUfunction kernel, void** args, bool transport) const
-                {
-                    if (cancellation())
-                        return false;
-                    const unsigned groups =
-                        (walk.Count + Vcm::WalkThreadsPerBlock - 1) / Vcm::WalkThreadsPerBlock;
-                    if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Walks.Pointer, &walk, sizeof(walk), capturedOwner->Stream),
-                               "cuMemcpyHtoDAsync(VCM controls)", result.Error) ||
-                        !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, Vcm::WalkThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
-                                                args, nullptr),
-                               "cuLaunchKernel(VCM)", result.Error) ||
-                        !capturedOwner->DownloadBuffer(&flags, buffers.Error.Pointer, sizeof(flags), cancellation,
-                                        result.Error) ||
-                        !capturedOwner->CheckInstanceError(result.Error))
-                        return false;
-                    if (flags)
-                    {
-                        result.Error =
-                            "CUDA VCM encountered invalid configuration, indexing or nonfinite transport.";
-                        return false;
-                    }
-                    if (transport)
-                    {
-                        if (!capturedOwner->DownloadBuffer(statistics.data(), buffers.Statistics.Pointer,
-                                            size_t(walk.Count) * sizeof(GroupStatistics), cancellation,
-                                            result.Error))
-                            return false;
-                        for (unsigned i = 0; i < walk.Count; ++i)
-                        {
-                            result.Statistics.PrimaryRays += statistics[i].PrimaryRays;
-                            result.Statistics.ReflectionRays += statistics[i].ReflectionRays;
-                            result.Statistics.ShadowRays += statistics[i].ShadowRays;
-                            result.Statistics.PrimitiveTests += statistics[i].PrimitiveTests;
-                        }
-                    }
-                    return true;
-                }
-            };
-            const LaunchCallable launch{this, cancellation, walk, buffers, result, flags, statistics};
-            struct StageCallable3
-            {
-                Vcm::WalkControls& walk;
-                CUdeviceptr& lightDestination;
-                struct Buffers& buffers;
-                const LaunchCallable& launch;
-
-                bool operator()(CUfunction kernel, void** args, uint32_t total, bool transport) const
-                {
-                    const uint32_t batch = transport ? Vcm::TransportBatch : Vcm::LinearBatch;
-                    for (uint32_t begin = 0; begin < total; begin += batch)
-                    {
-                        walk.Begin = begin;
-                        walk.Count = std::min(batch, total - begin);
-                        lightDestination = buffers.Lights.Pointer + size_t(begin) * sizeof(Vcm::Path);
-                        if (!launch(kernel, args, transport))
-                            return false;
-                    }
-                    return true;
-                }
-            };
-            const StageCallable3 stage{walk, lightDestination, buffers, launch};
-            struct SortCallable
-            {
-                uint32_t& span;
-                uint32_t& capacity;
-                uint32_t& stride;
-                const StageCallable3& stage;
-                CUfunction& sortIndex;
-                void * (&sortArgs)[5];
-
-                bool operator()() const
-                {
-                    for (span = 2; span <= capacity; span *= 2)
-                        for (stride = span / 2; stride; stride /= 2)
-                            if (!stage(sortIndex, sortArgs, capacity, false))
-                                return false;
-                    return true;
-                }
-            };
-            const SortCallable sort{span, capacity, stride, stage, sortIndex, sortArgs};
-            if (!stage(initialize, initializeArgs, pixels, false))
-                return false;
-            for (walk.Pass = 0; walk.Pass < constants.TotalSamples; ++walk.Pass)
-            {
-                if (!stage(traceLight, lightArgs, options.LightPathsPerPass, true) ||
-                    !stage(buildIndex, indexArgs, std::max(capacity, control.Buckets), false) || !sort() ||
-                    !stage(buildRanges, rangeArgs, capacity, false))
-                    return false;
-                for (uint32_t begin = 0; begin < pixels; begin += Vcm::TransportBatch)
-                {
-                    walk.Begin = begin;
-                    walk.Count = std::min(Vcm::TransportBatch, pixels - begin);
-                    if (!launch(traceCamera, cameraWalkArgs, true) ||
-                        !launch(cameraEstimate, cameraArgs, true))
-                        return false;
-                }
-                if (!stage(splatEstimate, splatArgs, capacity, true) || !sort() ||
-                    !stage(commit, commitArgs, pixels, false))
-                    return false;
-            }
-            return true;
-        }
+                       const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
         bool RenderPointGi(const Scene& scene, const FrameConstants& constants,
                            const RenderSettings& settings, const Detail::CancellationProbe& cancellation,
-                           RenderResult& result) const
-        {
-            namespace G = CudaPointGi;
-            if (!ValidatePointGiOptions(settings.PointGi, result.Error) ||
-                !ValidateTransportOptions(settings.Integrator, settings.Transport, result.Error))
-                return false;
-            if (settings.MaxReflectionBounces > G::MaximumReflections || settings.Adaptive.Enabled ||
-                !settings.ShadowsEnabled || settings.ShadowStrength != 1)
-            {
-                result.Error =
-                    "CUDA Point GI requires bounded diffuse orders, fixed budgets and full visibility.";
-                return false;
-            }
-            const Arvo::RayTracing::PreparedEmissionScene sources = CudaEmissionHost::PrepareEmitters(scene);
-            for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
-                if (!(source.Flags & EmitterCastsShadows))
-                {
-                    result.Error = "CUDA Point GI requires shadows on every source.";
-                    return false;
-                }
-            if (sources.Sources.size() > MaximumUniformEmitters)
-            {
-                result.Error = "CUDA Point GI source catalog exceeds uniform selection precision.";
-                return false;
-            }
-            G::GeometryCache geometry;
-            if (settings.MaxReflectionBounces &&
-                !G::BuildGeometry(scene, settings.PointGi, geometry, cancellation, result.Error))
-                return false;
-            if (!PointGiModule &&
-                !Check(Api.ModuleLoadDataEx(&PointGiModule, Detail::CudaPointGiPtx, 0, nullptr, nullptr),
-                       "cuModuleLoadDataEx(Point GI)", result.Error))
-                return false;
-            CUfunction bake{}, camera{};
-            if (!Check(Api.ModuleGetFunction(&bake, PointGiModule, "PointGiBakeKernel"),
-                       "cuModuleGetFunction(Point GI bake)", result.Error) ||
-                !Check(Api.ModuleGetFunction(&camera, PointGiModule, "PointGiCameraKernel"),
-                       "cuModuleGetFunction(Point GI camera)", result.Error))
-                return false;
-            G::Controls control{};
-            control.Surfels = uint32_t(geometry.Surfels.size());
-            control.Nodes = uint32_t(geometry.Nodes.size());
-            control.Sources = uint32_t(sources.Sources.size());
-            control.Seed = settings.PointGi.Seed ^ settings.SamplingSeed;
-            control.DirectSamples = settings.PointGi.DirectSamples;
-            control.GatherSamples = settings.PointGi.GatherSamples;
-            const uint32_t pixels = constants.Width * constants.Height;
-            std::vector<uint32_t> targets(pixels, settings.SamplesPerPixel);
-            std::vector<GroupStatistics> work(G::TransportBatch);
-            uint32_t flags = 0;
-            // Drain outstanding transfers before their host storage or device
-            // buffers leave scope, including cancellation and launch failures.
-            struct Buffers
-            {
-                const Impl& Owner;
-                DeviceBuffer Sources, Points, Tree, Order, Controls, Previous, Next, Total, Statistics,
-                    Errors;
-                ~Buffers()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (Arvo::RayTracing::DeviceBuffer* buffer : {&Sources, &Points, &Tree, &Order, &Controls, &Previous, &Next,
-                                         &Total, &Statistics, &Errors})
-                        Owner.FreeBuffer(*buffer);
-                }
-            } buffers{*this};
-            const size_t radianceBytes = geometry.Surfels.size() * sizeof(G::Radiance);
-            if (!UploadBuffer(buffers.Sources, sources.Sources.data(),
-                              sources.Sources.size() * sizeof(PackedEmitter), cancellation, result.Error) ||
-                !UploadBuffer(buffers.Points, geometry.Surfels.data(),
-                              geometry.Surfels.size() * sizeof(G::Surfel), cancellation, result.Error) ||
-                !UploadBuffer(buffers.Tree, geometry.Nodes.data(), geometry.Nodes.size() * sizeof(G::Node),
-                              cancellation, result.Error) ||
-                !UploadBuffer(buffers.Order, geometry.Order.data(), geometry.Order.size() * sizeof(uint32_t),
-                              cancellation, result.Error) ||
-                !AllocateBuffer(buffers.Controls, sizeof(control), result.Error) ||
-                !AllocateBuffer(buffers.Previous, radianceBytes, result.Error) ||
-                !AllocateBuffer(buffers.Next, radianceBytes, result.Error) ||
-                !AllocateBuffer(buffers.Total, radianceBytes, result.Error) ||
-                !AllocateBuffer(buffers.Statistics, work.size() * sizeof(GroupStatistics), result.Error) ||
-                !AllocateBuffer(buffers.Errors, sizeof(flags), result.Error))
-                return false;
-            if (!UploadConstants(constants, result.Error) ||
-                !Check(Api.MemcpyHtoDAsync(SampleTargets.Pointer, targets.data(),
-                                           targets.size() * sizeof(uint32_t), Stream),
-                       "cuMemcpyHtoDAsync(Point GI sample targets)", result.Error) ||
-                !Check(Api.MemsetD8Async(buffers.Errors.Pointer, 0, sizeof(flags), Stream),
-                       "cuMemsetD8Async(Point GI errors)", result.Error))
-                return false;
-            CUdeviceptr previous = buffers.Previous.Pointer, next = buffers.Next.Pointer;
-            void* bakeArguments[] = {&Nodes.Pointer,
-                                     &PrimitiveRefs.Pointer,
-                                     &Triangles.Pointer,
-                                     &Spheres.Pointer,
-                                     &Materials.Pointer,
-                                     &TextureDescriptors.Pointer,
-                                     &TextureTexels.Pointer,
-                                     &buffers.Sources.Pointer,
-                                     &Constants.Pointer,
-                                     &buffers.Controls.Pointer,
-                                     &buffers.Points.Pointer,
-                                     &buffers.Tree.Pointer,
-                                     &buffers.Order.Pointer,
-                                     &previous,
-                                     &next,
-                                     &buffers.Total.Pointer,
-                                     &buffers.Statistics.Pointer,
-                                     &buffers.Errors.Pointer};
-            void* cameraArguments[] = {&Nodes.Pointer,
-                                       &PrimitiveRefs.Pointer,
-                                       &Triangles.Pointer,
-                                       &Spheres.Pointer,
-                                       &Materials.Pointer,
-                                       &TextureDescriptors.Pointer,
-                                       &TextureTexels.Pointer,
-                                       &buffers.Sources.Pointer,
-                                       &Constants.Pointer,
-                                       &buffers.Controls.Pointer,
-                                       &buffers.Points.Pointer,
-                                       &buffers.Tree.Pointer,
-                                       &buffers.Order.Pointer,
-                                       &buffers.Total.Pointer,
-                                       &Accumulation.Pointer,
-                                       &SampleCounts.Pointer,
-                                       &buffers.Statistics.Pointer,
-                                       &buffers.Errors.Pointer};
-            struct StageCallable2
-            {
-                const Impl* capturedOwner;
-                G::Controls& control;
-                const Detail::CancellationProbe& cancellation;
-                struct Buffers& buffers;
-                RenderResult& result;
-                uint32_t& flags;
-                std::vector<GroupStatistics>& work;
-
-                bool operator()(CUfunction kernel, void** arguments, uint32_t population,
-                                       uint32_t samples) const
-                {
-                    for (control.SampleBegin = 0; control.SampleBegin < samples;
-                         control.SampleBegin += G::SamplesPerDispatch)
-                    {
-                        control.SampleCount = std::min(G::SamplesPerDispatch, samples - control.SampleBegin);
-                        for (control.Begin = 0; control.Begin < population; control.Begin += G::TransportBatch)
-                        {
-                            if (cancellation())
-                                return false;
-                            control.Count = std::min(G::TransportBatch, population - control.Begin);
-                            const uint32_t groups = (control.Count + G::ThreadsPerBlock - 1) / G::ThreadsPerBlock;
-                            if (!capturedOwner->Check(capturedOwner->Api.MemcpyHtoDAsync(buffers.Controls.Pointer, &control, sizeof(control),
-                                                           capturedOwner->Stream),
-                                       "cuMemcpyHtoDAsync(Point GI controls)", result.Error) ||
-                                !capturedOwner->Check(capturedOwner->Api.LaunchKernel(kernel, groups, 1, 1, G::ThreadsPerBlock, 1, 1, 0, capturedOwner->Stream,
-                                                        arguments, nullptr),
-                                       "cuLaunchKernel(Point GI)", result.Error) ||
-                                !capturedOwner->DownloadBuffer(&flags, buffers.Errors.Pointer, sizeof(flags), cancellation,
-                                                result.Error) ||
-                                !capturedOwner->CheckInstanceError(result.Error))
-                                return false;
-                            if (flags)
-                            {
-                                result.Error =
-                                    "CUDA Point GI reported invalid controls, indexing or nonfinite transport.";
-                                return false;
-                            }
-                            if (!capturedOwner->DownloadBuffer(work.data(), buffers.Statistics.Pointer,
-                                                size_t(control.Count) * sizeof(GroupStatistics), cancellation,
-                                                result.Error))
-                                return false;
-                            for (uint32_t lane = 0; lane < control.Count; ++lane)
-                            {
-                                result.Statistics.PrimaryRays += work[lane].PrimaryRays;
-                                result.Statistics.ShadowRays += work[lane].ShadowRays;
-                                result.Statistics.ReflectionRays += work[lane].ReflectionRays;
-                                result.Statistics.PrimitiveTests += work[lane].PrimitiveTests;
-                            }
-                        }
-                    }
-                    return true;
-                }
-            };
-            const StageCallable2 stage{this, control, cancellation, buffers, result, flags, work};
-            for (control.Order = 0; control.Order < settings.MaxReflectionBounces; ++control.Order)
-            {
-                if (!stage(bake, bakeArguments, control.Surfels,
-                           control.Order ? control.GatherSamples : control.DirectSamples))
-                    return false;
-                // Every surfel and sample window has finished before the next
-                // order can read this buffer. Total receives each order once.
-                std::swap(previous, next);
-            }
-            return stage(camera, cameraArguments, pixels, settings.SamplesPerPixel);
-        }
+                           RenderResult& result) const;
 
         bool MicropolygonPassNative(MicropolygonData::Controls controls,
                                     const std::vector<MicropolygonData::Patch>& patches,
@@ -3242,15 +2156,13 @@ namespace RayTracing
             namespace M = MicropolygonData;
             if (!Check(Api.CtxSetCurrent(Context), "Selecting CUDA dicing context", error))
                 return false;
-            if (!DicingModule &&
-                !Check(Api.ModuleLoadDataEx(&DicingModule, Detail::CudaMicropolygonPtx, 0, nullptr, nullptr),
-                       "Loading CUDA dicing program", error))
-                return false;
             CUfunction kernel{};
-            if (!Check(Api.ModuleGetFunction(&kernel, DicingModule, "DiceMicropolygons"),
-                       "Resolving CUDA dicing kernel", error))
+            if (!EnsureKernels(DicingModule, Detail::CudaMicropolygonPtx,
+                               {{kernel, "DiceMicropolygons"}}, error))
+            {
                 return false;
-            constexpr uint32_t Patches = 0, Ranges = 1, Output = 2, BufferCount = 3;
+            }
+            constexpr uint32_t Patches = 0, Ranges = 1, DicedWords = 2, BufferCount = 3;
             struct Storage
             {
                 const Impl& Owner;
@@ -3269,8 +2181,8 @@ namespace RayTracing
                               error) ||
                 !UploadBuffer(buffers[Ranges], ranges.empty() ? &empty : ranges.data(),
                               std::max(size_t(1), ranges.size()) * sizeof(M::Range), cancelled, error) ||
-                !AllocateBuffer(buffers[Output], outputBytes, error) ||
-                !Check(Api.MemsetD8Async(buffers[Output].Pointer, 0, outputBytes, Stream),
+                !AllocateBuffer(buffers[DicedWords], outputBytes, error) ||
+                !Check(Api.MemsetD8Async(buffers[DicedWords].Pointer, 0, outputBytes, Stream),
                        "Clearing CUDA dicing output", error))
                 return false;
             constexpr uint32_t BatchItems = 16384, Threads = 64;
@@ -3281,7 +2193,7 @@ namespace RayTracing
                     return false;
                 controls.Dispatch.Y = std::min(BatchItems, population - controls.Dispatch.X);
                 void* arguments[]{&controls, &buffers[Patches].Pointer, &buffers[Ranges].Pointer,
-                                  &buffers[Output].Pointer};
+                                  &buffers[DicedWords].Pointer};
                 if (!Check(Api.LaunchKernel(kernel, (controls.Dispatch.Y + Threads - 1) / Threads, 1, 1,
                                             Threads, 1, 1, 0, Stream, arguments, nullptr),
                            "Dispatching CUDA micropolygons", error) ||
@@ -3289,7 +2201,7 @@ namespace RayTracing
                     return false;
             }
             if (cancelled() ||
-                !Check(Api.MemcpyDtoHAsync(words.data(), buffers[Output].Pointer, outputBytes, Stream),
+                !Check(Api.MemcpyDtoHAsync(words.data(), buffers[DicedWords].Pointer, outputBytes, Stream),
                        "Reading CUDA micropolygons", error) ||
                 !Check(Api.StreamSynchronize(Stream), "Waiting for CUDA dicing output", error))
                 return false;
@@ -3300,377 +2212,27 @@ namespace RayTracing
             TemporalData::Controls controls, const std::vector<TemporalPixel>& current,
             const std::vector<GeometryGuide>& guides, const std::vector<TemporalPixel>& previous,
             const std::vector<GeometryGuide>& oldGuides, const Detail::CancellationProbe& cancelled,
-            std::vector<TemporalPixel>& result, Image& display, std::string& error) const
-        {
-            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(temporal reconstruction)", error))
-                return false;
-            if (!TemporalDenoiseModule &&
-                !Check(Api.ModuleLoadDataEx(&TemporalDenoiseModule, Detail::CudaTemporalDenoisePtx, 0,
-                                            nullptr, nullptr),
-                       "cuModuleLoadDataEx(temporal reconstruction)", error))
-                return false;
-            CUfunction kernel{};
-            if (!Check(Api.ModuleGetFunction(&kernel, TemporalDenoiseModule, "ArvoTemporalDenoise"),
-                       "cuModuleGetFunction(temporal reconstruction)", error))
-                return false;
-            const uint32_t count = controls.Width * controls.Height;
-            const size_t colorBytes = size_t(count) * sizeof(TemporalPixel),
-                         displayBytes = size_t(count) * sizeof(uint32_t);
-            std::vector<TemporalPixel> filtered(count);
-            Image encoded(controls.Width, controls.Height);
-            const TemporalPixel emptyColor{};
-            const GeometryGuide emptyGuide{};
-            uint32_t failure = 0;
-            constexpr size_t Current = 0, Guides = 1, Previous = 2, OldGuides = 3, ColorOutput = 4,
-                             Display = 5, Errors = 6, BufferCount = 7;
-            struct Storage
-            {
-                const Impl& Owner;
-                DeviceBuffer Buffers[BufferCount];
-                ~Storage()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    for (Arvo::RayTracing::DeviceBuffer& buffer : Buffers)
-                        Owner.FreeBuffer(buffer);
-                }
-            } storage{*this};
-            DeviceBuffer (&buffers)[BufferCount] = storage.Buffers;
-            if (!UploadBuffer(buffers[Current], current.data(), current.size() * sizeof(current[0]),
-                              cancelled, error) ||
-                !UploadBuffer(buffers[Guides], guides.data(), guides.size() * sizeof(guides[0]), cancelled,
-                              error) ||
-                !UploadBuffer(buffers[Previous], previous.empty() ? &emptyColor : previous.data(),
-                              previous.empty() ? sizeof(emptyColor) : previous.size() * sizeof(previous[0]),
-                              cancelled, error) ||
-                !UploadBuffer(buffers[OldGuides], oldGuides.empty() ? &emptyGuide : oldGuides.data(),
-                              oldGuides.empty() ? sizeof(emptyGuide)
-                                                : oldGuides.size() * sizeof(oldGuides[0]),
-                              cancelled, error) ||
-                !AllocateBuffer(buffers[ColorOutput], colorBytes, error) ||
-                !AllocateBuffer(buffers[Display], displayBytes, error) ||
-                !AllocateBuffer(buffers[Errors], sizeof(failure), error) ||
-                !Check(Api.MemsetD8Async(buffers[Errors].Pointer, 0, sizeof(failure), Stream),
-                       "Clearing CUDA temporal status", error))
-                return false;
-            constexpr uint32_t Batch = 16384, Threads = 64;
-            for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
-            {
-                if (cancelled())
-                    return false;
-                controls.Count = std::min(Batch, count - controls.Begin);
-                void* arguments[] = {&buffers[Current].Pointer,     &buffers[Guides].Pointer,
-                                     &buffers[Previous].Pointer,    &buffers[OldGuides].Pointer,
-                                     &buffers[ColorOutput].Pointer, &buffers[Display].Pointer,
-                                     &buffers[Errors].Pointer,      &controls};
-                if (!Check(Api.LaunchKernel(kernel, (controls.Count + Threads - 1) / Threads, 1, 1, Threads,
-                                            1, 1, 0, Stream, arguments, nullptr),
-                           "Launching CUDA temporal reconstruction", error) ||
-                    !Check(Api.MemcpyDtoHAsync(&failure, buffers[Errors].Pointer, sizeof(failure), Stream),
-                           "Reading CUDA temporal status", error) ||
-                    !Check(Api.StreamSynchronize(Stream), "Waiting for CUDA temporal reconstruction", error))
-                    return false;
-                if (failure)
-                {
-                    error = "CUDA temporal reconstruction reported invalid configuration or radiance";
-                    return false;
-                }
-            }
-            if (cancelled())
-                return false;
-            if (!Check(Api.MemcpyDtoHAsync(filtered.data(), buffers[ColorOutput].Pointer, colorBytes, Stream),
-                       "Reading CUDA temporal radiance", error) ||
-                !Check(Api.MemcpyDtoHAsync(encoded.GetPixelsRGBA8().data(), buffers[Display].Pointer,
-                                           displayBytes, Stream),
-                       "Reading CUDA temporal display", error) ||
-                !Check(Api.StreamSynchronize(Stream), "Waiting for CUDA temporal readback", error))
-                return false;
-            if (cancelled())
-                return false;
-            result = std::move(filtered);
-            display = std::move(encoded);
-            return true;
-        }
+            std::vector<TemporalPixel>& result, Image& display, std::string& error) const;
 
-        template <class Output>
+        template <class GuideOutput>
         bool GeometryGuideStage(GeometryGuideData::Controls controls,
                                 const std::vector<GeometryGuideData::EncodedRay>& rays,
                                 const std::vector<RayQueryHit>& hits,
-                                const Detail::CancellationProbe& cancelled, std::vector<Output>& result,
-                                std::string& error) const
-        {
-            constexpr bool Generate = std::is_same<Output, GeometryGuideData::EncodedRay>::value;
-            const uint32_t count = controls.Width * controls.Height;
-            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(geometry guides)", error))
-                return false;
-            if (!GeometryGuidesModule &&
-                !Check(Api.ModuleLoadDataEx(&GeometryGuidesModule, Detail::CudaGeometryGuidesPtx, 0, nullptr,
-                                            nullptr),
-                       "cuModuleLoadDataEx(geometry guides)", error))
-                return false;
-            const char* entry = Generate ? "ArvoGenerateGeometryGuideRays" : "ArvoResolveGeometryGuideHits";
-            CUfunction kernel{};
-            if (!Check(Api.ModuleGetFunction(&kernel, GeometryGuidesModule, entry),
-                       "cuModuleGetFunction(geometry guides)", error))
-                return false;
-            std::vector<Output> output(count);
-            uint32_t failure = 0;
-            struct Storage
-            {
-                const Impl& Owner;
-                DeviceBuffer Rays, Hits, OutputBuffer, Errors;
-                ~Storage()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    Owner.FreeBuffer(Rays);
-                    Owner.FreeBuffer(Hits);
-                    Owner.FreeBuffer(OutputBuffer);
-                    Owner.FreeBuffer(Errors);
-                }
-            } storage{*this};
-            if constexpr (!Generate)
-            {
-                if (rays.size() != count || hits.size() != count)
-                {
-                    error = "CUDA geometry guide input extent mismatch";
-                    return false;
-                }
-                if (!UploadBuffer(storage.Rays, rays.data(), rays.size() * sizeof(rays[0]), cancelled,
-                                  error) ||
-                    !UploadBuffer(storage.Hits, hits.data(), hits.size() * sizeof(hits[0]), cancelled, error))
-                    return false;
-            }
-            const size_t bytes = output.size() * sizeof(Output);
-            if (!AllocateBuffer(storage.OutputBuffer, bytes, error) ||
-                !AllocateBuffer(storage.Errors, sizeof(failure), error) ||
-                !Check(Api.MemsetD8Async(storage.Errors.Pointer, 0, sizeof(failure), Stream),
-                       "Clearing CUDA geometry guide errors", error))
-                return false;
-            constexpr uint32_t Threads = 64, Batch = 16384;
-            for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
-            {
-                if (cancelled())
-                    return false;
-                controls.Count = std::min(Batch, count - controls.Begin);
-                void* generateArgs[]{&storage.OutputBuffer.Pointer, &storage.Errors.Pointer, &controls};
-                void* resolveArgs[]{&storage.Rays.Pointer, &storage.Hits.Pointer,
-                                    &storage.OutputBuffer.Pointer, &storage.Errors.Pointer, &controls};
-                if (!Check(Api.LaunchKernel(kernel, (controls.Count + Threads - 1) / Threads, 1, 1, Threads,
-                                            1, 1, 0, Stream, Generate ? generateArgs : resolveArgs, nullptr),
-                           "CUDA geometry guide dispatch", error) ||
-                    !Check(Api.MemcpyDtoHAsync(&failure, storage.Errors.Pointer, sizeof(failure), Stream),
-                           "Reading CUDA geometry guide status", error) ||
-                    !Check(Api.StreamSynchronize(Stream), "Waiting for CUDA geometry guides", error))
-                    return false;
-                if (failure)
-                {
-                    error = "CUDA geometry guides encountered invalid dispatch or geometry";
-                    return false;
-                }
-            }
-            if (!Check(Api.MemcpyDtoHAsync(output.data(), storage.OutputBuffer.Pointer, bytes, Stream),
-                       "Reading CUDA geometry guides", error) ||
-                !Check(Api.StreamSynchronize(Stream), "Waiting for CUDA geometry guide readback", error))
-                return false;
-            if (cancelled())
-                return false;
-            result = std::move(output);
-            return true;
-        }
+                                const Detail::CancellationProbe& cancelled, std::vector<GuideOutput>& result,
+                                std::string& error) const;
 
         bool AllocateDenoisedNative(const std::vector<AdaptiveReconstructionData::Pixel>& input,
             AdaptiveReconstructionData::Controls controls, const Detail::CancellationProbe& cancellation,
-            std::vector<uint32_t>& result, std::string& error) const
-        {
-            if (!Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(adaptive denoising)", error))
-                return false;
-            if (!AdaptiveDenoiseModule && !Check(Api.ModuleLoadDataEx(&AdaptiveDenoiseModule,
-                Detail::CudaAdaptiveDenoisePtx, 0, nullptr, nullptr), "cuModuleLoadDataEx(adaptive denoising)", error))
-                return false;
-            CUfunction allocate{};
-            if (!Check(Api.ModuleGetFunction(&allocate, AdaptiveDenoiseModule, "ArvoAdaptiveDenoise"),
-                "cuModuleGetFunction(adaptive denoising)", error))
-                return false;
-            struct Storage
-            {
-                const Impl& Owner;
-                DeviceBuffer Input, Output;
-                ~Storage()
-                {
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    Owner.FreeBuffer(Input); Owner.FreeBuffer(Output);
-                }
-            } storage{*this};
-            const size_t bytes = input.size() * sizeof(uint32_t);
-            if (!UploadBuffer(storage.Input, input.data(), input.size() * sizeof(input.front()), cancellation, error) ||
-                !AllocateBuffer(storage.Output, bytes, error))
-                return false;
-            constexpr uint32_t Batch = 16384, Threads = 64;
-            const uint32_t pixels = uint32_t(input.size());
-            for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
-            {
-                if (cancellation())
-                    return false;
-                controls.Count = std::min(Batch, pixels - controls.Begin);
-                void* arguments[]{&storage.Input.Pointer, &storage.Output.Pointer, &controls};
-                if (!Check(Api.LaunchKernel(allocate, (controls.Count + Threads - 1) / Threads, 1, 1,
-                    Threads, 1, 1, 0, Stream, arguments, nullptr), "cuLaunchKernel(adaptive denoising)", error) ||
-                    !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(adaptive denoising)", error))
-                    return false;
-            }
-            std::vector<uint32_t> candidate(input.size());
-            if (!Check(Api.MemcpyDtoHAsync(candidate.data(), storage.Output.Pointer, bytes, Stream),
-                "cuMemcpyDtoHAsync(adaptive allocation)", error) ||
-                !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(allocation readback)", error) || cancellation())
-                return false;
-            result = std::move(candidate);
-            return true;
-        }
+            std::vector<uint32_t>& result, std::string& error) const;
 
         GeometryGuideResult CaptureGuidesNative(const Scene &scene, const Camera &camera,
                                                 const RenderSettings &settings,
-                                                const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const
-        {
-            return Detail::CaptureGeometryGuides(
-                scene, camera, settings, spatialAlbedo, stopped,
-                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
-                    std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays, std::string& error)
-                {
-                    return GeometryGuideStage(controls, {}, {}, stopped, rays, error);
-                },
-                [&](const std::vector<::Arvo::RayTracing::Ray>& rays)
-                {
-                    return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped);
-                },
-                [&](const ::Arvo::RayTracing::GeometryGuideData::Controls& controls,
-                    const std::vector<::Arvo::RayTracing::GeometryGuideData::EncodedRay>& rays,
-                    const std::vector<::Arvo::RayTracing::RayQueryHit>& hits,
-                    std::vector<::Arvo::RayTracing::GeometryGuide>& guides, std::string& error)
-                {
-                    return GeometryGuideStage(controls, rays, hits, stopped, guides, error);
-                });
-        }
+                                                const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const;
 
         bool ReconstructNative(const LinearFilm &film, const RenderSettings &settings,
                                const GeometryGuideImage *guides,
                                const Detail::CancellationProbe &cancellation, ReconstructedImage &result,
-                               std::string &error) const
-        {
-            namespace Data = ReconstructionData;
-            if (!ValidateReconstructionInput(film, settings.Reconstruction, error) ||
-                !ValidateReconstructionGuides(film, settings.Reconstruction, guides, error) ||
-                !Check(Api.CtxSetCurrent(Context), "cuCtxSetCurrent(reconstruction)", error))
-                return false;
-            if (!SpatialDenoiseModule &&
-                !Check(Api.ModuleLoadDataEx(&SpatialDenoiseModule, Detail::CudaSpatialDenoisePtx, 0, nullptr,
-                                            nullptr),
-                       "cuModuleLoadDataEx(spatial denoising)", error))
-                return false;
-            CUfunction filter{};
-            if (!Check(Api.ModuleGetFunction(&filter, SpatialDenoiseModule, "ArvoSpatialDenoise"),
-                       "cuModuleGetFunction(spatial denoising)", error))
-                return false;
-            std::vector<Data::Pixel> input;
-            input.reserve(film.Pixels.size());
-            for (const Arvo::RayTracing::FilmPixel& pixel : film.Pixels)
-            {
-                if (cancellation())
-                    return false;
-                input.push_back({pixel.MeanRadiance.X, pixel.MeanRadiance.Y, pixel.MeanRadiance.Z,
-                                 pixel.LuminanceM2, pixel.SampleCount});
-                if (guides)
-                    Data::PackGuide(input.back(), *guides, input.size() - 1);
-            }
-            ReconstructedImage output{film.Width, film.Height, {}, Image(film.Width, film.Height)};
-            std::vector<Vec4> colors(input.size());
-            uint32_t failure = 0;
-            struct Storage
-            {
-                const Impl& Owner;
-                DeviceBuffer Raw, Previous, Next, Display, Error;
-                ~Storage()
-                {
-                    // Pending work retains all allocations until the stream retires.
-                    Owner.Api.StreamSynchronize(Owner.Stream);
-                    Owner.FreeBuffer(Raw);
-                    Owner.FreeBuffer(Previous);
-                    Owner.FreeBuffer(Next);
-                    Owner.FreeBuffer(Display);
-                    Owner.FreeBuffer(Error);
-                }
-            } storage{*this};
-            const size_t colorBytes = input.size() * sizeof(Vec4),
-                         displayBytes = input.size() * sizeof(uint32_t);
-            if (!UploadBuffer(storage.Raw, input.data(), input.size() * sizeof(Data::Pixel), cancellation,
-                              error) ||
-                !AllocateBuffer(storage.Previous, colorBytes, error) ||
-                !AllocateBuffer(storage.Next, colorBytes, error) ||
-                !AllocateBuffer(storage.Display, displayBytes, error) ||
-                !AllocateBuffer(storage.Error, sizeof(uint32_t), error) ||
-                !Check(Api.MemsetD8Async(storage.Error.Pointer, 0, sizeof(uint32_t), Stream),
-                       "cuMemsetD8Async(denoise status)", error))
-                return false;
-            const Arvo::RayTracing::ReconstructionOptions& options = settings.Reconstruction;
-            Data::Controls controls{film.Width,
-                                    film.Height,
-                                    0,
-                                    0,
-                                    0,
-                                    ReconstructionUsesMoments(settings.Integrator) ? Data::MomentGuidance : 0,
-                                    options.NoiseScale,
-                                    options.RelativeColorScale,
-                                    options.AbsoluteColorScale,
-                                    settings.GammaCorrection ? 1u : 0u,
-                                    options.NormalScale,
-                                    options.RelativePlaneScale};
-            if (guides)
-                controls.Flags |= Data::GeometryGuidance;
-            constexpr uint32_t Batch = 16384, Threads = 64;
-            const uint32_t count = uint32_t(input.size());
-            for (controls.Pass = 0; controls.Pass < options.Passes; ++controls.Pass)
-            {
-                for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
-                {
-                    if (cancellation())
-                        return false;
-                    controls.Count = std::min(Batch, count - controls.Begin);
-                    void* arguments[]{&storage.Raw.Pointer,   &storage.Previous.Pointer,
-                                      &storage.Next.Pointer,  &storage.Display.Pointer,
-                                      &storage.Error.Pointer, &controls};
-                    const uint32_t groups = (controls.Count + Threads - 1) / Threads;
-                    failure = 0;
-                    if (!Check(Api.LaunchKernel(filter, groups, 1, 1, Threads, 1, 1, 0, Stream, arguments,
-                                                nullptr),
-                               "cuLaunchKernel(spatial denoising)", error) ||
-                        !Check(Api.MemcpyDtoHAsync(&failure, storage.Error.Pointer, sizeof(failure), Stream),
-                               "cuMemcpyDtoHAsync(denoise status)", error) ||
-                        !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(spatial denoising)",
-                               error))
-                        return false;
-                    if (failure)
-                    {
-                        error = "CUDA spatial denoising reported invalid state";
-                        return false;
-                    }
-                }
-                std::swap(storage.Previous, storage.Next);
-            }
-            if (!Check(Api.MemcpyDtoHAsync(colors.data(), storage.Previous.Pointer, colorBytes, Stream),
-                       "cuMemcpyDtoHAsync(reconstructed HDR)", error) ||
-                !Check(Api.MemcpyDtoHAsync(output.Display.GetPixelsRGBA8().data(), storage.Display.Pointer,
-                                           displayBytes, Stream),
-                       "cuMemcpyDtoHAsync(reconstructed display)", error) ||
-                !Check(Api.StreamSynchronize(Stream), "cuStreamSynchronize(reconstruction readback)", error))
-                return false;
-            output.Pixels.reserve(colors.size());
-            for (const Arvo::RayTracing::Vec4& pixel : colors)
-            {
-                if (cancellation())
-                    return false;
-                output.Pixels.push_back({pixel.X, pixel.Y, pixel.Z});
-            }
-            result = std::move(output);
-            return true;
-        }
+                               std::string &error) const;
 
         RenderResult RenderNative(
             const Scene& scene,
@@ -3737,6 +2299,7 @@ namespace RayTracing
             constants.RouletteStartDepth = settings.Transport.RouletteStartDepth;
             constants.SamplingSequence = static_cast<uint32_t>(settings.Sampling);
             constants.SamplingSeed = settings.SamplingSeed;
+            constants.CameraInterior = Interior.Resolve(scene, camera, constants.CameraParents);
             constants.Acceleration = static_cast<std::uint32_t>(settings.Acceleration);
             constants.AdaptiveEnabled = settings.Adaptive.Enabled ? 1u : 0u;
             constants.AdaptivePilotSamples = settings.Adaptive.PilotSamples;
@@ -3935,6 +2498,12 @@ namespace RayTracing
                 result.Film.Pixels[pixel] = {Float3(value.X, value.Y, value.Z), value.W, completedSamples[pixel]};
                 ++result.Statistics.CompletedPixels;
             }
+#if defined(ARVO_OPTIX)
+            if (UsedOptix)
+            {
+                result.Statistics.Traversal = TraversalBackend::OptiX;
+            }
+#endif
             std::memcpy(
                 result.Output.GetPixelsRGBA8().data(), packedOutput.data(),
                 static_cast<std::size_t>(pixelCount) * sizeof(std::uint32_t));
@@ -3951,10 +2520,10 @@ namespace RayTracing
         CUdevice Device = 0;
         CUcontext Context = nullptr;
         CUstream Stream = nullptr;
-        CUmodule WhittedModule = nullptr;
-        CUmodule PathTracingModule = nullptr;
-        CUmodule DistributedRayModule = nullptr;
-        CUmodule FilmModule = nullptr;
+        mutable CUmodule WhittedModule = nullptr;
+        mutable CUmodule PathTracingModule = nullptr;
+        mutable CUmodule DistributedRayModule = nullptr;
+        mutable CUmodule FilmModule = nullptr;
         mutable CUmodule BidirectionalModule = nullptr;
         mutable CUmodule MetropolisModule = nullptr;
         mutable CUmodule PhotonModule = nullptr;
@@ -3966,13 +2535,13 @@ namespace RayTracing
         mutable CUmodule GeometryGuidesModule = nullptr;
         mutable CUmodule TemporalDenoiseModule = nullptr;
         mutable CUmodule DicingModule = nullptr;
-        mutable CUfunction BidirectionalPairs = nullptr;
+        mutable TransportKernel BidirectionalPairs;
         mutable CUfunction BidirectionalCommit = nullptr;
-        CUfunction WhittedFunction = nullptr;
-        CUfunction QueryFunction = nullptr;
-        CUfunction PathTracingFunction = nullptr;
-        CUfunction DistributedRayFunction = nullptr;
-        CUfunction ResolveFunction = nullptr;
+        mutable TransportKernel WhittedFunction;
+        mutable TransportKernel QueryFunction;
+        mutable TransportKernel PathTracingFunction;
+        mutable TransportKernel DistributedRayFunction;
+        mutable CUfunction ResolveFunction = nullptr;
         int DriverVersion = 0;
         int ComputeMajor = 0;
         int ComputeMinor = 0;
@@ -4013,6 +2582,7 @@ namespace RayTracing
         mutable std::uint32_t FramePixelCapacity = 0;
         mutable std::uint32_t StatisticsGroupCapacity = 0;
         mutable std::weak_ptr<const Scene> CachedOwner;
+        mutable CameraInteriorCache Interior;
         mutable AccelerationOptions CachedAcceleration = AccelerationType::Bvh;
 #endif
         bool Available = false;
@@ -4020,6 +2590,12 @@ namespace RayTracing
         mutable Detail::PersistentRenderQueue StreamQueue;
     };
 
+
+#if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
+#include "Dispatch/CUDALightPaths.inl"
+#include "Dispatch/CUDADensityEstimation.inl"
+#include "Dispatch/CUDAReconstruction.inl"
+#endif
     CudaRayTracingRHI::CudaRayTracingRHI()
         : m_Impl(std::make_unique<Impl>())
     {
@@ -4035,11 +2611,18 @@ namespace RayTracing
         info.IsNative = m_Impl->Available;
         info.IsHardwareAccelerated = m_Impl->Available;
         info.IsAvailable = m_Impl->Available;
+#if defined(ARVO_OPTIX)
+        if (m_Impl->OptixContext)
+        {
+            info.HardwareTraversal = TraversalBackend::OptiX;
+        }
+#endif
         info.Description = m_Impl->Available
 #if defined(_WIN32) && defined(ARVO_CUDA_KERNELS)
             ? std::string("Native CUDA Driver API backend on ") + m_Impl->DeviceName
                 + " (compute " + std::to_string(m_Impl->ComputeMajor) + '.'
                 + std::to_string(m_Impl->ComputeMinor) + ')'
+                + (info.HardwareTraversal == TraversalBackend::OptiX ? ", OptiX RT" : ", software BVH")
 #else
             ? "Native CUDA Driver API backend"
 #endif

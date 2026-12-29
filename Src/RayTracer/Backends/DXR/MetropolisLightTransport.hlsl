@@ -313,11 +313,7 @@ bool RectangleIntersection(PackedEmitter source, float3 origin, float3 direction
 }
 uint FindEndpoint(uint primitive, bool environment)
 {
-    for (uint source = 0; source < EmitterCount; ++source)
-        if (environment ? Emitters[source].Kind == PackedEmitterEnvironment
-                        : primitive != InvalidPrimitiveIndex && Emitters[source].Primitive == primitive)
-            return source;
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(Emitters, EmitterCount, environment, primitive);
 }
 float3 EndpointRadiance(uint source, float3 launch)
 {
@@ -335,7 +331,9 @@ bool ConnectionVisible(float3 origin, float3 direction, float distance, inout Ra
     if (blocker.Flags & SurfaceHitFlag)
         return false;
     float nearest = distance;
-    for (uint source = 0; source < EmitterCount; ++source)
+    for (uint source = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         source < rectangleEnd; ++source)
         if (RectangleIntersection(Emitters[source], origin, direction, distance, nearest))
             return false;
     return true;
@@ -515,9 +513,13 @@ PathValue CameraContribution(inout PrimaryVector primary, inout RayCounts counts
             IncrementLocalCounter(counts.Reflection);
         Payload hit = CastRay(origin, direction, RayEpsilon, MaximumRayDistance);
         bool found = (hit.Flags & SurfaceHitFlag) != 0;
-        float closest = found ? asfloat(hit.DistanceBits) + RayEpsilon : MaximumRayDistance;
+        bool emitterProxy = found && hit.MaterialIndex < MaterialCount &&
+            Materials[hit.MaterialIndex].SampledEmitter != 0;
+        float closest = found ? asfloat(hit.DistanceBits) + (emitterProxy ? RayEpsilon : 0) : MaximumRayDistance;
         uint rectangle = InvalidPrimitiveIndex;
-        for (uint source = 0; source < EmitterCount; ++source)
+        for (uint source = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+             rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+             source < rectangleEnd; ++source)
             if (RectangleIntersection(Emitters[source], origin, direction, MaximumRayDistance, closest))
                 rectangle = source;
         if (found && hit.MaterialIndex >= MaterialCount)

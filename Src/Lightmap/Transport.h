@@ -221,18 +221,83 @@ struct Bounds
     }
 };
 struct Node { Bounds Box; uint32_t Begin=0,Count=0,Left=0,Right=0; };
+ARVO_LM_HD inline bool CheckTriangle(const Scene& scene,uint32_t id,V o,V d,float near,float far,
+                                     bool shadow,float& distance,uint32_t& closest,Surface& surface)
+{
+    const Triangle& t=scene.Triangles[id];
+    if(shadow && !t.CastShadow)
+    {
+        return false;
+    }
+    const Vertex* corners=reinterpret_cast<const Vertex*>(&t.Corners);
+    const V a=Vector(corners[0].Position),e1=Vector(corners[1].Position)-a,e2=Vector(corners[2].Position)-a;
+    const V p=Cross(d,e2);
+    const float determinant=Dot(e1,p);
+    if(fabsf(determinant)<1e-8f)
+    {
+        return false;
+    }
+    const float inverse=1/determinant;
+    const V offset=o-a;
+    const float u=Dot(offset,p)*inverse;
+    if(u<0 || u>1)
+    {
+        return false;
+    }
+    const V q=Cross(offset,e1);
+    const float v=Dot(d,q)*inverse;
+    if(v<0 || u+v>1)
+    {
+        return false;
+    }
+    const float candidate=Dot(e2,q)*inverse;
+    if(!(candidate>near && candidate<far) || candidate>distance || (candidate==distance && id>=closest))
+    {
+        return false;
+    }
+    const Surface material=Evaluate(scene,t,{1-u-v,u,v},determinant<0);
+    if(!material.Accepted)
+    {
+        return false;
+    }
+    distance=candidate;
+    closest=id;
+    surface=material;
+    return true;
+}
+#if defined(ARVO_OPTIX) && defined(__CUDACC__)
+__device__ uint32_t ClosestTriangle(V o,V d,float near,float far);
+#endif
 // Rejected alpha hits never shorten the traversal interval.
 ARVO_LM_HD inline bool Trace(const Scene& scene,V o,V d,float near,float far,Surface& surface,bool shadow=false)
 {
-    if(!scene.Nodes.Count)
+    if(!scene.Nodes.Count || near>=far)
+    {
         return false;
-    uint32_t stack[64],count=1,closest=Missing; stack[0]=0; bool found=false;
+    }
+    uint32_t closest=Missing;
     float distance=far;
+#if defined(ARVO_OPTIX) && defined(__CUDA_ARCH__)
+    const uint32_t first=ClosestTriangle(o,d,near,far);
+    if(first==Missing)
+    {
+        return false;
+    }
+    if(CheckTriangle(scene,first,o,d,near,far,shadow,distance,closest,surface))
+    {
+        return true;
+    }
+    // A cutout or non-shadow-casting surface can hide another triangle.
+#endif
+    uint32_t stack[64],count=1;
+    stack[0]=0;
     while(count)
     {
         const Node& node=scene.Nodes[stack[--count]];
         if(!node.Box.Hit(o,d,near,distance))
+        {
             continue;
+        }
         if (!node.Count)
         {
             stack[count++] = node.Left;
@@ -241,34 +306,14 @@ ARVO_LM_HD inline bool Trace(const Scene& scene,V o,V d,float near,float far,Sur
         }
         for(uint32_t i=0;i<node.Count;++i)
         {
-            const uint32_t id=scene.Order[node.Begin+i]; const Triangle& t=scene.Triangles[id];
-            if(shadow && !t.CastShadow)
-                continue;
-            const Vertex* corners=reinterpret_cast<const Vertex*>(&t.Corners);
-            const V a=Vector(corners[0].Position),e1=Vector(corners[1].Position)-a,e2=Vector(corners[2].Position)-a;
-            const V p=Cross(d,e2); const float determinant=Dot(e1,p);
-            if(fabsf(determinant)<1e-8f)
-                continue;
-            const float inverse=1/determinant; const V offset=o-a;
-            const float u = Dot(offset, p) * inverse;
-            if (u < 0 || u > 1)
-                continue;
-            const V q = Cross(offset, e1);
-            const float v = Dot(d, q) * inverse;
-            if (v < 0 || u + v > 1)
-                continue;
-            const float candidate=Dot(e2,q)*inverse;
-            if(!(candidate>near && candidate<far) || candidate>distance || (candidate==distance && id>=closest))
-                continue;
-            const Surface material=Evaluate(scene,t,{1-u-v,u,v},determinant<0);
-            if(!material.Accepted)
-                continue;
-            if(shadow)
+            const uint32_t id=scene.Order[node.Begin+i];
+            if(CheckTriangle(scene,id,o,d,near,far,shadow,distance,closest,surface) && shadow)
+            {
                 return true;
-            distance=candidate; closest=id; surface=material; found=true;
+            }
         }
     }
-    return found;
+    return closest!=Missing;
 }
 ARVO_LM_HD inline V Direct(const Scene& job,const Surface& s,Random& random)
 {
@@ -374,6 +419,16 @@ struct Footprint
     uint32_t ReceiverIndex=0,Pixel=0,Fans=0;
 };
 struct Estimate { V Front,Back; uint32_t Accepted=0; };
+#if defined(ARVO_OPTIX)
+struct BakeLaunch
+{
+    unsigned long long Geometry;
+    const Scene* Job;
+    const Footprint* Tasks;
+    Estimate* Estimates;
+    uint32_t First,End;
+};
+#endif
 ARVO_LM_HD inline void SampleRange(const Scene& scene,const Footprint& task,uint32_t first,uint32_t end,Estimate& result)
 {
     for(uint32_t sample=first;sample<end;++sample)

@@ -11,7 +11,7 @@ struct alignas(16) Record
     uint32_t NodeOffset = 0, NodeCount = 0, ReferenceOffset = 0, TriangleOffset = 0;
     uint32_t SphereOffset = 0, TriangleCount = 0, FirstPrimitive = 0, ObjectIndex = 0;
     float Minimum[3]{};
-    uint32_t Padding0 = 0;
+    uint32_t Placement = 0;
     float Maximum[3]{};
     uint32_t Padding1 = 0;
     MotionData::RigidMotion Motion;

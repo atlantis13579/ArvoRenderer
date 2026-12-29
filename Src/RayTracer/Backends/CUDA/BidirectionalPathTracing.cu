@@ -7,6 +7,7 @@
 // Interior scattering extends each path to volume measure: extinction enters
 // destination PDFs and visibility connections carry Beer transmittance.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -365,11 +366,7 @@ __device__ PhysicalSample Scatter(const SceneView& scene, const Vertex& vertex, 
 }
 __device__ unsigned FindEmitter(const SceneView& scene, unsigned primitive, bool environment)
 {
-    for (unsigned i = 0; i < scene.Control.EmitterCount; ++i)
-        if (environment ? scene.Emitters[i].Kind == ArvoCudaEndpoint::Environment
-                        : (primitive != InvalidPrimitiveIndex && scene.Emitters[i].Primitive == primitive))
-            return i;
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(scene.Emitters, scene.Control.EmitterCount, environment, primitive);
 }
 __device__ bool Rectangle(const Emitter& source, const Ray& ray, float& distance)
 {
@@ -412,7 +409,9 @@ __device__ bool Occluded(const SceneView& scene, Ray ray, GroupStatistics& stati
     if (IntersectScene(scene.Nodes, scene.References, scene.Triangles, scene.Spheres, scene.Frame, ray, true,
                        hit, statistics.PrimitiveTests))
         return true;
-    for (unsigned i = 0; i < scene.Control.EmitterCount; ++i)
+    for (unsigned i = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Rectangle),
+         rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Environment);
+         i < rectangleEnd; ++i)
         if (scene.Emitters[i].Kind == ArvoCudaEndpoint::Rectangle)
         {
             ++statistics.PrimitiveTests;
@@ -458,8 +457,11 @@ __device__ void Walk(const SceneView& scene, Path& path, Ray ray, Vec3 beta, Sam
             return;
         }
         unsigned rectangle = InvalidPrimitiveIndex;
-        float distance = found ? hit.Distance + RayEpsilon : ray.MaximumDistance;
-        for (unsigned i = 0; i < scene.Control.EmitterCount; ++i)
+        const bool emitterProxy = found && scene.Materials[hit.MaterialIndex].SampledEmitter != 0;
+        float distance = found ? hit.Distance + (emitterProxy ? RayEpsilon : 0) : ray.MaximumDistance;
+        for (unsigned i = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Rectangle),
+             rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Environment);
+             i < rectangleEnd; ++i)
             if (scene.Emitters[i].Kind == ArvoCudaEndpoint::Rectangle)
             {
                 ++statistics.PrimitiveTests;
@@ -891,14 +893,14 @@ __device__ void AddContribution(unsigned* pass, unsigned pixel, Vec3 value, unsi
 // Each batch uses independent absolute pixel/sample identities. Cropped renders
 // still generate every full-film light path, preserving incoming t=1 splats.
 // Exact integer sums retain the same result for every GPU scheduling order.
-extern "C" __global__ void BidirectionalPairsKernel(
+ARVO_KERNEL void BidirectionalPairsKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
     const FrameConstants* frame, const Layout::Controls* controls, Layout::Pair* scratch, unsigned* pass,
     GroupStatistics* statistics, unsigned* error)
 {
-    unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned local = TransportLane();
     if (local >= controls->PathCount)
         return;
     SceneView scene{nodes,  references, triangles, spheres,   materials, textures,
@@ -944,10 +946,11 @@ extern "C" __global__ void BidirectionalPairsKernel(
 }
 // A pass is a correlated collection of camera contributions and light splats.
 // It is ONE film sample. A host cancellation between batches discards the pass.
+#if !defined(ARVO_OPTIX)
 extern "C" __global__ void BidirectionalCommitKernel(const FrameConstants* frame, const unsigned* pass,
                                                      Vec4* film, unsigned* sampleCounts, unsigned* error)
 {
-    unsigned pixel = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned pixel = TransportLane();
     if (pixel >= frame->Width * frame->Height)
         return;
     const unsigned* channels = pass + pixel * Layout::PassWords;
@@ -970,4 +973,7 @@ extern "C" __global__ void BidirectionalCommitKernel(const FrameConstants* frame
     film[pixel] = moments;
     sampleCounts[pixel] = count;
 }
+#endif
 } // namespace
+
+ARVO_RAYGEN(BidirectionalPairsKernel)

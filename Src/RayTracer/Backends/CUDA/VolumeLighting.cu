@@ -6,7 +6,7 @@ __device__ Vec3 VolumeBeam(MediumParameters medium, Vec3 point, Vec3 direction, 
                                            make_float3(direction.X, direction.Y, direction.Z), 0, distance);
     return {beam.x, beam.y, beam.z};
 }
-__device__ Vec3 VolumeIncident(const PhysicalScene& scene, Vec3 position, Vec3 direction, float distance,
+__device__ Vec3 VolumeIncident(Vec3 solidAbsorption, const PhysicalScene& scene, Vec3 position, Vec3 direction, float distance,
                                Vec3 emitted, bool shadows, unsigned long long& shadowRays,
                                unsigned long long& primitiveTests)
 {
@@ -21,9 +21,12 @@ __device__ Vec3 VolumeIncident(const PhysicalScene& scene, Vec3 position, Vec3 d
                            connection, true, hit, primitiveTests, scene.SceneTime))
             visibility -= fminf(1, fmaxf(0, scene.Frame->ShadowStrength));
     }
-    return Multiply(Multiply(emitted, VolumeBeam(scene.Medium, position, direction, distance)), visibility);
+    const Vec3 solid{expf(-solidAbsorption.X * distance), expf(-solidAbsorption.Y * distance),
+                     expf(-solidAbsorption.Z * distance)};
+    const Vec3 beam = Multiply(solid, VolumeBeam(scene.Medium, position, direction, distance));
+    return Multiply(Multiply(emitted, beam), visibility);
 }
-__device__ Vec3 VolumeDirectLighting(const PhysicalScene& scene, const PackedLight* lights, Vec3 position,
+__device__ Vec3 VolumeDirectLighting(Vec3 solidAbsorption, const PhysicalScene& scene, const PackedLight* lights, Vec3 position,
                                      Vec3 incoming, const SampleContext& samples, unsigned bounce,
                                      unsigned long long& shadowRays, unsigned long long& primitiveTests)
 {
@@ -54,7 +57,7 @@ __device__ Vec3 VolumeDirectLighting(const PhysicalScene& scene, const PackedLig
                 intensity /= squared;
             }
             const Vec3 energy =
-                VolumeIncident(scene, position, direction, distance, Multiply(light.Color, intensity),
+                VolumeIncident(solidAbsorption, scene, position, direction, distance, Multiply(light.Color, intensity),
                                light.CastShadows != 0, shadowRays, primitiveTests);
             result =
                 Add(result, Multiply(energy, MediumPhase(Dot(incoming, direction), scene.Medium.Anisotropy)));
@@ -89,7 +92,7 @@ __device__ Vec3 VolumeDirectLighting(const PhysicalScene& scene, const PackedLig
             const float competitor = importance ? phase : 1 / (4 * Pi);
             const float weight = MisWeight(AreaLightSamples * density, competitor, flags) * phase /
                                  (AreaLightSamples * density);
-            result = Add(result, Multiply(VolumeIncident(scene, position, direction, distance, emitted,
+            result = Add(result, Multiply(VolumeIncident(solidAbsorption, scene, position, direction, distance, emitted,
                                                          light.CastShadows != 0, shadowRays, primitiveTests),
                                           weight));
         }
@@ -114,7 +117,7 @@ __device__ Vec3 VolumeDirectLighting(const PhysicalScene& scene, const PackedLig
             const float mis = nee ? MisWeight(density, AreaLightSamples * competitor, flags) : 1;
             const float weight =
                 mis * MediumPhase(Dot(incoming, direction), scene.Medium.Anisotropy) / density;
-            result = Add(result, Multiply(VolumeIncident(scene, position, direction, distance, emitted,
+            result = Add(result, Multiply(VolumeIncident(solidAbsorption, scene, position, direction, distance, emitted,
                                                          light.CastShadows != 0, shadowRays, primitiveTests),
                                           weight));
         }
@@ -147,7 +150,7 @@ __device__ Vec3 VolumeDirectLighting(const PhysicalScene& scene, const PackedLig
                 const float competitor = proposal == 0 ? (importance ? phase : 1 / (4 * Pi)) :
                     ArvoCudaEnvironment::Pdf(environment, EnvironmentDirection(direction));
                 const float weight = (nee ? MisWeight(pdf, competitor, flags) : 1) * phase / pdf;
-                result = Add(result, Multiply(VolumeIncident(scene, position, direction, MaximumRayDistance,
+                result = Add(result, Multiply(VolumeIncident(solidAbsorption, scene, position, direction, MaximumRayDistance,
                     DirectEnvironmentRadiance(scene, direction), true, shadowRays, primitiveTests), weight));
             }
         }

@@ -418,7 +418,8 @@ namespace Detail
             const CancellationProbe& cancellation,
             const PixelDispatcher& dispatch,
             const Cpu::BdptDispatcher& dispatchPaths,
-            const Cpu::PreparedSpectralFrame* spectral)
+            const Cpu::PreparedSpectralFrame* spectral,
+            CpuScenePreparation& preparation)
         {
             RenderResult result;
             if (cancellation && cancellation())
@@ -438,47 +439,59 @@ namespace Detail
             result.Film = LinearFilm(settings.Width, settings.Height);
 
             const std::chrono::steady_clock::time_point buildBegin = std::chrono::steady_clock::now();
-            const std::unique_ptr<SceneAccelerator> accelerator = BuildAccelerator(scene, {settings.Acceleration, settings.BvhPolicy}, cancellation);
-            const SceneAccelerator& traversal = *accelerator;
-            const std::chrono::steady_clock::time_point buildEnd = std::chrono::steady_clock::now();
-            if (traversal.WasCancelled() || (cancellation && cancellation()))
+            if (!preparation.PrepareTraversal(scene, {settings.Acceleration, settings.BvhPolicy}, cancellation))
             {
                 result.Status = RenderStatus::Cancelled;
                 return result;
             }
-
-            const EnvironmentDistribution environment = PrepareEnvironmentDistribution(scene.Environment);
-            const CameraFrame cameraFrame = BuildCameraFrame(camera, settings);
+            const SceneAccelerator& traversal = *preparation.Traversal;
+            if (!preparation.Environment)
+            {
+                preparation.Environment = std::make_shared<EnvironmentDistribution>(
+                    PrepareEnvironmentDistribution(scene.Environment));
+            }
+            const EnvironmentDistribution& environment = *preparation.Environment;
+            using FrameIntegrator = decltype(&Cpu::RenderPhotonFrame);
+            FrameIntegrator renderFrame = nullptr;
+            switch (settings.Integrator)
+            {
+            case Algorithm::PhotonMapping:
+                renderFrame = &Cpu::RenderPhotonFrame;
+                break;
+            case Algorithm::ProgressivePhotonMapping:
+                renderFrame = &Cpu::RenderProgressivePhotonFrame;
+                break;
+            case Algorithm::BidirectionalPathTracing:
+                renderFrame = &Cpu::RenderBidirectionalFrame;
+                break;
+            case Algorithm::MetropolisLightTransport:
+                renderFrame = &Cpu::RenderMetropolisFrame;
+                break;
+            case Algorithm::VertexConnectionMerging:
+                renderFrame = &Cpu::RenderVertexConnectionMergingFrame;
+                break;
+            case Algorithm::PointBasedGlobalIllumination:
+                renderFrame = &Cpu::RenderPointGiFrame;
+                break;
+            default:
+                break;
+            }
+            if (renderFrame && !preparation.Emitters)
+            {
+                preparation.Emitters = std::make_shared<PreparedEmissionScene>(
+                    Cpu::PrepareEmitters(scene, preparation.Environment));
+            }
+            CameraFrame cameraFrame = BuildCameraFrame(camera, settings);
+            InteriorParents cameraParents;
+            cameraFrame.CameraInterior = preparation.Interior.Resolve(scene, camera, cameraParents);
+            cameraFrame.CameraParents = cameraParents.data();
+            const std::chrono::steady_clock::time_point buildEnd = std::chrono::steady_clock::now();
             AtomicStatistics statistics;
             const std::chrono::steady_clock::time_point renderBegin = std::chrono::steady_clock::now();
-            if (settings.Integrator == Algorithm::BidirectionalPathTracing ||
-                settings.Integrator == Algorithm::MetropolisLightTransport ||
-                settings.Integrator == Algorithm::PhotonMapping ||
-                settings.Integrator == Algorithm::ProgressivePhotonMapping ||
-                settings.Integrator == Algorithm::PointBasedGlobalIllumination ||
-                settings.Integrator == Algorithm::VertexConnectionMerging)
+            if (renderFrame)
             {
-                const bool completed =
-                    settings.Integrator == Algorithm::PointBasedGlobalIllumination
-                        ? Cpu::RenderPointGiFrame(scene, traversal, cameraFrame, settings, result.Film,
-                                                 statistics, cancellation, dispatchPaths, result.Error)
-                    : settings.Integrator == Algorithm::VertexConnectionMerging
-                        ? Cpu::RenderVertexConnectionMergingFrame(scene, traversal, cameraFrame, settings,
-                                                                  result.Film, statistics, cancellation,
-                                                                  dispatchPaths, result.Error)
-                    : settings.Integrator == Algorithm::ProgressivePhotonMapping
-                        ? Cpu::RenderProgressivePhotonFrame(scene, traversal, cameraFrame, settings,
-                                                            result.Film, statistics, cancellation,
-                                                            dispatchPaths, result.Error)
-                    : settings.Integrator == Algorithm::PhotonMapping
-                        ? Cpu::RenderPhotonFrame(scene, traversal, cameraFrame, settings, result.Film,
-                                                 statistics, cancellation, dispatchPaths, result.Error)
-                    : settings.Integrator == Algorithm::MetropolisLightTransport
-                        ? Cpu::RenderMetropolisFrame(scene, traversal, cameraFrame, settings, result.Film,
-                                                     statistics, cancellation, dispatchPaths, result.Error)
-                        : Cpu::RenderBidirectionalFrame(scene, traversal, cameraFrame, settings, result.Film,
-                                                        statistics, cancellation, dispatchPaths,
-                                                        result.Error);
+                const bool completed = renderFrame(scene, traversal, *preparation.Emitters, cameraFrame, settings,
+                                                   result.Film, statistics, cancellation, dispatchPaths, result.Error);
                 if (completed)
                     dispatch([&](uint32_t x, uint32_t y) {
                         StoreFilmPixel(result.Output, result.Film.Pixels[size_t(y) * settings.Width + x],
@@ -516,6 +529,8 @@ namespace Detail
                         SampleContext samples = MakePilotSampleContext(settings, x, y, sample);
                         samples.SpectralFrame = spectral;
                         samples.Environment = &environment;
+                        samples.CameraInterior = cameraFrame.CameraInterior;
+                        samples.CameraParents = cameraFrame.CameraParents;
                         Ray ray = MakeCameraRay(cameraFrame, settings, samples);
                         if (cameraFrame.Lens.Radius > 0)
                             ApplyThinLens(ray, cameraFrame, Sample2D(samples, LensSampleDimension));
@@ -540,6 +555,8 @@ namespace Detail
                     SampleContext samples = MakeSampleContext(settings, x, y, sample);
                     samples.SpectralFrame = spectral;
                     samples.Environment = &environment;
+                    samples.CameraInterior = cameraFrame.CameraInterior;
+                    samples.CameraParents = cameraFrame.CameraParents;
                     samples.SampleCount = productionSamples;
                     Ray ray = MakeCameraRay(cameraFrame, settings, samples);
                     if (cameraFrame.Lens.Radius > 0)
@@ -618,14 +635,44 @@ namespace Detail
             std::rethrow_exception(batch->Exception);
     }
 
+    bool CpuScenePreparation::PrepareTraversal(const Scene& scene, AccelerationOptions options,
+                                               const CancellationProbe& cancelled)
+    {
+        if (cancelled && cancelled())
+        {
+            return false;
+        }
+        if (Source == &scene && Traversal && Options == options)
+        {
+            return true;
+        }
+        std::unique_ptr<Cpu::SceneAccelerator> candidate = Cpu::BuildAccelerator(scene, options, cancelled);
+        if (candidate->WasCancelled() || (cancelled && cancelled()))
+        {
+            return false;
+        }
+        if (Source != &scene)
+        {
+            Environment.reset();
+            Emitters.reset();
+            Interior = {};
+            Source = &scene;
+        }
+        Traversal = std::move(candidate);
+        Options = options;
+        return true;
+    }
+
     RenderResult RenderCpuTiles(
         const Scene& scene,
         const Camera& camera,
         const RenderSettings& settings,
         PersistentExecutor& executor,
         const CancellationProbe& cancellation,
-        const Cpu::PreparedSpectralFrame* spectral)
+        const Cpu::PreparedSpectralFrame* spectral,
+        CpuScenePreparation* preparation)
     {
+        CpuScenePreparation local;
         return RenderCommon(scene, camera, settings, cancellation, [&](const PixelFunction& pixel)
         {
             constexpr uint32_t TileSize = 16;
@@ -645,7 +692,7 @@ namespace Detail
             }, cancellation);
         }, [&](uint32_t count, const std::function<void(uint32_t)>& path) {
             executor.Execute(count, settings.WorkerCount, path, cancellation);
-        }, spectral);
+        }, spectral, preparation ? *preparation : local);
     }
 
     bool ValidateRenderInput(

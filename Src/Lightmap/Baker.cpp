@@ -160,6 +160,74 @@ void Validate(const Job& job)
         Require(std::abs((double(r.UV[1].X)-r.UV[0].X)*(double(r.UV[2].Y)-r.UV[0].Y)-(double(r.UV[1].Y)-r.UV[0].Y)*(double(r.UV[2].X)-r.UV[0].X))>0,"Degenerate UV triangle");
     }
 }
+double EdgeSide(const Vec2& a, const Vec2& b, const Vec2& p)
+{
+    return (double(b.X) - a.X) * (double(p.Y) - a.Y) - (double(b.Y) - a.Y) * (double(p.X) - a.X);
+}
+
+bool HasSeparatingEdge(const Receiver& a, const Receiver& b)
+{
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        const Vec2& start = a.UV[i];
+        const Vec2& end = a.UV[(i + 1) % 3];
+        const bool positive = EdgeSide(start, end, a.UV[(i + 2) % 3]) > 0;
+        bool separated = true;
+        for (const Vec2& point : b.UV)
+        {
+            const double side = EdgeSide(start, end, point);
+            if (positive ? side > 0 : side < 0)
+            {
+                separated = false;
+                break;
+            }
+        }
+        if (separated)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Per-texel area sums cannot distinguish disjoint fragments from two small
+// overlapping ones. Sweep the original UVs before clipping or splitting batches.
+void ValidateChart(const Job& job, const std::vector<uint32_t>& indices)
+{
+    struct Bounds
+    {
+        float Left, Right, Bottom, Top;
+        uint32_t Index;
+    };
+    std::vector<Bounds> sorted;
+    sorted.reserve(indices.size());
+    for (uint32_t index : indices)
+    {
+        const Vec2* uv = &job.Receivers[index].UV[0];
+        sorted.push_back({std::min({uv[0].X, uv[1].X, uv[2].X}), std::max({uv[0].X, uv[1].X, uv[2].X}),
+                          std::min({uv[0].Y, uv[1].Y, uv[2].Y}), std::max({uv[0].Y, uv[1].Y, uv[2].Y}), index});
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const Bounds& a, const Bounds& b) {
+        return a.Left < b.Left;
+    });
+    for (size_t i = 0; i < sorted.size(); ++i)
+    {
+        const Bounds& a = sorted[i];
+        for (size_t j = i + 1; j < sorted.size() && sorted[j].Left < a.Right; ++j)
+        {
+            const Bounds& b = sorted[j];
+            if (a.Top <= b.Bottom || b.Top <= a.Bottom)
+            {
+                continue;
+            }
+            const Receiver& first = job.Receivers[a.Index];
+            const Receiver& second = job.Receivers[b.Index];
+            Require(HasSeparatingEdge(first, second) || HasSeparatingEdge(second, first),
+                    "Overlapping lightmap UV interiors");
+        }
+    }
+}
+
 struct TransportWorker
 {
     const Scene& SceneData;
@@ -285,6 +353,10 @@ ArvoLightmap::Result Bake(const ArvoLightmap::Job& job,const std::function<void(
     std::vector<std::vector<uint32_t>> charts(job.Charts.size());
     for(uint32_t i=0;i<job.Receivers.size();++i)
         charts[job.Receivers[i].Chart].push_back(i);
+    for (const std::vector<uint32_t>& chart : charts)
+    {
+        ValidateChart(job, chart);
+    }
     std::vector<Footprint> tasks; tasks.reserve(8192);
     const BatchFlusher flush{scene, settings, cuda, tasks, output, acceptedCoverage};
     for(uint32_t ci=0;ci<charts.size();++ci)

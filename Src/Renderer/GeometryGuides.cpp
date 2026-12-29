@@ -154,8 +154,8 @@ GeometryGuideResult CaptureGeometryGuides(const Scene& scene, const Camera& came
     if (captureAlbedo)
         image.DiffuseAlbedo.reserve(controls.Count);
 
-    // Trace pixel centers and subpixel albedo probes together so the native backend
-    // builds the acceleration structure only once per band.
+    // Banding limits scratch storage. The CPU traversal is shared by all
+    // bands, including the center and subpixel albedo probes.
     const uint32_t raysPerPixel = captureAlbedo ? 5 : 1;
     const uint32_t bandHeight = MaximumRayQueryBatch / (raysPerPixel * controls.Width);
     for (uint32_t row = 0; row < settings.Height; row += bandHeight)

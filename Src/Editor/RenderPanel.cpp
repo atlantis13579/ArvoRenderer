@@ -57,7 +57,7 @@ constexpr WorkerBackendOption WorkerBackendOptions[] = {
     {"Compute Shader", BackendPlatform::Windows},
     {"Metal", BackendPlatform::Apple},
     {"DXR", BackendPlatform::Windows},
-    {"Per server (auto)", BackendPlatform::Any}};
+    {"Auto (prefer hardware RT)", BackendPlatform::Any}};
 static_assert(std::size(WorkerBackendOptions) == std::size(BackendIds));
 [[nodiscard]] bool WorkerBackendSupportedOn(std::size_t index, HostPlatform platform) noexcept
 {
@@ -187,11 +187,7 @@ std::string Utilization(double value)
 }
 RenderPanel::RenderPanel()
 {
-#if defined(_WIN32)
-    Backend_ = 1; // CUDA
-#elif defined(__APPLE__)
-    Backend_ = 3;
-#endif
+    Backend_ = static_cast<int>(std::size(WorkerBackends));
     OutputDirectory_ = (Arvo::Core::ContentRoot().parent_path() / "Output").string();
     if (const char *token = std::getenv("ARVO_WORKER_TOKEN"))
         Token_ = token;
@@ -1296,6 +1292,12 @@ void RenderPanel::Draw(EditorCore& editor, int height)
         imguiSeparatorLine();
         imguiValue(server.Url.c_str());
         imguiValue((server.Status + " / tiles " + std::to_string(server.CompletedTiles)).c_str());
+        imguiValue(("Backend " + server.Backend).c_str());
+        if (!server.GpuCompute.empty())
+        {
+            imguiValue(("GPU compute " + server.GpuCompute + " / Hardware RT " + server.HardwareRt).c_str());
+            imguiValue(("Traversal " + server.Traversal).c_str());
+        }
         imguiValue(("CPU " + Utilization(server.CpuPercent) + " / GPU " + Utilization(server.GpuPercent)).c_str());
     }
     if (!progress.Error.empty())

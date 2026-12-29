@@ -259,11 +259,7 @@ float3 MltColor(HitData hit)
 }
 uint MltFindSource(uint primitive, bool sky)
 {
-    for (uint index = 0; index < EmitterCount; ++index)
-        if (sky ? Emitters[index].Kind == PackedEmitterEnvironment
-                : primitive != InvalidPrimitiveIndex && Emitters[index].Primitive == primitive)
-            return index;
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(Emitters, EmitterCount, sky, primitive);
 }
 float3 MltEmission(PackedEmitter source, float3 outward)
 {
@@ -299,7 +295,9 @@ bool MltVisible(RayData ray, inout MltStatistics statistics)
     if (IntersectScene(ray, true, hit, statistics.Tests))
         return false;
     float closest = ray.MaximumDistance;
-    for (uint index = 0; index < EmitterCount; ++index)
+    for (uint index = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         index < rectangleEnd; ++index)
         if (Emitters[index].Kind == PackedEmitterRectangle)
         {
             IncrementCounter(statistics.Tests);
@@ -479,9 +477,13 @@ MltPath MltEvaluate(inout MltPrimary primary, inout MltStatistics statistics)
         HitData hit = (HitData)0;
         hit.Distance = ray.MaximumDistance;
         bool found = IntersectScene(ray, false, hit, statistics.Tests);
-        float nearest = found ? hit.Distance + RayEpsilon : ray.MaximumDistance;
+        bool emitterProxy = found && hit.MaterialIndex < MaterialCount &&
+            Materials[hit.MaterialIndex].SampledEmitter != 0;
+        float nearest = found ? hit.Distance + (emitterProxy ? RayEpsilon : 0) : ray.MaximumDistance;
         uint rectangle = InvalidPrimitiveIndex;
-        for (uint index = 0; index < EmitterCount; ++index)
+        for (uint index = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+             rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+             index < rectangleEnd; ++index)
             if (Emitters[index].Kind == PackedEmitterRectangle)
             {
                 IncrementCounter(statistics.Tests);

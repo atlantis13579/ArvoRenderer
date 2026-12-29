@@ -3,6 +3,7 @@
 // Independent direct lighting owns physical BSDF-to-emitter connections;
 // legacy mirror continuations retain their original emitter-hit policy.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -205,13 +206,14 @@ namespace
         float LensRadius;
         float FocusDistance;
         unsigned int SamplingSeed;
-        unsigned int SamplingPadding[3];
+        unsigned int CameraInterior, SamplingPadding[2];
         const PackedMaterial* SurfaceMaterials;
         const PackedTexture* SurfaceTextureDescriptors;
         const unsigned* SurfaceTextureTexels;
+        unsigned CameraParents[32];
     };
 
-    static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224
+    static_assert(sizeof(FrameConstants) == 432 && offsetof(FrameConstants, CameraParents) == 296 && offsetof(FrameConstants, InstanceRecords) == 224
         && offsetof(FrameConstants, InstanceError) == 240, "CUDA instance constant ABI mismatch.");
 
     struct __align__(16) GroupStatistics
@@ -394,6 +396,8 @@ namespace
     }
 
 #include "Sequence.cu"
+#include "InteriorLayers.cu"
+#include "RectLightIntersection.cu"
 #include "FilmMoments.cu"
 #include "Adaptive.cu"
 #include "ThinLens.cu"
@@ -434,8 +438,8 @@ namespace
         const float scale = material.ConductorExtinction.W, rate = 1 / material.Optical.W;
         medium.Scattering = make_float3(material.AlbedoReflectivity.X * scale * rate,
             material.AlbedoReflectivity.Y * scale * rate, material.AlbedoReflectivity.Z * scale * rate);
-        medium.Absorption = make_float3((1 - material.AlbedoReflectivity.X * scale) * rate,
-            (1 - material.AlbedoReflectivity.Y * scale) * rate, (1 - material.AlbedoReflectivity.Z * scale) * rate);
+        medium.Absorption = make_float3((1 - material.AlbedoReflectivity.X * scale) * rate + material.InteriorAbsorption.X,
+            (1 - material.AlbedoReflectivity.Y * scale) * rate + material.InteriorAbsorption.Y, (1 - material.AlbedoReflectivity.Z * scale) * rate + material.InteriorAbsorption.Z);
         return medium;
     }
     __device__ float AreaSampleWeight(const PackedLight& light, Vec3 position, Vec3 normal,
@@ -613,7 +617,7 @@ namespace
     }
 }
 
-extern "C" __global__ void TracePixelsKernel(
+ARVO_KERNEL void TracePixelsKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* primitiveRefs,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedLight* lights, const PackedTexture* textures, const unsigned int* textureTexels,
@@ -622,7 +626,7 @@ extern "C" __global__ void TracePixelsKernel(
     const RgbSpectrum* spectralPalette, const unsigned* spectralLinks, MotionExposure cameraExposure)
 {
     const FrameConstants constants = *constantsPointer;
-    const unsigned int localIndex = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int localIndex = TransportLane();
     unsigned long long primaryRays = 0;
     unsigned long long shadowRays = 0;
     unsigned long long reflectionRays = 0;
@@ -685,13 +689,17 @@ extern "C" __global__ void TracePixelsKernel(
             const WavelengthPacket wavelengths = PathWavelength(samples, constants.TransportFlags);
             const PathSpectra spectral{spectralPalette, spectralLinks, wavelengths.Lambda[0]};
             const MediumParameters exteriorMedium = PathMedium(sourceMedium, spectral);
-            unsigned interiorMaterial = InvalidPrimitiveIndex;
+            InteriorLayers layers;
+            unsigned parentLayer = 0;
+            unsigned interiorMaterial = constants.CameraInterior;
             const PhysicalScene scene{nodes, primitiveRefs, triangles, spheres, &constants, exteriorMedium, spectral, sceneTime};
             Vec3 radiance = {0.0f, 0.0f, 0.0f};
             Vec3 throughput = {1.0f, 1.0f, 1.0f};
             bool includeRegisteredEmission = true;
             float etaScale = 1;
-            for (unsigned int bounce = 0; bounce <= constants.MaxReflectionBounces; ++bounce)
+            // The final BSDF sample may see the procedural sky. It cannot start another scattering event.
+            const bool proceduralSky = !ArvoCudaEnvironment::Has(ArvoCudaEnvironment::Read(constants));
+            for (unsigned int bounce = 0; bounce <= constants.MaxReflectionBounces + 1u; ++bounce)
             {
                 Hit hit;
                 hit.Distance = ray.MaximumDistance;
@@ -704,7 +712,9 @@ extern "C" __global__ void TracePixelsKernel(
                 const bool found = IntersectScene(
                     nodes, primitiveRefs, triangles, spheres, constants,
                     ray, false, hit, primitiveTests, sceneTime);
-                if (bounce == 0 && found && !hit.FrontFace &&
+                float segmentEnd = found ? hit.Distance : ray.MaximumDistance;
+                const unsigned rectangle = IntersectRectLights(lights, constants.LightCount, ray.Origin, ray.Direction, ray.MinimumDistance, segmentEnd);
+                if (interiorMaterial == ~0u && found && !hit.FrontFace &&
                     (materials[hit.MaterialIndex].Optical.W > 0 ||
                      materials[hit.MaterialIndex].InteriorAbsorption.X > 0 ||
                      materials[hit.MaterialIndex].InteriorAbsorption.Y > 0 ||
@@ -733,29 +743,37 @@ extern "C" __global__ void TracePixelsKernel(
                             make_float3(interior.AlbedoReflectivity.X * scale, interior.AlbedoReflectivity.Y * scale,
                                         interior.AlbedoReflectivity.Z * scale),
                             make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z),
-                            found ? hit.Distance : ray.MaximumDistance, freeFlight.x);
+                            segmentEnd, freeFlight.x);
                         flight = {event.Weight, event.Distance, event.Scattered};
                     }
                     else
                         flight = MediumFreeFlight(medium,
                         make_float3(ray.Origin.X, ray.Origin.Y, ray.Origin.Z),
                         make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z), 0,
-                        found ? hit.Distance : ray.MaximumDistance, freeFlight);
+                        segmentEnd, freeFlight);
                     throughput = Multiply(throughput, Vec3{flight.Weight.x, flight.Weight.y, flight.Weight.z});
+                    // The fog interval can end before the solid boundary.
+                    const float solidDistance = flight.Scattered ? flight.Distance : segmentEnd;
                     throughput = Multiply(throughput, Vec3{
-                        expf(-interior.InteriorAbsorption.X * flight.Distance),
-                        expf(-interior.InteriorAbsorption.Y * flight.Distance),
-                        expf(-interior.InteriorAbsorption.Z * flight.Distance)});
+                        expf(-interior.InteriorAbsorption.X * solidDistance),
+                        expf(-interior.InteriorAbsorption.Y * solidDistance),
+                        expf(-interior.InteriorAbsorption.Z * solidDistance)});
                     if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
                         break;
                     if (flight.Scattered)
                     {
+                        if (bounce > constants.MaxReflectionBounces)
+                        {
+                            break;
+                        }
                         const Vec3 position = Add(ray.Origin, Multiply(ray.Direction, flight.Distance));
                         PhysicalScene volumeScene = scene;
                         volumeScene.Medium = medium;
-                        radiance = Add(radiance, Multiply(throughput, VolumeDirectLighting(volumeScene, lights, position,
+                        radiance = Add(radiance, Multiply(throughput, VolumeDirectLighting(
+                            interior.Optical.W > 0 ? Vec3{} : ToVec3(interior.InteriorAbsorption),
+                            volumeScene, lights, position,
                             ray.Direction, samples, bounce, shadowRays, primitiveTests)));
-                        if (bounce == constants.MaxReflectionBounces)
+                        if (bounce == constants.MaxReflectionBounces && !proceduralSky)
                             break;
                         Vec3 direction;
                         if (interior.Optical.W > 0)
@@ -775,7 +793,7 @@ extern "C" __global__ void TracePixelsKernel(
                             direction = {outgoing.x, outgoing.y, outgoing.z};
                             throughput = Multiply(throughput, MediumPhase(Dot(ray.Direction, direction), medium.Anisotropy) / pdf);
                         }
-                        if ((constants.TransportFlags & RouletteBit) != 0 && bounce + 1 >= constants.RouletteStartDepth)
+                        if (bounce < constants.MaxReflectionBounces && (constants.TransportFlags & RouletteBit) != 0 && bounce + 1 >= constants.RouletteStartDepth)
                         {
                             const float survival = RouletteProbability(Multiply(throughput, etaScale));
                             if (Sample2D(samples, domain ^ RouletteScramble).x >= survival)
@@ -790,15 +808,29 @@ extern "C" __global__ void TracePixelsKernel(
                 }
                 else if (interiorMaterial != InvalidPrimitiveIndex)
                 {
-                    const float distance = found ? hit.Distance : ray.MaximumDistance;
+                    const float distance = segmentEnd;
                     throughput = Multiply(throughput, Vec3{
                         expf(-interior.InteriorAbsorption.X * distance),
                         expf(-interior.InteriorAbsorption.Y * distance),
                         expf(-interior.InteriorAbsorption.Z * distance)});
                 }
+                if (bounce > constants.MaxReflectionBounces && (found || rectangle != ~0u))
+                {
+                    break;
+                }
+                if (rectangle != ~0u)
+                {
+                    if (includeRegisteredEmission)
+                    {
+                        const PackedLight source = lights[rectangle];
+                        const float scale = source.Intensity / (source.Width * source.Height);
+                        radiance = Add(radiance, Multiply(throughput, Multiply(PathLight(source.Color, rectangle, spectral), scale)));
+                    }
+                    break;
+                }
                 if (!found)
                 {
-                    if (includeRegisteredEmission || !ArvoCudaEnvironment::Has(ArvoCudaEnvironment::Read(constants)))
+                    if (includeRegisteredEmission || proceduralSky)
                     {
                         radiance = Add(radiance, Multiply(throughput, PathEnvironment(constants, ray.Direction, spectral)));
                     }
@@ -815,14 +847,18 @@ extern "C" __global__ void TracePixelsKernel(
                 const Vec3 viewDirection = Normalize(Multiply(ray.Direction, -1.0f));
                 if (material.Model != LegacyMaterial)
                 {
+                    const unsigned exterior = material.Model == DielectricMaterial && !hit.FrontFace ?
+                        CameraParent(layers, parentLayer, constants.CameraParents) : interiorMaterial;
+                    const Vec3 exteriorAbsorption = exterior == interiorMaterial ? ToVec3(interior.InteriorAbsorption) :
+                        (exterior == ~0u ? Vec3{} : ToVec3(PathMaterial(materials[exterior], exterior, spectral).InteriorAbsorption));
                     const PhysicalSurface bsdf = MakePhysicalSurface(constants, material, hit, viewDirection, surface);
                     const Vec3 emission = includeRegisteredEmission || material.SampledEmitter == 0
                         ? ToVec3(material.Emission) : Vec3{};
                     const Vec3 lighting = PhysicalDirectLighting(scene, lights, bsdf, position,
                         samples, bounce, shadowRays, primitiveTests, interior.Optical.W,
-                        ToVec3(interior.InteriorAbsorption));
+                        exteriorAbsorption);
                     radiance = Add(radiance, Multiply(throughput, Add(emission, lighting)));
-                    if (bounce == constants.MaxReflectionBounces)
+                    if (bounce == constants.MaxReflectionBounces && !proceduralSky)
                         break;
                     const unsigned dimension = (bounce + 1) * BounceSeedMultiplier;
                     const PhysicalSample continuation = SamplePhysical(bsdf, Sample2D(samples, dimension),
@@ -836,7 +872,7 @@ extern "C" __global__ void TracePixelsKernel(
                     // PBRT v4, "A Better Path Tracer": compensate radiance eta^2
                     // only in the survival decision, retaining it in throughput.
                     etaScale *= continuation.RelativeIndex * continuation.RelativeIndex;
-                    if ((constants.TransportFlags & RouletteBit) != 0 &&
+                    if (bounce < constants.MaxReflectionBounces && (constants.TransportFlags & RouletteBit) != 0 &&
                         bounce + 1 >= constants.RouletteStartDepth)
                     {
                         const float survival = RouletteProbability(Multiply(throughput, etaScale));
@@ -848,10 +884,11 @@ extern "C" __global__ void TracePixelsKernel(
                     ray.Direction = continuation.Direction;
                     ray.MinimumDistance = RayEpsilon;
                     ray.MaximumDistance = MaximumRayDistance;
-                    if ((material.Optical.W > 0 || material.InteriorAbsorption.X > 0 ||
-                         material.InteriorAbsorption.Y > 0 || material.InteriorAbsorption.Z > 0) &&
-                        (continuation.Event & ArvoCuda::ScatteringTransmission) != 0)
-                        interiorMaterial = hit.FrontFace ? materialIndex : InvalidPrimitiveIndex;
+                    if ((continuation.Event & ArvoCuda::ScatteringTransmission) != 0)
+                    {
+                        CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                            hit.FrontFace, materialIndex, constants.CameraParents);
+                    }
                     includeRegisteredEmission = false;
                     ++reflectionRays;
                     continue;
@@ -1022,11 +1059,15 @@ extern "C" __global__ void TracePixelsKernel(
                 radiance = Add(radiance, Multiply(throughput,
                     Add(visibleEmission, Multiply(
                         Subtract(direct, ToVec3(material.Emission)), 1.0f - reflectivity))));
-                if (bounce == constants.MaxReflectionBounces)
+                if (bounce == constants.MaxReflectionBounces && !proceduralSky)
                     break;
                 const unsigned int dimension = ((bounce + 1u) * BounceSeedMultiplier);
                 Vec3 outgoing;
                 includeRegisteredEmission = Sample2D(samples, dimension ^ LobeSelectionScramble).x < reflectivity;
+                if (bounce == constants.MaxReflectionBounces && includeRegisteredEmission)
+                {
+                    break;
+                }
                 if (includeRegisteredEmission)
                 {
                     outgoing = Normalize(Reflect(ray.Direction, hit.Normal));
@@ -1042,7 +1083,7 @@ extern "C" __global__ void TracePixelsKernel(
                     if ((constants.TransportFlags & ImportanceBit) == 0u)
                         throughput = Multiply(throughput,2.0f*fmaxf(0.0f,Dot(hit.Normal,outgoing)));
                 }
-                if ((constants.TransportFlags & RouletteBit) != 0u && bounce+1u >= constants.RouletteStartDepth)
+                if (bounce < constants.MaxReflectionBounces && (constants.TransportFlags & RouletteBit) != 0u && bounce+1u >= constants.RouletteStartDepth)
                 {
                     const float survival = RouletteProbability(Multiply(throughput, etaScale));
                     if (Sample2D(samples, dimension ^ RouletteScramble).x >= survival)
@@ -1068,37 +1109,13 @@ extern "C" __global__ void TracePixelsKernel(
         sampleCounts[pixelIndex] = completedSamples;
     }
 
-    __shared__ unsigned long long primaryShared[ThreadsPerBlock];
-    __shared__ unsigned long long shadowShared[ThreadsPerBlock];
-    __shared__ unsigned long long reflectionShared[ThreadsPerBlock];
-    __shared__ unsigned long long primitiveShared[ThreadsPerBlock];
-    primaryShared[threadIdx.x] = primaryRays;
-    shadowShared[threadIdx.x] = shadowRays;
-    reflectionShared[threadIdx.x] = reflectionRays;
-    primitiveShared[threadIdx.x] = primitiveTests;
-    __syncthreads();
-    for (unsigned int stride = blockDim.x / 2; stride != 0; stride >>= 1)
-    {
-        if (threadIdx.x < stride)
-        {
-            primaryShared[threadIdx.x] += primaryShared[threadIdx.x + stride];
-            shadowShared[threadIdx.x] += shadowShared[threadIdx.x + stride];
-            reflectionShared[threadIdx.x] += reflectionShared[threadIdx.x + stride];
-            primitiveShared[threadIdx.x] += primitiveShared[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0)
-    {
-        GroupStatistics statistics;
-        statistics.PrimaryRays = primaryShared[0];
-        statistics.ShadowRays = shadowShared[0];
-        statistics.ReflectionRays = reflectionShared[0];
-        statistics.PrimitiveTests = primitiveShared[0];
-        groupStatistics[blockIdx.x] = statistics;
-    }
+#include "GroupStatistics.cuh"
 }
 
+#if !defined(ARVO_OPTIX)
 #include "QueryRays.cu"
+#endif
 
 #undef ARVO_PARTICIPATING_MEDIA
+
+ARVO_RAYGEN(TracePixelsKernel)

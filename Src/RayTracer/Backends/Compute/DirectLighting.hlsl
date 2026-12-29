@@ -34,9 +34,8 @@ float3 PhysicalConnectionBeam(SurfaceBsdf surface, float3 position, float3 direc
 {
     const float inside = surface.Material.Optical.w;
     const float meanFreePath = inside > 0 ? (dot(surface.GeometricNormal, direction) < 0 ? inside : 0) : currentInterior;
-    const float3 absorption = any(surface.Material.InteriorAbsorption.xyz > 0) ?
-        (dot(surface.GeometricNormal, direction) < 0 ? surface.Material.InteriorAbsorption.xyz : 0.0f.xxx) :
-        currentAbsorption;
+    const float3 absorption = surface.Material.Model == MaterialDielectric &&
+        dot(surface.GeometricNormal, direction) < 0 ? surface.Material.InteriorAbsorption.xyz : currentAbsorption;
     const float3 beer = exp(-distance * absorption);
     if (meanFreePath > 0)
         return beer * exp(-distance / meanFreePath);

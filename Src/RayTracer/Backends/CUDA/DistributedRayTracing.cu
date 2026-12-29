@@ -7,6 +7,7 @@
 // Dielectric interiors sample free flights and HG phase events before the next
 // boundary; the surface estimator still omits diffuse indirect continuation.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -202,13 +203,14 @@ namespace
         float LensRadius;
         float FocusDistance;
         unsigned int SamplingSeed;
-        unsigned int SamplingPadding[3];
+        unsigned int CameraInterior, SamplingPadding[2];
         const PackedMaterial* SurfaceMaterials;
         const PackedTexture* SurfaceTextureDescriptors;
         const unsigned* SurfaceTextureTexels;
+        unsigned CameraParents[32];
     };
 
-    static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224
+    static_assert(sizeof(FrameConstants) == 432 && offsetof(FrameConstants, CameraParents) == 296 && offsetof(FrameConstants, InstanceRecords) == 224
         && offsetof(FrameConstants, InstanceError) == 240, "CUDA instance constant ABI mismatch.");
 
     struct __align__(16) GroupStatistics
@@ -389,6 +391,8 @@ namespace
     }
 
 #include "Sequence.cu"
+#include "InteriorLayers.cu"
+#include "RectLightIntersection.cu"
 #include "FilmMoments.cu"
 #include "Adaptive.cu"
 #include "ThinLens.cu"
@@ -417,8 +421,8 @@ namespace
         const float rate = 1 / material.Optical.W;
         medium.Scattering = make_float3(material.AlbedoReflectivity.X * scale * rate,
             material.AlbedoReflectivity.Y * scale * rate, material.AlbedoReflectivity.Z * scale * rate);
-        medium.Absorption = make_float3((1 - material.AlbedoReflectivity.X * scale) * rate,
-            (1 - material.AlbedoReflectivity.Y * scale) * rate, (1 - material.AlbedoReflectivity.Z * scale) * rate);
+        medium.Absorption = make_float3((1 - material.AlbedoReflectivity.X * scale) * rate + material.InteriorAbsorption.X,
+            (1 - material.AlbedoReflectivity.Y * scale) * rate + material.InteriorAbsorption.Y, (1 - material.AlbedoReflectivity.Z * scale) * rate + material.InteriorAbsorption.Z);
         return medium;
     }
 
@@ -572,7 +576,7 @@ namespace
     }
 }
 
-extern "C" __global__ void TracePixelsKernel(
+ARVO_KERNEL void TracePixelsKernel(
     const PackedAccelerationNode* nodes,
     const PackedPrimitiveRef* primitiveRefs,
     const PackedTriangle* triangles,
@@ -588,7 +592,7 @@ extern "C" __global__ void TracePixelsKernel(
     unsigned int* sampleTargets, MotionExposure cameraExposure)
 {
     const FrameConstants constants = *constantsPointer;
-    const unsigned int localIndex = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int localIndex = TransportLane();
     unsigned long long primaryRays = 0;
     unsigned long long shadowRays = 0;
     unsigned long long reflectionRays = 0;
@@ -649,7 +653,9 @@ extern "C" __global__ void TracePixelsKernel(
             Vec3 radiance = {0.0f, 0.0f, 0.0f};
             Vec3 throughput = {1.0f, 1.0f, 1.0f};
             bool includeRegisteredEmission = true;
-            unsigned interiorMaterial = InvalidPrimitiveIndex;
+            InteriorLayers layers;
+            unsigned parentLayer = 0;
+            unsigned interiorMaterial = constants.CameraInterior;
             for (unsigned int bounce = 0; bounce <= constants.MaxReflectionBounces; ++bounce)
             {
                 Hit hit;
@@ -663,7 +669,9 @@ extern "C" __global__ void TracePixelsKernel(
                 const bool found = IntersectScene(
                     nodes, primitiveRefs, triangles, spheres, constants,
                     ray, false, hit, primitiveTests, sceneTime);
-                if (bounce == 0 && found && !hit.FrontFace &&
+                float segmentEnd = found ? hit.Distance : ray.MaximumDistance;
+                const unsigned rectangle = IntersectRectLights(lights, constants.LightCount, ray.Origin, ray.Direction, ray.MinimumDistance, segmentEnd);
+                if (interiorMaterial == ~0u && found && !hit.FrontFace &&
                     (materials[hit.MaterialIndex].Optical.W > 0 ||
                      materials[hit.MaterialIndex].InteriorAbsorption.X > 0 ||
                      materials[hit.MaterialIndex].InteriorAbsorption.Y > 0 ||
@@ -677,7 +685,7 @@ extern "C" __global__ void TracePixelsKernel(
                     const PackedMaterial interior = materials[interiorMaterial];
                     MediumParameters medium{};
                     SubsurfaceFlight flight{make_float3(1, 1, 1),
-                        found ? hit.Distance : ray.MaximumDistance, 0};
+                        segmentEnd, 0};
                     if (interior.Optical.W > 0)
                     {
                         medium = SubsurfaceInterior(interior);
@@ -686,7 +694,7 @@ extern "C" __global__ void TracePixelsKernel(
                             make_float3(interior.AlbedoReflectivity.X * scale,
                                 interior.AlbedoReflectivity.Y * scale, interior.AlbedoReflectivity.Z * scale),
                             make_float3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z),
-                            found ? hit.Distance : ray.MaximumDistance,
+                            segmentEnd,
                             Sample2D(samples, domain ^ FreeFlightScramble).x);
                     }
                     throughput = Multiply(throughput, Vec3{flight.Weight.x, flight.Weight.y, flight.Weight.z});
@@ -701,7 +709,7 @@ extern "C" __global__ void TracePixelsKernel(
                         const Vec3 position = Add(ray.Origin, Multiply(ray.Direction, flight.Distance));
                         PhysicalScene volumeScene = scene;
                         volumeScene.Medium = medium;
-                        radiance = Add(radiance, Multiply(throughput, VolumeDirectLighting(volumeScene, lights,
+                        radiance = Add(radiance, Multiply(throughput, VolumeDirectLighting(Vec3{}, volumeScene, lights,
                             position, ray.Direction, samples, bounce, shadowRays, primitiveTests)));
                         if (bounce == constants.MaxReflectionBounces)
                             break;
@@ -715,6 +723,16 @@ extern "C" __global__ void TracePixelsKernel(
                         ++reflectionRays;
                         continue;
                     }
+                }
+                if (rectangle != ~0u)
+                {
+                    if (includeRegisteredEmission)
+                    {
+                        const PackedLight source = lights[rectangle];
+                        const float scale = source.Intensity / (source.Width * source.Height);
+                        radiance = Add(radiance, Multiply(throughput, Multiply(source.Color, scale)));
+                    }
+                    break;
                 }
                 if (!found)
                 {
@@ -746,14 +764,17 @@ extern "C" __global__ void TracePixelsKernel(
                 const Vec3 viewDirection = Normalize(Multiply(ray.Direction, -1.0f));
                 if (material.Model != LegacyMaterial)
                 {
+                    const unsigned exterior = material.Model == DielectricMaterial && !hit.FrontFace ?
+                        CameraParent(layers, parentLayer, constants.CameraParents) : interiorMaterial;
+                    const Vec3 exteriorAbsorption = exterior == ~0u ? Vec3{} :
+                        ToVec3(materials[exterior].InteriorAbsorption);
                     const PhysicalSurface bsdf = MakePhysicalSurface(constants, material, hit, viewDirection, surface);
                     const Vec3 emission = includeRegisteredEmission || material.SampledEmitter == 0
                         ? ToVec3(material.Emission) : Vec3{};
                     const Vec3 lighting = PhysicalDirectLighting(scene, lights, bsdf, position,
                         samples, bounce, shadowRays, primitiveTests,
                         interiorMaterial == InvalidPrimitiveIndex ? 0 : materials[interiorMaterial].Optical.W,
-                        interiorMaterial == InvalidPrimitiveIndex ? Vec3{} :
-                            ToVec3(materials[interiorMaterial].InteriorAbsorption));
+                        exteriorAbsorption);
                     radiance = Add(radiance, Multiply(throughput, Add(emission, lighting)));
                     // Distributed tracing stops at diffuse surfaces; it estimates
                     // glossy/specular transport without adding diffuse GI or roulette.
@@ -771,10 +792,11 @@ extern "C" __global__ void TracePixelsKernel(
                     ray.Direction = continuation.Direction;
                     ray.MinimumDistance = RayEpsilon;
                     ray.MaximumDistance = MaximumRayDistance;
-                    if ((material.Optical.W > 0 || material.InteriorAbsorption.X > 0 ||
-                         material.InteriorAbsorption.Y > 0 || material.InteriorAbsorption.Z > 0) &&
-                        (continuation.Event & ArvoCuda::ScatteringTransmission) != 0)
-                        interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidPrimitiveIndex;
+                    if ((continuation.Event & ArvoCuda::ScatteringTransmission) != 0)
+                    {
+                        CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                            hit.FrontFace, hit.MaterialIndex, constants.CameraParents);
+                    }
                     includeRegisteredEmission = false;
                     ++reflectionRays;
                     continue;
@@ -963,36 +985,12 @@ extern "C" __global__ void TracePixelsKernel(
         sampleCounts[pixelIndex] = completedSamples;
     }
 
-    __shared__ unsigned long long primaryShared[ThreadsPerBlock];
-    __shared__ unsigned long long shadowShared[ThreadsPerBlock];
-    __shared__ unsigned long long reflectionShared[ThreadsPerBlock];
-    __shared__ unsigned long long primitiveShared[ThreadsPerBlock];
-    primaryShared[threadIdx.x] = primaryRays;
-    shadowShared[threadIdx.x] = shadowRays;
-    reflectionShared[threadIdx.x] = reflectionRays;
-    primitiveShared[threadIdx.x] = primitiveTests;
-    __syncthreads();
-    for (unsigned int stride = blockDim.x / 2; stride != 0; stride >>= 1)
-    {
-        if (threadIdx.x < stride)
-        {
-            primaryShared[threadIdx.x] += primaryShared[threadIdx.x + stride];
-            shadowShared[threadIdx.x] += shadowShared[threadIdx.x + stride];
-            reflectionShared[threadIdx.x] += reflectionShared[threadIdx.x + stride];
-            primitiveShared[threadIdx.x] += primitiveShared[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0)
-    {
-        GroupStatistics statistics;
-        statistics.PrimaryRays = primaryShared[0];
-        statistics.ShadowRays = shadowShared[0];
-        statistics.ReflectionRays = reflectionShared[0];
-        statistics.PrimitiveTests = primitiveShared[0];
-        groupStatistics[blockIdx.x] = statistics;
-    }
+#include "GroupStatistics.cuh"
 }
 
 
+#if !defined(ARVO_OPTIX)
 #include "QueryRays.cu"
+#endif
+
+ARVO_RAYGEN(TracePixelsKernel)

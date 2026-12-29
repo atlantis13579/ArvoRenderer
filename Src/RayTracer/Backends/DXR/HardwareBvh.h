@@ -32,7 +32,7 @@ struct HardwareBvhServices
     std::function<bool(const void *, uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource> &, std::string &)>
         Upload;
 };
-bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCount, uint32_t sphereCount,
+bool BuildHardwareBvh(const Scene& scene, ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCount, uint32_t sphereCount,
                       uint64_t vertexStride, ID3D12Resource *vertices, ID3D12Resource *sphereBounds,
                       const HardwareBvhServices &services, HardwareBvhResources &resources,
                       std::string &error, const DxrInstances::Hierarchy *instances = nullptr);

@@ -48,5 +48,11 @@ cbuffer Globals : register(b0)
     float LensRadius;
     float FocusDistance;
     uint SamplingSeed;
+#ifdef ARVO_INTERACTIVE_PREVIEW
     uint LensPadding1;
+#else
+    uint CameraInterior;
+#endif
+    uint4 CameraParents[8];
+    uint BoundedTransforms;
 };

@@ -33,7 +33,7 @@ class SurfaceBsdf
     float Cosine(Float3 direction) const;
     Float3 Offset(Float3 position, Float3 direction) const;
     float ConnectionMeanFreePath(Float3 direction, float currentInterior) const;
-    Float3 ConnectionAbsorption(Float3 direction, Float3 currentInterior) const;
+    Float3 ConnectionAbsorption(Float3 direction, Float3 exterior) const;
 
   private:
     Float3 ToLocal(Float3 direction) const;

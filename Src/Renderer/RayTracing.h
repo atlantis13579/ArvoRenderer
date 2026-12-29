@@ -106,7 +106,9 @@ namespace RayTracing
         // Abbe numbers at the d line; zero keeps a wavelength-independent IOR.
         float ExteriorAbbeNumber = 0;
         float InteriorAbbeNumber = 0;
-        // Beer-Lambert absorption per world unit inside a dielectric boundary.
+        // Beer-Lambert absorption per world unit. Closed dielectric shells must
+        // be outward oriented and either disjoint or properly nested. Transmission
+        // changes the active shell; reflection leaves it unchanged.
         Float3 InteriorAbsorption = Float3(0, 0, 0);
         // Analytic RGB constants relative to the exterior medium, not measured spectra.
         Float3 ConductorIndex = Float3(0.2f, 0.2f, 0.2f);
@@ -209,6 +211,9 @@ namespace RayTracing
         bool CastShadows = true;
     };
 
+    // Camera-visible analytic emitter. A geometric proxy uses SampledEmitter
+    // to avoid counting the same light twice. CastShadows controls visibility
+    // tests for direct connections to the light.
     struct RectAreaLight
     {
         Float3 Position;
@@ -405,6 +410,8 @@ namespace RayTracing
         AccelerationType Acceleration = AccelerationType::Bvh;
         BvhBuildPolicy BvhPolicy = BvhBuildPolicy::Default;
         uint32_t SamplesPerPixel = 1;
+        // In path tracing this limits continuation to another scattering
+        // vertex. Direct emitter and sky visibility still apply at the limit.
         uint32_t MaxReflectionBounces = 1;
         // Zero selects the hardware concurrency reported by the standard library.
         uint32_t WorkerCount = 0;
@@ -512,14 +519,18 @@ namespace RayTracing
         Metal
     };
 
+    enum class TraversalBackend : uint8_t { Software, DXR, OptiX, Metal };
+
     struct BackendInfo
     {
         BackendType Type = BackendType::CPU;
         std::string Name;
         std::string Description;
         bool IsNative = false;
+        // GPU compute capability is independent of native ray traversal.
         bool IsHardwareAccelerated = false;
         bool IsAvailable = true;
+        TraversalBackend HardwareTraversal = TraversalBackend::Software;
     };
 
     enum class RenderStatus : uint8_t
@@ -539,6 +550,7 @@ namespace RayTracing
         uint64_t CompletedPixels = 0;
         double BuildMilliseconds = 0.0;
         double RenderMilliseconds = 0.0;
+        TraversalBackend Traversal = TraversalBackend::Software;
     };
 
     struct FilmPixel
@@ -632,6 +644,7 @@ namespace RayTracing
         RenderStatus Status = RenderStatus::Failed;
         std::vector<RayQueryHit> Hits;
         std::string Error;
+        TraversalBackend Traversal = TraversalBackend::Software;
     };
     // Deterministic pinhole geometry probes, independent of noisy transport.
     // These are not sample-averaged AOVs or a representation of optical paths.

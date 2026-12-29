@@ -824,7 +824,8 @@ VcmContribution VcmCouple(VcmPath light, uint s, VcmPath eye, uint t, uint merge
             return result;
         VcmEvaluation scattering =
             VcmEvaluate(cameraEnd, cameraEnd.Incoming, lightEnd.Incoming, TransportRadiance);
-        double shading = volume ? 1 : abs(dot(cameraEnd.ShadingNormal, lightEnd.Incoming));
+        // Divide collision density by extinction before merging two volume vertices.
+        double shading = volume ? VcmMeanFreePath(cameraEnd.Material) : abs(dot(cameraEnd.ShadingNormal, lightEnd.Incoming));
         double geometry = volume ? 1 : abs(dot(cameraEnd.GeometricNormal, lightEnd.Incoming));
         if (!(shading > 0 && geometry > 0))
             return result;
@@ -1383,16 +1384,12 @@ VcmArrival VcmSceneArrival(float3 origin, float3 direction, float maximum)
     // tagged proxy permits the tolerance; an ordinary occluder stays exact.
     bool proxy = surface && Materials[hit.MaterialIndex].SampledEmitter != 0;
     float nearest = distance + (proxy ? RayEpsilon : 0);
-    for (uint source = 0; source < EmitterCount; ++source)
+    result.Emitter = LookupEmitter(Emitters, EmitterCount, !surface, hit.PrimitiveIndex);
+    for (uint source = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         source < rectangleEnd; ++source)
     {
         PackedEmitter emitter = Emitters[source];
-        if (result.Kind != VcmEmitter && surface && emitter.Primitive == hit.PrimitiveIndex &&
-            (emitter.Kind == PackedEmitterTriangle || emitter.Kind == PackedEmitterSphere))
-            result.Emitter = source;
-        if (result.Kind != VcmEmitter && !surface && emitter.Kind == PackedEmitterEnvironment)
-            result.Emitter = source;
-        if (emitter.Kind != PackedEmitterRectangle)
-            continue;
         float projection = dot(direction, emitter.Direction);
         if (projection == 0)
             continue;

@@ -109,7 +109,7 @@ class Builder
         Error = "CUDA instance construction was cancelled.";
         return true;
     }
-    bool Add(const SceneGeometry &geometry, const GeometryInstance &instance, uint32_t first)
+    bool Add(const SceneGeometry &geometry, const GeometryInstance &instance, uint32_t first, uint32_t placement)
     {
         if (Stop())
             return false;
@@ -147,6 +147,7 @@ class Builder
             ObjectBounds.push_back(bounds);
         }
         Pending pending{};
+        pending.Descriptor.Placement = placement;
         pending.Descriptor.ObjectIndex = entry->second;
         pending.Descriptor.Motion = instance.Motion;
         pending.Descriptor.FirstPrimitive = first;
@@ -251,13 +252,14 @@ class Builder
     {
         if (Stop() || !Validate(scene, Error))
             return false;
-        if (!Add(scene, GeometryInstance{}, 0))
+        if (!Add(scene, GeometryInstance{}, 0, 0))
             return false;
         uint64_t first = Count(scene);
+        uint32_t placement = 0;
         for (const Arvo::RayTracing::GeometryInstance &instance : scene.Instances)
         {
             const Arvo::RayTracing::SceneGeometry &geometry = *scene.Geometries[instance.GeometryIndex];
-            if (!Add(geometry, instance, uint32_t(first)))
+            if (!Add(geometry, instance, uint32_t(first), ++placement))
                 return false;
             first += Count(geometry);
         }

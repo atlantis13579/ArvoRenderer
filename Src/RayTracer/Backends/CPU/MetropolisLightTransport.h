@@ -1,4 +1,5 @@
 #pragma once
+#include "Renderer/EmitterData.h"
 #include "RayTracer/Backends/CPU/CpuTransport.h"
 #include <array>
 
@@ -29,7 +30,8 @@ struct MetropolisPath
 using MetropolisDispatcher = std::function<void(uint32_t, const std::function<void(uint32_t)>&)>;
 // Each pass advances all chains by a total of FullWidth*FullHeight mutations.
 // Crop jobs replay the SAME full-image chains and retain only local splats.
-bool RenderMetropolisFrame(const Scene&, const SceneAccelerator&, const CameraFrame&, const RenderSettings&,
+bool RenderMetropolisFrame(const Scene&, const SceneAccelerator&,
+                       const PreparedEmissionScene&, const CameraFrame&, const RenderSettings&,
                            LinearFilm&, AtomicStatistics&, const CancellationProbe&,
                            const MetropolisDispatcher&, std::string& error);
 } // namespace Arvo::RayTracing::Cpu

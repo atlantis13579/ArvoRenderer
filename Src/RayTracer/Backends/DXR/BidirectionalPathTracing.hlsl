@@ -247,11 +247,7 @@ SurfaceSample ScatterVertex(PathVertex vertex, uint mode, float2 directionVariat
 }
 uint EmitterAt(uint primitive, bool escaped)
 {
-    for (uint source = 0; source < EmitterCount; ++source)
-        if (escaped ? Emitters[source].Kind == PackedEmitterEnvironment
-                    : (primitive != InvalidPrimitiveIndex && Emitters[source].Primitive == primitive))
-            return source;
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(Emitters, EmitterCount, escaped, primitive);
 }
 bool IntersectRectangle(PackedEmitter source, float3 origin, float3 direction, float maximum,
                         inout float nearest)
@@ -289,7 +285,9 @@ bool Shadowed(float3 origin, float3 direction, float maximum, inout PathCounters
     if ((hit.Flags & SurfaceHitFlag) != 0)
         return true;
     float nearest = maximum;
-    for (uint index = 0; index < EmitterCount; ++index)
+    for (uint index = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         index < rectangleEnd; ++index)
         if (IntersectRectangle(Emitters[index], origin, direction, maximum, nearest))
             return true;
     return false;
@@ -330,9 +328,13 @@ void ExtendSubpath(inout Subpath path, float3 origin, float3 direction, float3 b
             ReportArithmeticError();
             return;
         }
-        float nearest = surface ? asfloat(hit.DistanceBits) + RayEpsilon : MaximumRayDistance;
+        bool emitterProxy = surface && hit.MaterialIndex < MaterialCount &&
+            Materials[hit.MaterialIndex].SampledEmitter != 0;
+        float nearest = surface ? asfloat(hit.DistanceBits) + (emitterProxy ? RayEpsilon : 0) : MaximumRayDistance;
         uint rectangle = InvalidPrimitiveIndex;
-        for (uint emitter = 0; emitter < EmitterCount; ++emitter)
+        for (uint emitter = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+             rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+             emitter < rectangleEnd; ++emitter)
             if (IntersectRectangle(Emitters[emitter], origin, direction, MaximumRayDistance, nearest))
                 rectangle = emitter;
         PathVertex vertex = (PathVertex)0;

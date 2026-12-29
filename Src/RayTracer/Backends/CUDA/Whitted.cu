@@ -2,6 +2,7 @@
 // Independent CUDA direct quadrature and deterministic specular branching.
 // Legacy Blinn-Phong materials preserve the current Cornell/Sponza appearance.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -182,13 +183,14 @@ namespace
         float LensRadius;
         float FocusDistance;
         unsigned int SamplingSeed;
-        unsigned int SamplingPadding[3];
+        unsigned int CameraInterior, SamplingPadding[2];
         const PackedMaterial* SurfaceMaterials;
         const PackedTexture* SurfaceTextureDescriptors;
         const unsigned* SurfaceTextureTexels;
+        unsigned CameraParents[32];
     };
 
-    static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224
+    static_assert(sizeof(FrameConstants) == 432 && offsetof(FrameConstants, CameraParents) == 296 && offsetof(FrameConstants, InstanceRecords) == 224
         && offsetof(FrameConstants, InstanceError) == 240, "CUDA instance constant ABI mismatch.");
 
     struct __align__(16) GroupStatistics
@@ -369,6 +371,8 @@ namespace
     }
 
 #include "Sequence.cu"
+#include "InteriorLayers.cu"
+#include "RectLightIntersection.cu"
 #include "FilmMoments.cu"
 #include "Adaptive.cu"
 #include "ThinLens.cu"
@@ -395,7 +399,7 @@ namespace
         Vec3 Throughput;
         unsigned Depth;
         bool IncludeRegisteredEmission;
-        unsigned InteriorMaterial;
+        unsigned InteriorMaterial, ParentLayer;
     };
     struct WhittedGeometry
     {
@@ -448,9 +452,8 @@ namespace
                                Vec3 direction, float distance)
     {
         const Vec3 boundary = ToVec3(surface.Material.InteriorAbsorption);
-        const bool absorbing = boundary.X > 0 || boundary.Y > 0 || boundary.Z > 0;
-        const Vec3 coefficient = absorbing ?
-            (Dot(surface.Geometry, direction) < 0 ? boundary : Vec3{}) : currentAbsorption;
+        const Vec3 coefficient = surface.Material.Model == DielectricMaterial &&
+            Dot(surface.Geometry, direction) < 0 ? boundary : currentAbsorption;
         return {expf(-distance * coefficient.X), expf(-distance * coefficient.Y),
                 expf(-distance * coefficient.Z)};
     }
@@ -744,7 +747,7 @@ namespace
     }
 }
 
-extern "C" __global__ void TracePixelsKernel(
+ARVO_KERNEL void TracePixelsKernel(
     const PackedAccelerationNode* nodes,
     const PackedPrimitiveRef* primitiveRefs,
     const PackedTriangle* triangles,
@@ -760,7 +763,7 @@ extern "C" __global__ void TracePixelsKernel(
     unsigned int* sampleTargets)
 {
     const FrameConstants constants = *constantsPointer;
-    const unsigned int localIndex = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int localIndex = TransportLane();
     unsigned long long primaryRays = 0;
     unsigned long long shadowRays = 0;
     unsigned long long reflectionRays = 0;
@@ -807,9 +810,10 @@ extern "C" __global__ void TracePixelsKernel(
             Vec3 radiance = {0.0f, 0.0f, 0.0f};
             // Depth-first traversal retains at most one deferred sibling per
             // level. Capacity is depth+1; traced branch count can be exponential.
+            InteriorLayers layers;
             WhittedBranch pending[Arvo::RayTracing::CudaLimits::WhittedBranchCapacity];
             unsigned pendingCount = 1;
-            pending[0] = {ray, {1, 1, 1}, 0, true, InvalidPrimitiveIndex};
+            pending[0] = {ray, {1, 1, 1}, 0, true, constants.CameraInterior, 0};
             while (pendingCount != 0)
             {
                 const WhittedBranch branch = pending[--pendingCount];
@@ -828,16 +832,28 @@ extern "C" __global__ void TracePixelsKernel(
                 const bool found = IntersectScene(
                     nodes, primitiveRefs, triangles, spheres, constants,
                     ray, false, hit, primitiveTests);
-                if (bounce == 0 && found && !hit.FrontFace &&
+                float segmentEnd = found ? hit.Distance : ray.MaximumDistance;
+                const unsigned rectangle = IntersectRectLights(lights, constants.LightCount, ray.Origin, ray.Direction, ray.MinimumDistance, segmentEnd);
+                if (interiorMaterial == ~0u && found && !hit.FrontFace &&
                     (materials[hit.MaterialIndex].InteriorAbsorption.X > 0 ||
                      materials[hit.MaterialIndex].InteriorAbsorption.Y > 0 ||
                      materials[hit.MaterialIndex].InteriorAbsorption.Z > 0))
                     interiorMaterial = hit.MaterialIndex;
                 const Vec3 absorption = interiorMaterial == InvalidPrimitiveIndex ? Vec3{} :
                     ToVec3(materials[interiorMaterial].InteriorAbsorption);
-                const float distance = found ? hit.Distance : ray.MaximumDistance;
+                const float distance = segmentEnd;
                 throughput = Multiply(throughput, Vec3{expf(-absorption.X * distance),
                     expf(-absorption.Y * distance), expf(-absorption.Z * distance)});
+                if (rectangle != ~0u)
+                {
+                    if (branch.IncludeRegisteredEmission)
+                    {
+                        const PackedLight source = lights[rectangle];
+                        const float scale = source.Intensity / (source.Width * source.Height);
+                        radiance = Add(radiance, Multiply(throughput, Multiply(source.Color, scale)));
+                    }
+                    continue;
+                }
                 if (!found)
                 {
                     if (branch.IncludeRegisteredEmission || !ArvoCudaEnvironment::Has(ArvoCudaEnvironment::Read(constants)))
@@ -868,13 +884,17 @@ extern "C" __global__ void TracePixelsKernel(
                 const Vec3 viewDirection = Normalize(Multiply(ray.Direction, -1.0f));
                 if (material.Model != LegacyMaterial)
                 {
+                    const unsigned exterior = material.Model == DielectricMaterial && !hit.FrontFace ?
+                        CameraParent(layers, branch.ParentLayer, constants.CameraParents) : interiorMaterial;
+                    const Vec3 exteriorAbsorption = exterior == ~0u ? Vec3{} :
+                        ToVec3(materials[exterior].InteriorAbsorption);
                     const PhysicalSurface bsdf = MakePhysicalSurface(constants, material, hit, viewDirection, surface);
                     const WhittedEvents events = WhittedDeltaEvents(bsdf);
                     const WhittedGeometry geometry{nodes, primitiveRefs, triangles, spheres, &constants};
                     const Vec3 emission = branch.IncludeRegisteredEmission || material.SampledEmitter == 0
                         ? ToVec3(material.Emission) : Vec3{};
                     const Vec3 directPhysical = WhittedPhysicalLighting(geometry, lights, bsdf, events,
-                        position, shadowRays, primitiveTests, samples, bounce, absorption);
+                        position, shadowRays, primitiveTests, samples, bounce, exteriorAbsorption);
                     radiance = Add(radiance, Multiply(throughput, Add(emission, directPhysical)));
                     if (bounce == constants.MaxReflectionBounces)
                         continue;
@@ -888,12 +908,14 @@ extern "C" __global__ void TracePixelsKernel(
                             continue;
                         const Ray continuation{PhysicalRayOrigin(bsdf, position, event.Direction),
                             event.Direction, RayEpsilon, MaximumRayDistance};
-                        const bool absorbing = material.InteriorAbsorption.X > 0 ||
-                            material.InteriorAbsorption.Y > 0 || material.InteriorAbsorption.Z > 0;
-                        const unsigned nextInterior =
-                            (event.Event & ArvoCuda::ScatteringTransmission) != 0 && absorbing ?
-                            (hit.FrontFace ? hit.MaterialIndex : InvalidPrimitiveIndex) : interiorMaterial;
-                        pending[pendingCount++] = {continuation, branchWeight, bounce + 1, false, nextInterior};
+                        unsigned nextInterior = interiorMaterial;
+                        unsigned nextParent = branch.ParentLayer;
+                        if ((event.Event & ArvoCuda::ScatteringTransmission) != 0)
+                        {
+                            CrossCameraInterior(layers, nextInterior, nextParent,
+                                                bounce, hit.FrontFace != 0, hit.MaterialIndex, constants.CameraParents);
+                        }
+                        pending[pendingCount++] = {continuation, branchWeight, bounce + 1, false, nextInterior, nextParent};
                         ++reflectionRays;
                     }
                     continue;
@@ -1055,7 +1077,7 @@ extern "C" __global__ void TracePixelsKernel(
                     Add(position, Multiply(reflectionNormal, RayEpsilon));
                 ray.Direction = reflectedDirection;
                 pending[pendingCount++] = {ray, Multiply(throughput, reflectivity), bounce + 1, true,
-                                           interiorMaterial};
+                                           interiorMaterial, branch.ParentLayer};
                 ++reflectionRays;
             }
             AccumulateFilmSample(moments, completedSamples, radiance);
@@ -1070,36 +1092,10 @@ extern "C" __global__ void TracePixelsKernel(
         sampleCounts[pixelIndex] = completedSamples;
     }
 
-    __shared__ unsigned long long primaryShared[ThreadsPerBlock];
-    __shared__ unsigned long long shadowShared[ThreadsPerBlock];
-    __shared__ unsigned long long reflectionShared[ThreadsPerBlock];
-    __shared__ unsigned long long primitiveShared[ThreadsPerBlock];
-    primaryShared[threadIdx.x] = primaryRays;
-    shadowShared[threadIdx.x] = shadowRays;
-    reflectionShared[threadIdx.x] = reflectionRays;
-    primitiveShared[threadIdx.x] = primitiveTests;
-    __syncthreads();
-    for (unsigned int stride = blockDim.x / 2; stride != 0; stride >>= 1)
-    {
-        if (threadIdx.x < stride)
-        {
-            primaryShared[threadIdx.x] += primaryShared[threadIdx.x + stride];
-            shadowShared[threadIdx.x] += shadowShared[threadIdx.x + stride];
-            reflectionShared[threadIdx.x] += reflectionShared[threadIdx.x + stride];
-            primitiveShared[threadIdx.x] += primitiveShared[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0)
-    {
-        GroupStatistics statistics;
-        statistics.PrimaryRays = primaryShared[0];
-        statistics.ShadowRays = shadowShared[0];
-        statistics.ReflectionRays = reflectionShared[0];
-        statistics.PrimitiveTests = primitiveShared[0];
-        groupStatistics[blockIdx.x] = statistics;
-    }
+#include "GroupStatistics.cuh"
 }
 
 
 #include "QueryRays.cu"
+
+ARVO_RAYGEN(TracePixelsKernel)

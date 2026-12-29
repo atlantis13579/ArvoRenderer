@@ -14,7 +14,9 @@ bool IntersectSphere(
     const float halfB = dot(offset, scaledDirection);
     const float c = dot(offset, offset)
         - sphere.CenterRadius.w * sphere.CenterRadius.w;
-    const float discriminant = halfB * halfB - a * c;
+    // Evaluate the discriminant at the closest point, retaining small radii.
+    const float3 closestOffset = fma(scaledDirection, float3(-halfB / a), offset);
+    const float discriminant = a * (sphere.CenterRadius.w * sphere.CenterRadius.w - dot(closestOffset, closestOffset));
     if (discriminant < 0.0f)
     {
         return false;
@@ -37,7 +39,7 @@ bool IntersectSphere(
         {
             continue;
         }
-        const float3 geometricNormal = normalize(ray.Origin + ray.Direction * distance - sphere.CenterRadius.xyz);
+        const float3 geometricNormal = normalize(closestOffset + scaledDirection * ((rootIndex == 0 ? -root : root) / a));
         const float2 uv = float2(0.5f + atan2(geometricNormal.z, geometricNormal.x) / (2 * Pi),
                                  1 - acos(clamp(geometricNormal.y, -1.0f, 1.0f)) / Pi);
         if (!SurfaceCovered(scene, sphere.MaterialIndex, uv, ray.Origin, ray.Direction, distance))

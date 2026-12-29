@@ -270,11 +270,7 @@ bool RectangleHit(PackedEmitter source, RayData ray, thread float& closest)
 }
 uint SurfaceSource(CameraMap map, uint primitive, bool infinite)
 {
-    for (uint index = 0; index < map.Controls->Sources; ++index)
-        if (infinite ? map.Sources[index].Kind == PackedEmitterEnvironment
-                     : primitive != InvalidPrimitiveIndex && map.Sources[index].Primitive == primitive)
-            return index;
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(map.Sources, map.Controls->Sources, infinite, primitive);
 }
 float3 SourceRadiance(EnvironmentMapData environment, PackedEmitter source, float3 emittedDirection)
 {
@@ -315,7 +311,9 @@ bool Unoccluded(CameraMap map, RayData ray, thread ThreadStatistics& statistics)
     if (IntersectScene(map.Geometry, ray, true, blocker, statistics.Tests))
         return false;
     float closest = ray.MaximumDistance;
-    for (uint source = 0; source < map.Controls->Sources; ++source)
+    for (uint source = EmitterGroupBegin(map.Sources, map.Controls->Sources, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(map.Sources, map.Controls->Sources, PackedEmitterEnvironment);
+         source < rectangleEnd; ++source)
         if (RectangleHit(map.Sources[source], ray, closest))
             return false;
     return true;
@@ -489,9 +487,12 @@ PathValue CameraPathValue(CameraMap map, thread const PrimaryVector& primary,
         HitData hit{};
         hit.Distance = ray.MaximumDistance;
         bool found = IntersectScene(map.Geometry, ray, false, hit, statistics.Tests);
-        float distance = found ? hit.Distance + RayEpsilon : ray.MaximumDistance;
+        const bool emitterProxy = found && map.Materials[hit.MaterialIndex].SampledEmitter != 0;
+        float distance = found ? hit.Distance + (emitterProxy ? RayEpsilon : 0) : ray.MaximumDistance;
         uint rectangle = InvalidPrimitiveIndex;
-        for (uint source = 0; source < map.Controls->Sources; ++source)
+        for (uint source = EmitterGroupBegin(map.Sources, map.Controls->Sources, PackedEmitterRectangle),
+             rectangleEnd = EmitterGroupBegin(map.Sources, map.Controls->Sources, PackedEmitterEnvironment);
+             source < rectangleEnd; ++source)
             if (RectangleHit(map.Sources[source], ray, distance))
                 rectangle = source;
         if (found && hit.MaterialIndex >= frame.MaterialCount)
@@ -721,7 +722,7 @@ kernel void ArvoMetropolisBootstrap(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* emitters [[buffer(5)]],
     constant FrameConstants& frame [[buffer(6)]], device ThreadStatistics* statistics [[buffer(9)]],
     device const PackedTextureDescriptor* textures [[buffer(10)]], device const uint* texels [[buffer(11)]],
-    device const InstanceRecord* instances [[buffer(13)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(13)]],
     device const InstanceNode* instanceNodes [[buffer(14)]],
     device atomic_uint* traversalError [[buffer(15)]], constant MarkovControls& controls [[buffer(18)]],
     device atomic_uint* error [[buffer(19)]], device BootstrapEntry* bootstrap [[buffer(20)]],
@@ -731,7 +732,7 @@ kernel void ArvoMetropolisBootstrap(
         return;
     SceneGeometryBuffers geometry{
         {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
-            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount} ARVO_RT_GEOMETRY},
         instances,
         instanceNodes,
         traversalError,
@@ -812,7 +813,7 @@ kernel void ArvoMetropolisMutate(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* emitters [[buffer(5)]],
     constant FrameConstants& frame [[buffer(6)]], device ThreadStatistics* statistics [[buffer(9)]],
     device const PackedTextureDescriptor* textures [[buffer(10)]], device const uint* texels [[buffer(11)]],
-    device const InstanceRecord* instances [[buffer(13)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(13)]],
     device const InstanceNode* instanceNodes [[buffer(14)]],
     device atomic_uint* traversalError [[buffer(15)]], device MarkovChain* chains [[buffer(16)]],
     device atomic_uint* pass [[buffer(17)]], constant MarkovControls& controls [[buffer(18)]],
@@ -823,7 +824,7 @@ kernel void ArvoMetropolisMutate(
         return;
     SceneGeometryBuffers geometry{
         {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
-            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount} ARVO_RT_GEOMETRY},
         instances,
         instanceNodes,
         traversalError,

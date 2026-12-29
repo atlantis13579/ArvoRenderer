@@ -329,7 +329,9 @@ VcmWalkVertex VcmIntersect(VcmScene scene, RayData ray, thread VcmWalkStatistics
     bool proxy = surface && scene.Materials[hit.MaterialIndex].SampledEmitter != 0;
     float limit = hit.Distance + (proxy ? RayEpsilon : 0);
     uint rectangle = VcmInvalidIndex;
-    for (uint index = 0; index < scene.Controls->SourceCount; ++index)
+    for (uint index = EmitterGroupBegin(scene.Sources, scene.Controls->SourceCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(scene.Sources, scene.Controls->SourceCount, PackedEmitterEnvironment);
+         index < rectangleEnd; ++index)
     {
         PackedEmitter source = scene.Sources[index];
         if (source.Kind != PackedEmitterRectangle)
@@ -377,23 +379,13 @@ VcmWalkVertex VcmIntersect(VcmScene scene, RayData ray, thread VcmWalkStatistics
         vertexData.Color = packed_float3(VcmTextureColor(scene, hit));
         vertexData.TexCoord = hit.TexCoord;
         vertexData.HasTexCoord = hit.HasTexCoord;
-        for (uint index = 0; index < scene.Controls->SourceCount; ++index)
-            if (scene.Sources[index].Primitive == hit.PrimitiveIndex)
-            {
-                vertexData.Source = index;
-                break;
-            }
+        vertexData.Source = LookupEmitter(scene.Sources, scene.Controls->SourceCount, false, hit.PrimitiveIndex);
     }
     else
     {
         vertexData.Kind = VcmEscapeVertex;
         vertexData.Position = packed_float3(ray.Direction); // Angular endpoint, not a finite point.
-        for (uint index = 0; index < scene.Controls->SourceCount; ++index)
-            if (scene.Sources[index].Kind == PackedEmitterEnvironment)
-            {
-                vertexData.Source = index;
-                break;
-            }
+        vertexData.Source = LookupEmitter(scene.Sources, scene.Controls->SourceCount, true, ~0u);
     }
     return vertexData;
 }
@@ -1049,7 +1041,8 @@ VcmContribution VcmCouple(VcmScene scene, device const VcmWalkVertex* vertices, 
             VcmAbsoluteDot(float3(cameraEnd.Geometry), photonDirection);
         if (!VcmPositive(geometryCosine))
             return result;
-        VcmNumber correction = volume ? VcmOne() :
+        // Divide collision density by extinction before merging two volume vertices.
+        VcmNumber correction = volume ? VcmDensityFromFloat(VcmMeanFreePath(scene, cameraEnd.Material)) :
             WideMath::Divide(VcmAbsoluteDot(float3(cameraEnd.Normal), photonDirection), geometryCosine);
         VcmNumber measure = volume ? VcmSphereVolume(controls.Radius) : VcmDiskArea(controls.Radius);
         VcmNumber normalization = WideMath::Multiply(controls.MergingSamples, measure);
@@ -1140,7 +1133,7 @@ kernel void ArvoVcmCameraWalks(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* sources [[buffer(5)]],
     constant VcmSceneControls& controls [[buffer(6)]],
     device const PackedTextureDescriptor* textures [[buffer(7)]], device const uint* texels [[buffer(8)]],
-    device const InstanceRecord* instances [[buffer(9)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(9)]],
     device const InstanceNode* instanceNodes [[buffer(10)]], device atomic_uint* errors [[buffer(11)]],
     constant VcmWalkDispatch& dispatch [[buffer(12)]], device VcmWalkVertex* vertices [[buffer(13)]],
     device VcmWalk* paths [[buffer(14)]], device VcmWalkStatistics* statistics [[buffer(15)]],
@@ -1148,7 +1141,7 @@ kernel void ArvoVcmCameraWalks(
 {
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
                         controls.Acceleration, 0,
-            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount} ARVO_RT_GEOMETRY},
                        instances,
                        instanceNodes,
                        errors,
@@ -1166,7 +1159,7 @@ kernel void ArvoVcmLightWalks(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* sources [[buffer(5)]],
     constant VcmSceneControls& controls [[buffer(6)]],
     device const PackedTextureDescriptor* textures [[buffer(7)]], device const uint* texels [[buffer(8)]],
-    device const InstanceRecord* instances [[buffer(9)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(9)]],
     device const InstanceNode* instanceNodes [[buffer(10)]], device atomic_uint* errors [[buffer(11)]],
     constant VcmWalkDispatch& dispatch [[buffer(12)]], device VcmWalkVertex* vertices [[buffer(13)]],
     device VcmWalk* paths [[buffer(14)]], device VcmWalkStatistics* statistics [[buffer(15)]],
@@ -1174,7 +1167,7 @@ kernel void ArvoVcmLightWalks(
 {
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
                         controls.Acceleration, 0,
-            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount} ARVO_RT_GEOMETRY},
                        instances,
                        instanceNodes,
                        errors,
@@ -1210,7 +1203,7 @@ kernel void ArvoVcmEvaluateCouplings(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* sources [[buffer(5)]],
     constant VcmSceneControls& controls [[buffer(6)]],
     device const PackedTextureDescriptor* textures [[buffer(7)]], device const uint* texels [[buffer(8)]],
-    device const InstanceRecord* instances [[buffer(9)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(9)]],
     device const InstanceNode* instanceNodes [[buffer(10)]], device atomic_uint* errors [[buffer(11)]],
     constant VcmCouplingControls& coupling [[buffer(12)]],
     device const VcmWalkVertex* vertices [[buffer(13)]], device const VcmWalk* paths [[buffer(14)]],
@@ -1222,7 +1215,7 @@ kernel void ArvoVcmEvaluateCouplings(
         return;
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
                         controls.Acceleration, 0,
-            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount} ARVO_RT_GEOMETRY},
                        instances,
                        instanceNodes,
                        errors,
@@ -1739,7 +1732,7 @@ kernel void ArvoVcmCameraFrame(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* sources [[buffer(5)]],
     constant VcmSceneControls& controls [[buffer(6)]],
     device const PackedTextureDescriptor* textures [[buffer(7)]], device const uint* texels [[buffer(8)]],
-    device const InstanceRecord* instances [[buffer(9)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(9)]],
     device const InstanceNode* instanceNodes [[buffer(10)]], device atomic_uint* errors [[buffer(11)]],
     constant VcmCouplingControls& coupling [[buffer(12)]],
     device const VcmWalkVertex* vertices [[buffer(13)]], device const VcmWalk* paths [[buffer(14)]],
@@ -1765,7 +1758,7 @@ kernel void ArvoVcmCameraFrame(
     }
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
                         controls.Acceleration, 0,
-            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount} ARVO_RT_GEOMETRY},
                        instances,
                        instanceNodes,
                        errors,
@@ -1790,7 +1783,7 @@ kernel void ArvoVcmProjectLightPaths(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* sources [[buffer(5)]],
     constant VcmSceneControls& controls [[buffer(6)]],
     device const PackedTextureDescriptor* textures [[buffer(7)]], device const uint* texels [[buffer(8)]],
-    device const InstanceRecord* instances [[buffer(9)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(9)]],
     device const InstanceNode* instanceNodes [[buffer(10)]], device atomic_uint* errors [[buffer(11)]],
     constant VcmCouplingControls& input [[buffer(12)]], device const VcmWalkVertex* vertices [[buffer(13)]],
     device const VcmWalk* paths [[buffer(14)]], device VcmWalkStatistics* statistics [[buffer(15)]],
@@ -1816,7 +1809,7 @@ kernel void ArvoVcmProjectLightPaths(
     VcmWalk light = paths[f.LightBegin + identity];
     VcmScene scene = {{{nodes, references, triangles, spheres, controls.NodeCount, controls.TriangleCount,
                         controls.Acceleration, 0,
-            {materials, textures, texels, controls.MaterialCount, controls.TextureCount}},
+            {materials, textures, texels, controls.MaterialCount, controls.TextureCount} ARVO_RT_GEOMETRY},
                        instances,
                        instanceNodes,
                        errors,

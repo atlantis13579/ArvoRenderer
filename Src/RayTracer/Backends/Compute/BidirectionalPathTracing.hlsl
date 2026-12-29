@@ -295,11 +295,7 @@ SurfaceSample Continuation(BdptVertex vertex, uint mode, float2 variates, float 
 }
 uint SourceForHit(uint primitive, bool environment)
 {
-    for (uint i = 0; i < EmitterCount; ++i)
-        if (environment ? Emitters[i].Kind == PackedEmitterEnvironment
-                        : (primitive != InvalidPrimitiveIndex && Emitters[i].Primitive == primitive))
-            return i;
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(Emitters, EmitterCount, environment, primitive);
 }
 bool HitRectangle(PackedEmitter source, RayData ray, inout float distance)
 {
@@ -335,7 +331,9 @@ bool Occluded(RayData ray, inout ThreadStatistics statistics)
     hit.Distance = ray.MaximumDistance;
     if (IntersectScene(ray, true, hit, statistics.Tests))
         return true;
-    for (uint i = 0; i < EmitterCount; ++i)
+    for (uint i = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         i < rectangleEnd; ++i)
         if (Emitters[i].Kind == PackedEmitterRectangle)
         {
             IncrementCounter(statistics.Tests);
@@ -379,8 +377,12 @@ void Walk(inout PathState path, RayData ray, float3 throughput, SampleContext sa
             return;
         }
         uint rectangle = InvalidPrimitiveIndex;
-        float closest = found ? hit.Distance + RayEpsilon : ray.MaximumDistance;
-        for (uint source = 0; source < EmitterCount; ++source)
+        bool emitterProxy = found && hit.MaterialIndex < MaterialCount &&
+            Materials[hit.MaterialIndex].SampledEmitter != 0;
+        float closest = found ? hit.Distance + (emitterProxy ? RayEpsilon : 0) : ray.MaximumDistance;
+        for (uint source = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+             rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+             source < rectangleEnd; ++source)
             if (Emitters[source].Kind == PackedEmitterRectangle)
             {
                 IncrementCounter(statistics.Tests);

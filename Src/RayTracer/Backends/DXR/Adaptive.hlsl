@@ -1,3 +1,10 @@
+// Camera shaders use b1 for their origin within the requested film tile.
+// The sample sequence and film address always use the original tile coordinates.
+cbuffer CameraBatch : register(b1)
+{
+    uint2 BatchOrigin;
+};
+
 // Native DXR two-stage budget selection. Pilot paths are independent MC and
 // never contribute to the production film: Kirk and Arvo (1991), "Unbiased
 // Sampling Techniques for Image Synthesis". The error target is a heuristic,

@@ -26,7 +26,7 @@ D3D12_RESOURCE_BARRIER UavBarrier(ID3D12Resource *resource)
 // The RHI supplies buffer allocation, while this file owns geometry groups,
 // build flags, BLAS/TLAS dependencies and their UAV barriers. The returned
 // resources must remain alive until the recorded command list has completed.
-bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCount, uint32_t sphereCount,
+bool BuildHardwareBvh(const Scene& scene, ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCount, uint32_t sphereCount,
                       uint64_t vertexStride, ID3D12Resource *vertices, ID3D12Resource *sphereBounds,
                       const HardwareBvhServices &services, HardwareBvhResources &resources,
                       std::string &error, const DxrInstances::Hierarchy *instancePlan)
@@ -110,6 +110,9 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
     const BuildBottomCallable buildBottom{Device, error, services, AccelerationAlignment, commandList};
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
     const size_t objectCount = instancePlan ? instancePlan->Objects.size() : 1;
+    // A BLAS group shares one geometry descriptor. Preserve any-hit on groups
+    // with cutouts and fractional opacity, including swept motion bounds.
+    std::vector<D3D12_RAYTRACING_GEOMETRY_FLAGS> triangleFlags(objectCount, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE);
     resources.BottomLevel.resize(objectCount);
     resources.BottomScratch.resize(objectCount);
     for (size_t object = 0; object < objectCount; ++object)
@@ -132,6 +135,18 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
             geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
             if (group == TriangleGroup)
             {
+                const SceneGeometry& mesh = instancePlan ? *instancePlan->Objects[object] : scene;
+                for (const Triangle& triangle : mesh.Triangles)
+                {
+                    const Material& material = scene.Materials[triangle.MaterialIndex];
+                    if (material.Opacity < 1 || material.DiffuseTextureIndex < scene.Textures.size() ||
+                        material.OpacityTextureIndex < scene.Textures.size())
+                    {
+                        triangleFlags[object] = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+                        break;
+                    }
+                }
+                geometry.Flags = triangleFlags[object];
                 geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
                 geometry.Triangles.VertexBuffer.StartAddress =
                     vertices->GetGPUVirtualAddress() + vertexOffset;
@@ -228,7 +243,7 @@ bool BuildHardwareBvh(ID3D12GraphicsCommandList4 *commandList, uint32_t vertexCo
                     return false;
                 D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
                 geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
-                geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+                geometry.Flags = group == TriangleGroup ? triangleFlags[object] : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
                 geometry.AABBs.AABBCount = swept.size();
                 geometry.AABBs.AABBs.StartAddress = resources.MotionBounds[placement][group]->GetGPUVirtualAddress();
                 geometry.AABBs.AABBs.StrideInBytes = sizeof(D3D12_RAYTRACING_AABB);

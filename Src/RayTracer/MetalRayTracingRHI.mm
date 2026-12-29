@@ -114,7 +114,8 @@ struct alignas(16) FrameConstants
     std::uint32_t InstanceNodeCount = 0;
     float LensRadius = 0;
     float FocusDistance = 0;
-    std::uint32_t SamplingSeed = 0, LensPadding1 = 0;
+    std::uint32_t SamplingSeed = 0, CameraInterior = InvalidRayPrimitiveIndex;
+    InteriorParents CameraParents{};
 };
 
 struct Counter64Parts
@@ -179,7 +180,7 @@ static_assert(offsetof(PackedLight, Width) == 48u, "Metal light width ABI mismat
 static_assert(offsetof(PackedLight, Height) == 52u, "Metal light height ABI mismatch.");
 static_assert(offsetof(PackedLight, Padding0) == 56u, "Metal light padding ABI mismatch.");
 static_assert(offsetof(PackedLight, Padding1) == 60u, "Metal light padding ABI mismatch.");
-static_assert(sizeof(FrameConstants) == 240u, "Metal frame constant ABI mismatch.");
+static_assert(sizeof(FrameConstants) == 368u, "Metal frame constant ABI mismatch.");
 static_assert(offsetof(FrameConstants, Width) == 12u, "Metal camera constant ABI mismatch.");
 static_assert(offsetof(FrameConstants, BackgroundBottom) == 96u, "Metal environment constant ABI mismatch.");
 static_assert(offsetof(FrameConstants, ShadowStrength) == 124u, "Metal shadow constant ABI mismatch.");
@@ -677,12 +678,30 @@ struct MetalRayTracingRHI::Impl
                 return false;
             }
 
-            if (!CreatePipeline(Detail::MetalWhittedSource, @"ArvoTracePixels", WhittedPipeline)
-                || !CreatePipeline(Detail::MetalWhittedSource, @"ArvoQueryRays", QueryPipeline)
-                || !CreatePipeline(Detail::MetalPathTracingSource, @"ArvoTracePixels", PathTracingPipeline)
-                || !CreatePipeline(Detail::MetalDistributedRaySource, @"ArvoTracePixels", DistributedRayPipeline)
-                || !CreatePipeline(Detail::MetalFilmSource, @"ArvoResolvePixels", ResolvePipeline))
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+            if (@available(macOS 14.0, *))
+            {
+                NativeTraversal = Device.supportsRaytracing && [Device supportsFamily:MTLGPUFamilyApple9]
+                    && Device.argumentBuffersSupport == MTLArgumentBuffersTier2;
+            }
+#endif
+            if (!CreateTransportPipelines())
+            {
+                if (!NativeTraversal)
+                {
+                    return false;
+                }
+                ReleaseTransportPipelines();
+                NativeTraversal = false;
+                if (!CreateTransportPipelines())
+                {
+                    return false;
+                }
+            }
+            if (!CreatePipeline(Detail::MetalFilmSource, @"ArvoResolvePixels", ResolvePipeline))
+            {
                 return false;
+            }
 
             const char* name = [[Device name] UTF8String];
             SetAvailable(name != nullptr ? name : "Unknown Metal Device");
@@ -690,11 +709,29 @@ struct MetalRayTracingRHI::Impl
         }
     }
 
+    bool CreateTransportPipelines()
+    {
+        return CreatePipeline(Detail::MetalWhittedSource, @"ArvoTracePixels", WhittedPipeline)
+            && CreatePipeline(Detail::MetalWhittedSource, @"ArvoQueryRays", QueryPipeline)
+            && CreatePipeline(Detail::MetalPathTracingSource, @"ArvoTracePixels", PathTracingPipeline)
+            && CreatePipeline(Detail::MetalDistributedRaySource, @"ArvoTracePixels", DistributedRayPipeline);
+    }
+
+    void ReleaseTransportPipelines()
+    {
+        ReleaseObject(WhittedPipeline);
+        ReleaseObject(QueryPipeline);
+        ReleaseObject(PathTracingPipeline);
+        ReleaseObject(DistributedRayPipeline);
+        WhittedPipeline = QueryPipeline = PathTracingPipeline = DistributedRayPipeline = nil;
+    }
+
     bool CreatePipeline(const char* source, NSString* entryPoint, id<MTLComputePipelineState>& pipeline)
     {
         NSError* error = nil;
         MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
         options.fastMathEnabled = NO;
+        ConfigureTraversal(options);
         id<MTLLibrary> library = [Device
             newLibraryWithSource:[NSString stringWithUTF8String:source]
             options:options error:&error];
@@ -729,10 +766,7 @@ struct MetalRayTracingRHI::Impl
         ReleaseFrameBuffers();
         SpectralFallback.Reset();
         ReleaseSceneBuffers();
-        ReleaseObject(WhittedPipeline);
-        ReleaseObject(QueryPipeline);
-        ReleaseObject(PathTracingPipeline);
-        ReleaseObject(DistributedRayPipeline);
+        ReleaseTransportPipelines();
         ReleaseObject(ResolvePipeline);
         ReleaseObject(SpectralResponsePipeline);
         ReleaseObject(SpectralPalettePipeline);
@@ -936,8 +970,11 @@ struct MetalRayTracingRHI::Impl
             error);
     }
 
+#include "Dispatch/MetalAcceleration.inl"
+
     void ReleaseSceneBuffers() const
     {
+        ReleaseNativeStructures();
         InstanceRecords.Reset();
         InstanceNodes.Reset();
         InstanceError.Reset();
@@ -1278,6 +1315,28 @@ struct MetalRayTracingRHI::Impl
         }
 
         ReleaseSceneBuffers();
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        if (@available(macOS 14.0, *))
+        {
+            if (NativeTraversal && acceleration == AccelerationOptions{} &&
+                (!packed.Triangles.empty() || !packed.Spheres.empty()))
+            {
+                if (scene.Instances.empty())
+                {
+                    packed.Objects.push_back(&scene);
+                }
+                if (!BuildNativeStructures(packed.Objects, cancellation))
+                {
+                    ReleaseNativeStructures();
+                    if (cancellation() || GetAvailability().Terminal)
+                    {
+                        error = "Metal acceleration construction cancelled or device unavailable.";
+                        return false;
+                    }
+                }
+            }
+        }
+#endif
         InstanceRecords = std::move(instanceRecords);
         InstanceNodes = std::move(instanceNodes);
         InstanceError = std::move(instanceError);
@@ -1302,6 +1361,7 @@ struct MetalRayTracingRHI::Impl
         TextureTexelCount = static_cast<std::uint32_t>(
             packed.TextureAtlas.Texels.size());
         CachedOwner = owner;
+        Interior = {};
         CachedAcceleration = acceleration;
         SpectralPalette = std::move(spectralPalette);
         SpectralReferences = std::move(spectralReferences);
@@ -1457,6 +1517,7 @@ struct MetalRayTracingRHI::Impl
 
     void BindInstanceBuffers(id<MTLComputeCommandEncoder> encoder) const
     {
+        BindNativeStructures(encoder);
         [encoder setBuffer:InstanceRecords.Handle offset:0u atIndex:InstanceRecordBinding];
         [encoder setBuffer:InstanceNodes.Handle offset:0u atIndex:InstanceNodeBinding];
         [encoder setBuffer:InstanceError.Handle offset:0u atIndex:InstanceErrorBinding];
@@ -1731,6 +1792,7 @@ struct MetalRayTracingRHI::Impl
             result.Error = "Metal query hits are not CPU-visible.";
             return result;
         }
+        result.Traversal = NativeObjects.Handle ? TraversalBackend::Metal : TraversalBackend::Software;
         result.Hits.resize(rays.size());
         constexpr size_t ReadbackChunkSize = 32u * 1024u * 1024u;
         const size_t bytes = result.Hits.size() * sizeof(RayQueryHit);
@@ -1748,1064 +1810,29 @@ struct MetalRayTracingRHI::Impl
         return result;
     }
 
-    bool EnsureBidirectionalPipelines(std::string& error) const
-    {
-        if (BidirectionalPairs && BidirectionalClear && BidirectionalCommit)
-            return true;
-        @autoreleasepool
-        {
-            NSError* detail = nil;
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            options.fastMathEnabled = NO;
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalBidirectionalSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (!library)
-            {
-                error = ErrorDescription(detail, "Metal BDPT compilation failed.");
-                return false;
-            }
-            id<MTLComputePipelineState> pairs = nil, clear = nil, commit = nil;
-            std::function<bool(NSString*, id<MTLComputePipelineState>&)> create = [&](NSString* name, id<MTLComputePipelineState>& pipeline) {
-                id<MTLFunction> function = [library newFunctionWithName:name];
-                if (function)
-                    pipeline = [Device newComputePipelineStateWithFunction:function error:&detail];
-                ReleaseObject(function);
-                if (!pipeline)
-                {
-                    error = ErrorDescription(detail, "Metal BDPT pipeline creation failed.");
-                    return false;
-                }
-                if (pipeline.maxTotalThreadsPerThreadgroup < MetalBdpt::ThreadsPerGroup)
-                {
-                    error = "Metal BDPT pipeline cannot support its requested threadgroup size.";
-                    return false;
-                }
-                return true;
-            };
-            const bool ready = create(@"ArvoBidirectionalPairs", pairs) &&
-                               create(@"ArvoBidirectionalClear", clear) &&
-                               create(@"ArvoBidirectionalCommit", commit);
-            ReleaseObject(library);
-            if (!ready)
-            {
-                ReleaseObject(pairs);
-                ReleaseObject(clear);
-                ReleaseObject(commit);
-                return false;
-            }
-            // The serialized Metal queue publishes all three pipelines together.
-            BidirectionalPairs = pairs;
-            BidirectionalClear = clear;
-            BidirectionalCommit = commit;
-            return true;
-        }
-    }
+    bool EnsureBidirectionalPipelines(std::string& error) const;
 
     bool RenderBidirectional(const Scene& scene, FrameConstants constants,
-                             const Detail::CancellationProbe& cancellation, RenderResult& result) const
-    {
-        if (!EnsureBidirectionalPipelines(result.Error))
-            return false;
-        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
-        for (const PackedEmitter& source : emission.Sources)
-            if (!(source.Flags & EmitterCastsShadows))
-            {
-                result.Error = "Metal BDPT requires shadow casting on every emitter.";
-                return false;
-            }
-        const uint32_t pixels = constants.Width * constants.Height;
-        const uint32_t fullPixels = constants.FullWidth * constants.FullHeight;
-        const uint32_t capacity = std::min(MetalBdpt::BatchCapacity, fullPixels);
-        const size_t vertexBytes = size_t(capacity) * MetalBdpt::PairSubpaths * MetalBdpt::MaximumVertices *
-                                   sizeof(MetalBdpt::Vertex);
-        Buffer emitters, vertices, pass, statistics, failures;
-        if (!CreateVectorBuffer(emitters, emission.Sources, "Arvo Metal BDPT sources", result.Error) ||
-            !CreateBuffer(vertices, vertexBytes, nullptr, "Arvo Metal BDPT vertices", result.Error) ||
-            !CreateBuffer(pass, size_t(pixels) * MetalBdpt::PassPixelBytes, nullptr, "Arvo Metal BDPT pass",
-                          result.Error) ||
-            !CreateBuffer(statistics, size_t(capacity) * sizeof(GroupStatistics), nullptr,
-                          "Arvo Metal BDPT counters", result.Error) ||
-            !CreateBuffer(failures, sizeof(uint32_t), nullptr, "Arvo Metal BDPT numerical status",
-                          result.Error))
-            return false;
-        MetalBdpt::Controls controls{{emission.Center.X, emission.Center.Y, emission.Center.Z},
-                                     emission.Radius,
-                                     uint32_t(emission.Sources.size()),
-                                     0,
-                                     0,
-                                     0};
-        std::function<bool(id<MTLComputePipelineState>, uint32_t)> dispatch = [&](id<MTLComputePipelineState> pipeline, uint32_t threads) {
-            if (cancellation() || !ResetTraversalError(result.Error))
-                return false;
-            @autoreleasepool
-            {
-                // Default command buffers retain every bound resource, including
-                // these frame-local buffers, until asynchronous completion.
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (!command || !encoder)
-                {
-                    result.Error = "Metal BDPT could not create its command buffer or encoder.";
-                    return false;
-                }
-                [encoder setComputePipelineState:pipeline];
-                [encoder setBuffer:Nodes.Handle offset:0 atIndex:0];
-                [encoder setBuffer:PrimitiveRefs.Handle offset:0 atIndex:1];
-                [encoder setBuffer:Triangles.Handle offset:0 atIndex:2];
-                [encoder setBuffer:Spheres.Handle offset:0 atIndex:3];
-                [encoder setBuffer:Materials.Handle offset:0 atIndex:4];
-                [encoder setBuffer:emitters.Handle offset:0 atIndex:5];
-                [encoder setBytes:&constants length:sizeof(constants) atIndex:6];
-                [encoder setBuffer:Accumulation.Handle offset:0 atIndex:7];
-                [encoder setBuffer:SampleCounts.Handle offset:0 atIndex:8];
-                [encoder setBuffer:statistics.Handle offset:0 atIndex:9];
-                [encoder setBuffer:TextureDescriptors.Handle offset:0 atIndex:10];
-                [encoder setBuffer:TextureTexels.Handle offset:0 atIndex:11];
-                [encoder setBuffer:SampleTargets.Handle offset:0 atIndex:12];
-                BindInstanceBuffers(encoder);
-                [encoder setBuffer:vertices.Handle offset:0 atIndex:MetalBdpt::VertexBinding];
-                [encoder setBuffer:pass.Handle offset:0 atIndex:MetalBdpt::PassBinding];
-                [encoder setBytes:&controls length:sizeof(controls) atIndex:MetalBdpt::ControlsBinding];
-                [encoder setBuffer:failures.Handle offset:0 atIndex:MetalBdpt::ErrorBinding];
-                const uint32_t groups =
-                    (threads + MetalBdpt::ThreadsPerGroup - 1) / MetalBdpt::ThreadsPerGroup;
-                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(MetalBdpt::ThreadsPerGroup, 1, 1)];
-                [encoder endEncoding];
-                if (!CommitAndWait(command, "Metal BDPT dispatch", cancellation, result.Error) ||
-                    !CheckTraversalError(result.Error))
-                    return false;
-            }
-            const void* status = failures.Handle.contents;
-            if (!status)
-            {
-                result.Error = "Metal BDPT numerical status is not CPU-visible.";
-                return false;
-            }
-            uint32_t flags;
-            std::memcpy(&flags, status, sizeof(flags));
-            if (flags)
-            {
-                result.Error = "Metal BDPT encountered nonfinite path or film arithmetic.";
-                return false;
-            }
-            return true;
-        };
-        // Light paths cover the full image even for a cropped output. Complete
-        // passes preserve incoming splats and Welford's observation count.
-        for (uint32_t sample = 0; sample < constants.TotalSamples; ++sample)
-        {
-            constants.SampleBegin = sample;
-            if (!dispatch(BidirectionalClear, pixels))
-                return false;
-            for (uint32_t begin = 0; begin < fullPixels; begin += capacity)
-            {
-                controls.FirstPath = begin;
-                controls.PathCount = std::min(capacity, fullPixels - begin);
-                if (!dispatch(BidirectionalPairs, controls.PathCount))
-                    return false;
-                const GroupStatistics* rows = static_cast<const GroupStatistics*>(statistics.Handle.contents);
-                if (!rows)
-                {
-                    result.Error = "Metal BDPT statistics are not CPU-visible.";
-                    return false;
-                }
-                for (uint32_t i = 0; i < controls.PathCount; ++i)
-                {
-                    result.Statistics.PrimaryRays += rows[i].PrimaryRays.Value();
-                    result.Statistics.ShadowRays += rows[i].ShadowRays.Value();
-                    result.Statistics.ReflectionRays += rows[i].ReflectionRays.Value();
-                    result.Statistics.PrimitiveTests += rows[i].PrimitiveTests.Value();
-                }
-            }
-            if (!dispatch(BidirectionalCommit, pixels))
-                return false;
-        }
-        return true;
-    }
+                             const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
-    bool EnsureMetropolisPipelines(std::string& error) const
-    {
-        if (MetropolisPipelines[MetalMlt::BootstrapStage])
-            return true;
-        @autoreleasepool
-        {
-            NSError* detail = nil;
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            // WideMath's residuals require the exact arithmetic expression order.
-            options.fastMathEnabled = NO;
-            if (@available(macOS 11.0, *))
-                options.languageVersion = MTLLanguageVersion2_3;
-            else
-            {
-                ReleaseObject(options);
-                error = "Metal MLT requires macOS 11 or later for MSL 2.3 persistent 64-bit random state.";
-                return false;
-            }
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalMetropolisSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (!library)
-            {
-                error = ErrorDescription(detail, "Metal MLT compilation failed.");
-                return false;
-            }
-            NSString* entries[MetalMlt::StageCount] = {
-                @"ArvoMetropolisBootstrap", @"ArvoMetropolisDistribution", @"ArvoMetropolisInitialize",
-                @"ArvoMetropolisMutate",    @"ArvoMetropolisClear",        @"ArvoMetropolisCommit"};
-            id<MTLComputePipelineState> compiled[MetalMlt::StageCount] = {};
-            bool ready = true;
-            for (uint32_t stage = 0; stage < MetalMlt::StageCount && ready; ++stage)
-            {
-                id<MTLFunction> entry = [library newFunctionWithName:entries[stage]];
-                if (entry)
-                    compiled[stage] = [Device newComputePipelineStateWithFunction:entry error:&detail];
-                ReleaseObject(entry);
-                if (!compiled[stage])
-                {
-                    error = ErrorDescription(detail, "Metal MLT pipeline creation failed.");
-                    ready = false;
-                }
-                else if (compiled[stage].maxTotalThreadsPerThreadgroup < MetalMlt::ThreadsPerGroup)
-                {
-                    error = "Metal MLT pipeline cannot support its requested threadgroup size.";
-                    ready = false;
-                }
-            }
-            ReleaseObject(library);
-            if (!ready)
-            {
-                for (id<MTLComputePipelineState> pipeline : compiled)
-                    ReleaseObject(pipeline);
-                return false;
-            }
-            // Publish only a complete set on the serialized RHI queue.
-            for (uint32_t stage = 0; stage < MetalMlt::StageCount; ++stage)
-                MetropolisPipelines[stage] = compiled[stage];
-            return true;
-        }
-    }
+    bool EnsureMetropolisPipelines(std::string& error) const;
 
     bool RenderMetropolis(const Scene& scene, FrameConstants constants, const MetropolisOptions& options,
-                          const Detail::CancellationProbe& cancellation, RenderResult& result) const
-    {
-        if (!EnsureMetropolisPipelines(result.Error))
-            return false;
-        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
-        for (const PackedEmitter& source : emission.Sources)
-            if (!(source.Flags & EmitterCastsShadows))
-            {
-                result.Error = "Metal MLT requires shadow casting on every emitter.";
-                return false;
-            }
-        const uint32_t pixels = constants.Width * constants.Height,
-                       fullPixels = constants.FullWidth * constants.FullHeight;
-        const uint32_t chainCount = std::min(options.ChainCount, fullPixels);
-        Buffer emitters, chains, bootstrap, normalization, pass, statistics, failures;
-        if (!CreateVectorBuffer(emitters, emission.Sources, "Arvo Metal MLT emitters", result.Error) ||
-            !CreateBuffer(chains, size_t(chainCount) * sizeof(MetalMlt::Chain), nullptr,
-                          "Arvo Metal MLT chains", result.Error) ||
-            !CreateBuffer(bootstrap, size_t(options.BootstrapSamples) * sizeof(MetalMlt::Bootstrap), nullptr,
-                          "Arvo Metal MLT bootstrap", result.Error) ||
-            !CreateBuffer(normalization, sizeof(MetalMlt::Distribution), nullptr,
-                          "Arvo Metal MLT normalization", result.Error) ||
-            !CreateBuffer(pass, size_t(pixels) * sizeof(Vec4), nullptr, "Arvo Metal MLT pass",
-                          result.Error) ||
-            !CreateBuffer(statistics,
-                          size_t(std::max(MetalMlt::BootstrapBatch, chainCount)) * sizeof(GroupStatistics),
-                          nullptr, "Arvo Metal MLT counters", result.Error) ||
-            !CreateBuffer(failures, sizeof(uint32_t), nullptr, "Arvo Metal MLT numerical status",
-                          result.Error))
-            return false;
-        MetalMlt::Controls controls{{emission.Center.X, emission.Center.Y, emission.Center.Z},
-                                    emission.Radius,
-                                    uint32_t(emission.Sources.size()),
-                                    options.BootstrapSamples,
-                                    chainCount,
-                                    options.Seed ^ constants.SamplingSeed,
-                                    0,
-                                    0,
-                                    options.LargeStepProbability,
-                                    options.MutationScale};
-        std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t threads, uint32_t counterRows = 0) {
-            if (cancellation() || !ResetTraversalError(result.Error))
-                return false;
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (!command || !encoder)
-                {
-                    result.Error = "Metal MLT could not create its command buffer or encoder.";
-                    return false;
-                }
-                [encoder setComputePipelineState:MetropolisPipelines[stage]];
-                [encoder setBuffer:Nodes.Handle offset:0 atIndex:0];
-                [encoder setBuffer:PrimitiveRefs.Handle offset:0 atIndex:1];
-                [encoder setBuffer:Triangles.Handle offset:0 atIndex:2];
-                [encoder setBuffer:Spheres.Handle offset:0 atIndex:3];
-                [encoder setBuffer:Materials.Handle offset:0 atIndex:4];
-                [encoder setBuffer:emitters.Handle offset:0 atIndex:5];
-                [encoder setBytes:&constants length:sizeof(constants) atIndex:6];
-                [encoder setBuffer:Accumulation.Handle offset:0 atIndex:7];
-                [encoder setBuffer:SampleCounts.Handle offset:0 atIndex:8];
-                [encoder setBuffer:statistics.Handle offset:0 atIndex:9];
-                [encoder setBuffer:TextureDescriptors.Handle offset:0 atIndex:10];
-                [encoder setBuffer:TextureTexels.Handle offset:0 atIndex:11];
-                [encoder setBuffer:SampleTargets.Handle offset:0 atIndex:12];
-                BindInstanceBuffers(encoder);
-                [encoder setBuffer:chains.Handle offset:0 atIndex:MetalMlt::ChainBinding];
-                [encoder setBuffer:pass.Handle offset:0 atIndex:MetalMlt::PassBinding];
-                [encoder setBytes:&controls length:sizeof(controls) atIndex:MetalMlt::ControlsBinding];
-                [encoder setBuffer:failures.Handle offset:0 atIndex:MetalMlt::ErrorBinding];
-                [encoder setBuffer:bootstrap.Handle offset:0 atIndex:MetalMlt::BootstrapBinding];
-                [encoder setBuffer:normalization.Handle offset:0 atIndex:MetalMlt::DistributionBinding];
-                uint32_t groups = (threads + MetalMlt::ThreadsPerGroup - 1) / MetalMlt::ThreadsPerGroup;
-                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(MetalMlt::ThreadsPerGroup, 1, 1)];
-                [encoder endEncoding];
-                // Completion publishes shared chain/CDF/film storage to the next
-                // command and retains frame-local resources even during timeout.
-                if (!CommitAndWait(command, "Metal MLT dispatch", cancellation, result.Error) ||
-                    !CheckTraversalError(result.Error))
-                    return false;
-            }
-            const void* status = failures.Handle.contents;
-            const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
-            if (!status || (counterRows && !counters))
-            {
-                result.Error = "Metal MLT numerical status or counters are not CPU-visible.";
-                return false;
-            }
-            uint32_t flags;
-            std::memcpy(&flags, status, sizeof(flags));
-            if (flags)
-            {
-                result.Error = "Metal MLT encountered invalid path, chain or film arithmetic.";
-                return false;
-            }
-            for (uint32_t row = 0; row < counterRows; ++row)
-            {
-                result.Statistics.PrimaryRays += counters[row].PrimaryRays.Value();
-                result.Statistics.ShadowRays += counters[row].ShadowRays.Value();
-                result.Statistics.ReflectionRays += counters[row].ReflectionRays.Value();
-                result.Statistics.PrimitiveTests += counters[row].PrimitiveTests.Value();
-            }
-            return true;
-        };
-        if (!dispatch(MetalMlt::ClearStage, pixels, 0))
-            return false;
-        for (uint32_t first = 0; first < options.BootstrapSamples; first += MetalMlt::BootstrapBatch)
-        {
-            controls.First = first;
-            controls.Count = std::min(MetalMlt::BootstrapBatch, options.BootstrapSamples - first);
-            if (!dispatch(MetalMlt::BootstrapStage, controls.Count, controls.Count))
-                return false;
-        }
-        if (!dispatch(MetalMlt::DistributionStage, 1, 0) || !dispatch(MetalMlt::InitializeStage, chainCount, 0))
-            return false;
-        // Crops replay the global chain schedule and keep only local splats.
-        // A complete mutation pass, including untouched pixels, is one film sample.
-        uint32_t steps = fullPixels / chainCount + (fullPixels % chainCount != 0);
-        for (uint32_t sample = 0; sample < constants.TotalSamples; ++sample)
-        {
-            constants.SampleBegin = sample;
-            if (sample && !dispatch(MetalMlt::ClearStage, pixels, 0))
-                return false;
-            for (uint32_t first = 0; first < steps; first += MetalMlt::MutationBatch)
-            {
-                controls.First = first;
-                controls.Count = std::min(MetalMlt::MutationBatch, steps - first);
-                if (!dispatch(MetalMlt::MutateStage, chainCount, chainCount))
-                    return false;
-            }
-            if (!dispatch(MetalMlt::CommitStage, pixels, 0))
-                return false;
-        }
-        return true;
-    }
+                          const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
-    bool EnsureProgressivePipelines(std::string& error) const
-    {
-        if (ProgressivePipelines[MetalPpm::ClearStage])
-            return true;
-        @autoreleasepool
-        {
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            options.fastMathEnabled = NO;
-            if (@available(macOS 11.0, *))
-                options.languageVersion = MTLLanguageVersion2_3;
-            else
-            {
-                ReleaseObject(options);
-                error = "Metal PPM requires macOS 11 or later for its MSL 2.3 arithmetic leaves.";
-                return false;
-            }
-            NSError* detail = nil;
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalPpmSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (!library)
-            {
-                error = ErrorDescription(detail, "Metal PPM compilation failed.");
-                return false;
-            }
-            NSString* names[MetalPpm::StageCount] = {@"ArvoPpmClear", @"ArvoPpmInitialize", @"ArvoPpmCamera",
-                                                     @"ArvoPpmEmit",  @"ArvoPpmIndex",      @"ArvoPpmGather",
-                                                     @"ArvoPpmUpdate"};
-            id<MTLComputePipelineState> compiled[MetalPpm::StageCount] = {};
-            bool complete = true;
-            for (uint32_t stage = 0; stage < MetalPpm::StageCount && complete; ++stage)
-            {
-                id<MTLFunction> function = [library newFunctionWithName:names[stage]];
-                if (function)
-                    compiled[stage] = [Device newComputePipelineStateWithFunction:function error:&detail];
-                ReleaseObject(function);
-                if (!compiled[stage])
-                {
-                    error = ErrorDescription(detail, "Metal PPM pipeline creation failed.");
-                    complete = false;
-                }
-                else if (compiled[stage].maxTotalThreadsPerThreadgroup < MetalPpm::ThreadsPerGroup)
-                {
-                    error = "Metal PPM pipeline does not support its threadgroup size.";
-                    complete = false;
-                }
-            }
-            ReleaseObject(library);
-            if (!complete)
-            {
-                for (id<MTLComputePipelineState> pipeline : compiled)
-                    ReleaseObject(pipeline);
-                return false;
-            }
-            for (uint32_t stage = 0; stage < MetalPpm::StageCount; ++stage)
-                ProgressivePipelines[stage] = compiled[stage];
-            return true;
-        }
-    }
+    bool EnsureProgressivePipelines(std::string& error) const;
     bool RenderProgressivePhotons(const Scene& scene, FrameConstants constants,
                                   const ProgressivePhotonOptions& options,
-                                  const Detail::CancellationProbe& cancellation, RenderResult& result) const
-    {
-        if (!EnsureProgressivePipelines(result.Error))
-            return false;
-        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
-        for (const PackedEmitter& source : emission.Sources)
-            if (!(source.Flags & EmitterCastsShadows))
-            {
-                result.Error = "Metal PPM requires shadow casting on every emitter.";
-                return false;
-            }
-        const uint32_t pixelCount = constants.Width * constants.Height;
-        const uint32_t capacity = std::min(options.PathsPerPass, MetalPpm::LightBatch);
-        const uint32_t slotsPerPath = constants.MaxReflectionBounces + 1;
-        uint32_t buckets = 1;
-        while (buckets < capacity)
-            buckets *= 2;
-        const size_t photonBytes = size_t(capacity) * slotsPerPath * MetalPpm::PhotonStride;
-        const size_t visibleBytes = size_t(pixelCount) * MetalPpm::VisibleStride;
-        const size_t pixelBytes = size_t(pixelCount) * MetalPpm::PixelStride;
-        if (std::max({photonBytes, visibleBytes, pixelBytes}) > Device.maxBufferLength)
-        {
-            result.Error =
-                "Metal PPM persistent or batch storage exceeds the device's maximum buffer length.";
-            return false;
-        }
-        Buffer sources, photons, heads, visible, pixels, statistics, errors;
-        constexpr uint32_t CounterRows = std::max(MetalPpm::LightBatch, MetalPpm::PixelBatch);
-        if (!CreateVectorBuffer(sources, emission.Sources, "Arvo Metal PPM emitters", result.Error) ||
-            !CreateBuffer(photons, photonBytes, nullptr, "Arvo Metal PPM photons", result.Error) ||
-            !CreateBuffer(heads, size_t(buckets) * sizeof(uint32_t), nullptr, "Arvo Metal PPM grid",
-                          result.Error) ||
-            !CreateBuffer(visible, visibleBytes, nullptr, "Arvo Metal PPM visible points", result.Error) ||
-            !CreateBuffer(pixels, pixelBytes, nullptr, "Arvo Metal PPM persistent state", result.Error) ||
-            !CreateBuffer(statistics, size_t(CounterRows) * sizeof(GroupStatistics), nullptr,
-                          "Arvo Metal PPM statistics", result.Error) ||
-            !CreateBuffer(errors, sizeof(uint32_t), nullptr, "Arvo Metal PPM error", result.Error))
-            return false;
-        constexpr uint32_t CausticsEnabled = 1, IndirectEnabled = 2;
-        MetalPpm::Controls controls{};
-        controls.Center[0] = emission.Center.X;
-        controls.Center[1] = emission.Center.Y;
-        controls.Center[2] = emission.Center.Z;
-        controls.WorldRadius = emission.Radius;
-        controls.Sources = uint32_t(emission.Sources.size());
-        controls.PathsPerPass = options.PathsPerPass;
-        controls.SlotsPerPath = slotsPerPath;
-        controls.Buckets = buckets;
-        controls.Seed = options.Seed ^ constants.SamplingSeed;
-        controls.Classes =
-            (options.Caustics ? CausticsEnabled : 0) | (options.Indirect ? IndirectEnabled : 0);
-        controls.InitialRadiusScale = options.InitialRadiusScale;
-        controls.Alpha = options.Alpha;
-        const std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t first, uint32_t count) {
-            if (cancellation() || !ResetTraversalError(result.Error))
-                return false;
-            controls.First = first;
-            controls.Count = count;
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (!command || !encoder)
-                {
-                    result.Error = "Metal PPM command allocation failed.";
-                    return false;
-                }
-                [encoder setComputePipelineState:ProgressivePipelines[stage]];
-                [encoder setBuffer:Nodes.Handle offset:0 atIndex:0];
-                [encoder setBuffer:PrimitiveRefs.Handle offset:0 atIndex:1];
-                [encoder setBuffer:Triangles.Handle offset:0 atIndex:2];
-                [encoder setBuffer:Spheres.Handle offset:0 atIndex:3];
-                [encoder setBuffer:Materials.Handle offset:0 atIndex:4];
-                [encoder setBuffer:sources.Handle offset:0 atIndex:5];
-                [encoder setBytes:&constants length:sizeof(constants) atIndex:6];
-                [encoder setBuffer:Accumulation.Handle offset:0 atIndex:7];
-                [encoder setBuffer:SampleCounts.Handle offset:0 atIndex:8];
-                [encoder setBuffer:statistics.Handle offset:0 atIndex:9];
-                [encoder setBuffer:TextureDescriptors.Handle offset:0 atIndex:10];
-                [encoder setBuffer:TextureTexels.Handle offset:0 atIndex:11];
-                [encoder setBuffer:SampleTargets.Handle offset:0 atIndex:12];
-                BindInstanceBuffers(encoder);
-                [encoder setBuffer:photons.Handle offset:0 atIndex:MetalPpm::PhotonsBinding];
-                [encoder setBuffer:heads.Handle offset:0 atIndex:MetalPpm::HeadsBinding];
-                [encoder setBytes:&controls length:sizeof(controls) atIndex:MetalPpm::ControlsBinding];
-                [encoder setBuffer:errors.Handle offset:0 atIndex:MetalPpm::ErrorBinding];
-                [encoder setBuffer:visible.Handle offset:0 atIndex:MetalPpm::VisibleBinding];
-                [encoder setBuffer:pixels.Handle offset:0 atIndex:MetalPpm::PixelsBinding];
-                const uint32_t groups = (count + MetalPpm::ThreadsPerGroup - 1) / MetalPpm::ThreadsPerGroup;
-                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(MetalPpm::ThreadsPerGroup, 1, 1)];
-                [encoder endEncoding];
-                // Completed commands publish the hash links and wide state before
-                // buffer reuse. Cancellation also waits for outstanding GPU work.
-                if (!CommitAndWait(command, "Metal PPM dispatch", cancellation, result.Error) ||
-                    !CheckTraversalError(result.Error))
-                    return false;
-            }
-            const uint32_t* failure = static_cast<const uint32_t*>(errors.Handle.contents);
-            if (!failure || *failure)
-            {
-                result.Error = "Metal PPM kernel reported invalid configuration or numerical state.";
-                return false;
-            }
-            if (stage == MetalPpm::CameraStage || stage == MetalPpm::EmitStage ||
-                stage == MetalPpm::GatherStage)
-            {
-                const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
-                if (!counters)
-                {
-                    result.Error = "Metal PPM statistics readback is unavailable.";
-                    return false;
-                }
-                for (uint32_t row = 0; row < count; ++row)
-                {
-                    result.Statistics.PrimaryRays += counters[row].PrimaryRays.Value();
-                    result.Statistics.ShadowRays += counters[row].ShadowRays.Value();
-                    result.Statistics.ReflectionRays += counters[row].ReflectionRays.Value();
-                    result.Statistics.PrimitiveTests += counters[row].PrimitiveTests.Value();
-                }
-            }
-            return true;
-        };
-        const std::function<bool(uint32_t, uint32_t, uint32_t)> batch = [&](uint32_t stage, uint32_t total, uint32_t capacity) {
-            for (uint32_t first = 0; first < total; first += capacity)
-                if (!dispatch(stage, first, std::min(capacity, total - first)))
-                    return false;
-            return true;
-        };
-        if (!batch(MetalPpm::ClearStage, buckets, MetalPpm::LinearBatch) ||
-            !batch(MetalPpm::InitializeStage, pixelCount, MetalPpm::LinearBatch))
-            return false;
-        for (controls.Pass = 0; controls.Pass < constants.TotalSamples; ++controls.Pass)
-        {
-            if (!batch(MetalPpm::CameraStage, pixelCount, MetalPpm::PixelBatch))
-                return false;
-            for (uint32_t first = 0; first < options.PathsPerPass; first += capacity)
-            {
-                controls.LightBegin = first;
-                controls.LightCount = std::min(capacity, options.PathsPerPass - first);
-                if (!batch(MetalPpm::ClearStage, buckets, MetalPpm::LinearBatch) ||
-                    !dispatch(MetalPpm::EmitStage, 0, controls.LightCount) ||
-                    !batch(MetalPpm::IndexStage, controls.LightCount * slotsPerPath, MetalPpm::LinearBatch) ||
-                    !batch(MetalPpm::GatherStage, pixelCount, MetalPpm::PixelBatch))
-                    return false;
-            }
-            if (!batch(MetalPpm::UpdateStage, pixelCount, MetalPpm::LinearBatch))
-                return false;
-        }
-        return true;
-    }
+                                  const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
-    bool EnsurePhotonPipelines(std::string& error) const
-    {
-        if (PhotonPipelines[MetalPhoton::ClearStage])
-            return true;
-        @autoreleasepool
-        {
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            // WideMath uses rounded products and explicit FMA residuals.
-            options.fastMathEnabled = NO;
-            if (@available(macOS 11.0, *))
-                options.languageVersion = MTLLanguageVersion2_3;
-            else
-            {
-                ReleaseObject(options);
-                error = "Metal photon mapping requires macOS 11 or later for its MSL 2.3 arithmetic leaves.";
-                return false;
-            }
-            NSError* detail = nil;
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalPhotonSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (!library)
-            {
-                error = ErrorDescription(detail, "Metal photon compilation failed.");
-                return false;
-            }
-            NSString* entries[MetalPhoton::StageCount] = {@"ArvoPhotonClear", @"ArvoPhotonEmit",
-                                                          @"ArvoPhotonIndex", @"ArvoPhotonCamera"};
-            id<MTLComputePipelineState> compiled[MetalPhoton::StageCount] = {};
-            bool complete = true;
-            for (uint32_t stage = 0; stage < MetalPhoton::StageCount && complete; ++stage)
-            {
-                id<MTLFunction> entry = [library newFunctionWithName:entries[stage]];
-                if (entry)
-                    compiled[stage] = [Device newComputePipelineStateWithFunction:entry error:&detail];
-                ReleaseObject(entry);
-                if (!compiled[stage])
-                {
-                    error = ErrorDescription(detail, "Metal photon pipeline creation failed.");
-                    complete = false;
-                }
-                else if (compiled[stage].maxTotalThreadsPerThreadgroup < MetalPhoton::ThreadsPerGroup)
-                {
-                    error = "Metal photon pipeline does not support its threadgroup size.";
-                    complete = false;
-                }
-            }
-            ReleaseObject(library);
-            if (!complete)
-            {
-                for (id<MTLComputePipelineState> pipeline : compiled)
-                    ReleaseObject(pipeline);
-                return false;
-            }
-            for (uint32_t stage = 0; stage < MetalPhoton::StageCount; ++stage)
-                PhotonPipelines[stage] = compiled[stage];
-            return true;
-        }
-    }
+    bool EnsurePhotonPipelines(std::string& error) const;
     bool RenderPhotons(const Scene& scene, FrameConstants constants, const PhotonMappingOptions& options,
-                       const Detail::CancellationProbe& cancellation, RenderResult& result) const
-    {
-        if (!EnsurePhotonPipelines(result.Error))
-            return false;
-        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
-        for (const PackedEmitter& source : emission.Sources)
-            if (!(source.Flags & EmitterCastsShadows))
-            {
-                result.Error = "Metal photon mapping requires shadow casting on every emitter.";
-                return false;
-            }
-        uint32_t buckets = 1;
-        while (buckets < options.PhotonPaths)
-            buckets *= 2;
-        const uint32_t pixels = constants.Width * constants.Height,
-                       slotsPerPath = constants.MaxReflectionBounces + 1;
-        const uint32_t slotCount = options.PhotonPaths * slotsPerPath;
-        const size_t recordBytes = size_t(slotCount) * sizeof(MetalPhoton::Photon);
-        if (recordBytes > Device.maxBufferLength)
-        {
-            result.Error = "The requested Metal photon map exceeds this device's maximum buffer length.";
-            return false;
-        }
-        Buffer emitters, records, heads, statistics, failure;
-        if (!CreateVectorBuffer(emitters, emission.Sources, "Arvo Metal photon emitters", result.Error) ||
-            !CreateBuffer(records, recordBytes, nullptr, "Arvo Metal photons", result.Error) ||
-            !CreateBuffer(heads, size_t(buckets) * sizeof(uint32_t), nullptr, "Arvo Metal photon grid",
-                          result.Error) ||
-            !CreateBuffer(statistics, size_t(MetalPhoton::TransportBatch) * sizeof(GroupStatistics), nullptr,
-                          "Arvo Metal photon counters", result.Error) ||
-            !CreateBuffer(failure, sizeof(uint32_t), nullptr, "Arvo Metal photon status", result.Error))
-            return false;
-        constexpr uint32_t CausticsEnabled = 1, IndirectEnabled = 2;
-        MetalPhoton::Controls controls{{emission.Center.X, emission.Center.Y, emission.Center.Z},
-                                       emission.Radius,
-                                       uint32_t(emission.Sources.size()),
-                                       options.PhotonPaths,
-                                       slotsPerPath,
-                                       buckets,
-                                       options.Seed ^ constants.SamplingSeed,
-                                       (options.Caustics ? CausticsEnabled : 0) |
-                                           (options.Indirect ? IndirectEnabled : 0),
-                                       0,
-                                       0,
-                                       options.RadiusScale,
-                                       0,
-                                       {}};
-        std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t threads, uint32_t counterRows = 0) {
-            if (cancellation() || !ResetTraversalError(result.Error))
-                return false;
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (!command || !encoder)
-                {
-                    result.Error = "Metal photon command allocation failed.";
-                    return false;
-                }
-                [encoder setComputePipelineState:PhotonPipelines[stage]];
-                [encoder setBuffer:Nodes.Handle offset:0 atIndex:0];
-                [encoder setBuffer:PrimitiveRefs.Handle offset:0 atIndex:1];
-                [encoder setBuffer:Triangles.Handle offset:0 atIndex:2];
-                [encoder setBuffer:Spheres.Handle offset:0 atIndex:3];
-                [encoder setBuffer:Materials.Handle offset:0 atIndex:4];
-                [encoder setBuffer:emitters.Handle offset:0 atIndex:5];
-                [encoder setBytes:&constants length:sizeof(constants) atIndex:6];
-                [encoder setBuffer:Accumulation.Handle offset:0 atIndex:7];
-                [encoder setBuffer:SampleCounts.Handle offset:0 atIndex:8];
-                [encoder setBuffer:statistics.Handle offset:0 atIndex:9];
-                [encoder setBuffer:TextureDescriptors.Handle offset:0 atIndex:10];
-                [encoder setBuffer:TextureTexels.Handle offset:0 atIndex:11];
-                [encoder setBuffer:SampleTargets.Handle offset:0 atIndex:12];
-                BindInstanceBuffers(encoder);
-                [encoder setBuffer:records.Handle offset:0 atIndex:MetalPhoton::RecordsBinding];
-                [encoder setBuffer:heads.Handle offset:0 atIndex:MetalPhoton::HeadsBinding];
-                [encoder setBytes:&controls length:sizeof(controls) atIndex:MetalPhoton::ControlsBinding];
-                [encoder setBuffer:failure.Handle offset:0 atIndex:MetalPhoton::ErrorBinding];
-                uint32_t groups = (threads + MetalPhoton::ThreadsPerGroup - 1) / MetalPhoton::ThreadsPerGroup;
-                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(MetalPhoton::ThreadsPerGroup, 1, 1)];
-                [encoder endEncoding];
-                // Complete each bounded pass before reading shared status, reusing
-                // controls, querying the immutable map or releasing local buffers.
-                if (!CommitAndWait(command, "Metal photon dispatch", cancellation, result.Error) ||
-                    !CheckTraversalError(result.Error))
-                    return false;
-            }
-            const uint32_t* status = static_cast<const uint32_t*>(failure.Handle.contents);
-            const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
-            if (!status || (counterRows && !counters))
-            {
-                result.Error = "Metal photon readback is unavailable.";
-                return false;
-            }
-            if (*status)
-            {
-                result.Error = "Metal photon kernel reported invalid configuration or numerical state.";
-                return false;
-            }
-            for (uint32_t row = 0; row < counterRows; ++row)
-            {
-                result.Statistics.PrimaryRays += counters[row].PrimaryRays.Value();
-                result.Statistics.ShadowRays += counters[row].ShadowRays.Value();
-                result.Statistics.ReflectionRays += counters[row].ReflectionRays.Value();
-                result.Statistics.PrimitiveTests += counters[row].PrimitiveTests.Value();
-            }
-            return true;
-        };
-        if (!dispatch(MetalPhoton::ClearStage, buckets, 0))
-            return false;
-        for (uint32_t first = 0; first < options.PhotonPaths; first += MetalPhoton::TransportBatch)
-        {
-            controls.First = first;
-            controls.Count = std::min(MetalPhoton::TransportBatch, options.PhotonPaths - first);
-            if (!dispatch(MetalPhoton::EmitStage, controls.Count, controls.Count))
-                return false;
-        }
-        for (uint32_t first = 0; first < slotCount; first += MetalPhoton::IndexBatch)
-        {
-            controls.First = first;
-            controls.Count = std::min(MetalPhoton::IndexBatch, slotCount - first);
-            if (!dispatch(MetalPhoton::IndexStage, controls.Count, 0))
-                return false;
-        }
-        // Camera tiles share the full-scene emission seed/budget and disk radius.
-        for (controls.Sample = 0; controls.Sample < constants.TotalSamples; ++controls.Sample)
-            for (uint32_t first = 0; first < pixels; first += MetalPhoton::TransportBatch)
-            {
-                controls.First = first;
-                controls.Count = std::min(MetalPhoton::TransportBatch, pixels - first);
-                if (!dispatch(MetalPhoton::CameraStage, controls.Count, controls.Count))
-                    return false;
-            }
-        return true;
-    }
+                       const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
-    bool EnsureVcmPipelines(std::string& error) const
-    {
-        if (VcmPipelines[0] != nil)
-            return true;
-        if (@available(macOS 11.0, *))
-        {
-            NSError* detail = nil;
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            options.languageVersion = MTLLanguageVersion2_3;
-            options.fastMathEnabled = NO;
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalVcmSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (library == nil)
-            {
-                error = ErrorDescription(detail, "Metal VCM compilation failed.");
-                return false;
-            }
-            id<MTLComputePipelineState> compiled[MetalVcm::StageCount] = {};
-            bool valid = true;
-            for (uint32_t stage = 0; stage < MetalVcm::StageCount && valid; ++stage)
-            {
-                id<MTLFunction> function = [library
-                    newFunctionWithName:[NSString stringWithUTF8String:MetalVcm::EntryPoints[stage]]];
-                if (function != nil)
-                    compiled[stage] = [Device newComputePipelineStateWithFunction:function error:&detail];
-                ReleaseObject(function);
-                if (compiled[stage] == nil ||
-                    compiled[stage].maxTotalThreadsPerThreadgroup < MetalVcm::ThreadsPerGroup)
-                {
-                    valid = false;
-                    error = std::string(MetalVcm::EntryPoints[stage]) + ": " +
-                            ErrorDescription(detail, "Metal VCM pipeline cannot support its threadgroup.");
-                }
-            }
-            ReleaseObject(library);
-            for (uint32_t stage = 0; stage < MetalVcm::StageCount; ++stage)
-                if (valid)
-                    VcmPipelines[stage] = compiled[stage];
-                else
-                    ReleaseObject(compiled[stage]);
-            return valid;
-        }
-        error = "Metal VCM requires macOS 11 or later for MSL 2.3 arithmetic.";
-        return false;
-    }
+    bool EnsureVcmPipelines(std::string& error) const;
 
     bool RenderVcm(const Scene& scene, const FrameConstants& camera, const RenderSettings& settings,
-                   const Detail::CancellationProbe& cancellation, RenderResult& result) const
-    {
-        using namespace MetalVcm;
-        if (cancellation())
-            return false;
-        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
-        if (emission.Sources.size() > std::numeric_limits<uint32_t>::max() ||
-            emission.Sources.size() > Device.maxBufferLength / sizeof(PackedEmitter))
-        {
-            result.Error = "Metal VCM source storage exceeds the device limit.";
-            return false;
-        }
-        for (const PackedEmitter& source : emission.Sources)
-            if (!(source.Flags & EmitterCastsShadows))
-            {
-                result.Error = "Metal VCM requires shadow casting on every emitter.";
-                return false;
-            }
-        FrameRequest request;
-        SceneControls& c = request.Scene;
-        void (*copyVector)(float (&)[3], Vec3) = [](float(&out)[3], Vec3 value) {
-            out[0] = value.X;
-            out[1] = value.Y;
-            out[2] = value.Z;
-        };
-        copyVector(c.CameraPosition, camera.CameraPosition);
-        copyVector(c.CameraForward, camera.CameraForward);
-        copyVector(c.CameraRight, camera.CameraRight);
-        copyVector(c.CameraUp, camera.CameraUp);
-        copyVector(c.EmissionCenter, ToVec3(emission.Center));
-        c.FullWidth = camera.FullWidth;
-        c.FullHeight = camera.FullHeight;
-        c.TotalSamples = camera.TotalSamples;
-        c.MaxReflections = camera.MaxReflectionBounces;
-        c.HalfWidth = camera.HalfWidth;
-        c.HalfHeight = camera.HalfHeight;
-        c.LensRadius = camera.LensRadius;
-        c.FocusDistance = camera.FocusDistance;
-        c.MaterialCount = MaterialCount;
-        c.NodeCount = NodeCount;
-        c.TriangleCount = TriangleCount;
-        c.Acceleration = camera.Acceleration;
-        c.InstanceNodeCount = InstanceNodeCount;
-        c.TextureCount = TextureCount;
-        c.TexelCount = TextureTexelCount;
-        c.TransportFlags = camera.TransportFlags;
-        c.EmissionRadius = emission.Radius;
-        c.SourceCount = uint32_t(emission.Sources.size());
-        c.Sequence = camera.SamplingSequence;
-        c.SamplingSeed = camera.SamplingSeed;
-        request.TileX = camera.TileX;
-        request.TileY = camera.TileY;
-        request.Width = camera.Width;
-        request.Height = camera.Height;
-        request.Options = settings.Vcm;
-        request.Mis = settings.Transport.Mis;
-        request.NextEventEstimation = settings.Transport.NextEventEstimation;
-        request.MaximumBufferBytes = Device.maxBufferLength;
-        FramePlan plan;
-        if (!PrepareFrame(request, plan, result.Error) || !EnsureVcmPipelines(result.Error) || cancellation())
-            return false;
-        std::array<Buffer, StorageCount> storage;
-        Buffer sources;
-        if (!CreateVectorBuffer(sources, emission.Sources, "Arvo Metal VCM sources", result.Error))
-            return false;
-        const char* labels[StorageCount] = {
-            "Arvo Metal VCM vertices", "Arvo Metal VCM paths",       "Arvo Metal VCM statistics",
-            "Arvo Metal VCM index",    "Arvo Metal VCM pixel state", "Arvo Metal VCM splats",
-            "Arvo Metal VCM film",     "Arvo Metal VCM pending",     "Arvo Metal VCM errors"};
-        for (uint32_t i = 0; i < StorageCount; ++i)
-        {
-            if (cancellation() || !CreateBuffer(storage[i], plan.Bytes[i], nullptr, labels[i], result.Error))
-                return false;
-            if (!storage[i].Handle.contents)
-            {
-                result.Error = "Metal VCM storage is not CPU-visible.";
-                return false;
-            }
-        }
-        struct BufferAccessor
-        {
-            std::array<Buffer, StorageCount>& Buffers;
-
-            id<MTLBuffer> operator()(Storage slot) const
-            {
-                return Buffers[uint32_t(slot)].Handle;
-            }
-        };
-        const BufferAccessor buffer{storage};
-        uint32_t* failure = static_cast<uint32_t*>(buffer(Storage::Errors).contents);
-        uint32_t* pending = static_cast<uint32_t*>(buffer(Storage::Pending).contents);
-        *failure = *pending = 0;
-        FrameCallbacks callbacks;
-        callbacks.Cancelled = cancellation;
-        callbacks.Execute = [&](const MetalVcm::Dispatch& dispatch, uint32_t& continuation,
-                                std::string& error) {
-            @autoreleasepool
-            {
-                *pending = 0;
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                // Default command buffers retain bound resources through completion,
-                // including a terminal timeout. Never use unretained references here.
-                // https://developer.apple.com/documentation/metal/mtlcommandbuffer/retainedreferences
-                if (command == nil || !command.retainedReferences)
-                {
-                    error = "Metal VCM requires a retaining command buffer.";
-                    return false;
-                }
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (encoder == nil)
-                {
-                    error = "Metal VCM command encoder allocation failed.";
-                    return false;
-                }
-                [encoder setComputePipelineState:VcmPipelines[uint32_t(dispatch.Kernel)]];
-                [encoder setBuffer:Nodes.Handle offset:0 atIndex:NodesBinding];
-                [encoder setBuffer:PrimitiveRefs.Handle offset:0 atIndex:ReferencesBinding];
-                [encoder setBuffer:Triangles.Handle offset:0 atIndex:TrianglesBinding];
-                [encoder setBuffer:Spheres.Handle offset:0 atIndex:SpheresBinding];
-                [encoder setBuffer:Materials.Handle offset:0 atIndex:MaterialsBinding];
-                [encoder setBuffer:sources.Handle offset:0 atIndex:SourcesBinding];
-                [encoder setBytes:&plan.Scene length:sizeof(plan.Scene) atIndex:SceneBinding];
-                [encoder setBuffer:TextureDescriptors.Handle offset:0 atIndex:TexturesBinding];
-                [encoder setBuffer:TextureTexels.Handle offset:0 atIndex:TexelsBinding];
-                [encoder setBuffer:InstanceRecords.Handle offset:0 atIndex:InstancesBinding];
-                [encoder setBuffer:InstanceNodes.Handle offset:0 atIndex:MetalVcm::InstanceNodesBinding];
-                [encoder setBuffer:buffer(Storage::Errors) offset:0 atIndex:ErrorsBinding];
-                if (dispatch.Kernel == Stage::LightWalks || dispatch.Kernel == Stage::CameraWalks)
-                    [encoder setBytes:&dispatch.Walks length:sizeof(dispatch.Walks) atIndex:ControlsBinding];
-                else
-                    [encoder setBytes:&dispatch.Coupling
-                               length:sizeof(dispatch.Coupling)
-                              atIndex:ControlsBinding];
-                [encoder setBuffer:buffer(Storage::Vertices) offset:0 atIndex:VerticesBinding];
-                [encoder setBuffer:buffer(Storage::Paths) offset:0 atIndex:PathsBinding];
-                [encoder setBuffer:buffer(Storage::Statistics) offset:0 atIndex:StatisticsBinding];
-                [encoder setBytes:&dispatch.Frame length:sizeof(dispatch.Frame) atIndex:FrameBinding];
-                [encoder setBuffer:buffer(Storage::Index) offset:0 atIndex:IndexBinding];
-                [encoder setBuffer:buffer(Storage::Pixels) offset:0 atIndex:PixelsBinding];
-                [encoder setBuffer:buffer(Storage::Splats) offset:0 atIndex:SplatsBinding];
-                [encoder setBuffer:buffer(Storage::Film) offset:0 atIndex:FilmBinding];
-                [encoder setBuffer:buffer(Storage::Pending) offset:0 atIndex:PendingBinding];
-                uint32_t groups =
-                    (dispatch.Lanes + MetalVcm::ThreadsPerGroup - 1) / MetalVcm::ThreadsPerGroup;
-                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(MetalVcm::ThreadsPerGroup, 1, 1)];
-                [encoder endEncoding];
-                if (!CommitAndWait(command, MetalVcm::EntryPoints[uint32_t(dispatch.Kernel)], cancellation,
-                                   error))
-                    return false;
-                if (*failure)
-                {
-                    error = "Metal VCM kernel error bits: " + std::to_string(*failure);
-                    return false;
-                }
-                continuation = *pending;
-                const WalkStatistics* counters =
-                    static_cast<const WalkStatistics*>(buffer(Storage::Statistics).contents);
-                uint64_t (*counter)(const uint32_t (&)[2]) = [](const uint32_t(&parts)[2]) {
-                    return uint64_t(parts[0]) | (uint64_t(parts[1]) << 32);
-                };
-                for (uint32_t lane = 0; lane < dispatch.StatisticsRows; ++lane)
-                {
-                    result.Statistics.PrimaryRays += counter(counters[lane].Camera);
-                    result.Statistics.ReflectionRays += counter(counters[lane].Transport);
-                    result.Statistics.PrimitiveTests += counter(counters[lane].Tests);
-                    result.Statistics.ShadowRays += counter(counters[lane].Shadow);
-                }
-                return true;
-            }
-        };
-        const MetalVcm::FilmPixel* film = static_cast<const MetalVcm::FilmPixel*>(buffer(Storage::Film).contents);
-        callbacks.Publish = [&](uint32_t completed, std::string& error) {
-            for (uint32_t pixel = 0; pixel < plan.Frame.PixelCapacity; ++pixel)
-            {
-                if (pixel % LinearBatch == 0 && cancellation())
-                    return false;
-                if (film[pixel].Samples != completed)
-                {
-                    error = "Metal VCM did not commit a complete pass.";
-                    return false;
-                }
-            }
-            return true;
-        };
-        if (!ExecuteFrame(plan, callbacks, result.Error))
-            return false;
-        result.Film = LinearFilm(settings.Width, settings.Height);
-        result.Output = Image(settings.Width, settings.Height);
-        std::vector<uint8_t>& rgba = result.Output.GetPixelsRGBA8();
-        constexpr size_t Channels = 4;
-        constexpr uint8_t Opaque = 255;
-        for (uint32_t pixel = 0; pixel < plan.Frame.PixelCapacity; ++pixel)
-        {
-            if (pixel % LinearBatch == 0 && cancellation())
-                return false;
-            Float3 mean(film[pixel].Mean[0], film[pixel].Mean[1], film[pixel].Mean[2]);
-            if (!IsFinite(mean) || !IsNonNegative(mean))
-            {
-                result.Error = "Metal VCM final film is not finite and nonnegative.";
-                return false;
-            }
-            result.Film.Pixels[pixel] = {mean, 0, film[pixel].Samples};
-            for (size_t channel = 0; channel < Channels - 1; ++channel)
-                rgba[size_t(pixel) * Channels + channel] =
-                    settings.GammaCorrection ? Maths::LinearToSRGB8(film[pixel].Mean[channel])
-                                             : Maths::LinearToUNorm8(film[pixel].Mean[channel]);
-            rgba[size_t(pixel) * Channels + Channels - 1] = Opaque;
-            ++result.Statistics.CompletedPixels;
-        }
-        return !cancellation();
-    }
+                   const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
     bool MicropolygonPassNative(MicropolygonData::Controls controls,
                                 const std::vector<MicropolygonData::Patch>& patches,
@@ -2907,755 +1934,41 @@ struct MetalRayTracingRHI::Impl
         return !cancelled();
     }
 
-    bool EnsureTemporalPipeline(std::string& error) const
-    {
-        if (TemporalDenoisePipeline != nil)
-            return true;
-        if (@available(macOS 11.0, *))
-        {
-            NSError* detail = nil;
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            options.languageVersion = MTLLanguageVersion2_3;
-            options.fastMathEnabled = NO;
-            id<MTLLibrary> library = [Device
-                newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalTemporalDenoiseSource]
-                             options:options
-                               error:&detail];
-            ReleaseObject(options);
-            if (library == nil)
-            {
-                error = ErrorDescription(detail, "Metal temporal compilation failed");
-                return false;
-            }
-            id<MTLFunction> function = [library newFunctionWithName:@"ArvoTemporalDenoise"];
-            id<MTLComputePipelineState> pipeline =
-                function == nil ? nil : [Device newComputePipelineStateWithFunction:function error:&detail];
-            ReleaseObject(function);
-            ReleaseObject(library);
-            constexpr uint32_t Threads = 64;
-            if (pipeline == nil || pipeline.maxTotalThreadsPerThreadgroup < Threads)
-            {
-                ReleaseObject(pipeline);
-                error = ErrorDescription(detail, "Metal temporal pipeline is unavailable");
-                return false;
-            }
-            TemporalDenoisePipeline = pipeline;
-            return true;
-        }
-        error = "Metal temporal reconstruction requires macOS 11 or later";
-        return false;
-    }
+    bool EnsureTemporalPipeline(std::string& error) const;
     bool ReconstructTemporalNative(TemporalData::Controls controls, const std::vector<TemporalPixel>& current,
                                    const std::vector<GeometryGuide>& guides,
                                    const std::vector<TemporalPixel>& previous,
                                    const std::vector<GeometryGuide>& oldGuides,
                                    const Detail::CancellationProbe& cancelled,
                                    std::vector<TemporalPixel>& result, Image& display,
-                                   std::string& error) const
-    {
-        if (!EnsureTemporalPipeline(error))
-            return false;
-        const TemporalPixel emptyColor{};
-        const GeometryGuide emptyGuide{};
-        constexpr uint32_t InputCount = 4, OutputCount = 3, ColorOutput = 0, DisplayOutput = 1,
-                           ErrorOutput = 2;
-        constexpr NSUInteger OutputBinding = InputCount, ControlsBinding = InputCount + OutputCount;
-        const size_t count = size_t(controls.Width) * controls.Height,
-                     colorBytes = count * sizeof(TemporalPixel), displayBytes = count * sizeof(uint32_t);
-        const void* sources[] = {current.data(), guides.data(),
-                                 previous.empty() ? &emptyColor : previous.data(),
-                                 oldGuides.empty() ? &emptyGuide : oldGuides.data()};
-        const size_t inputBytes[] = {
-            current.size() * sizeof(current[0]), guides.size() * sizeof(guides[0]),
-            previous.empty() ? sizeof(emptyColor) : previous.size() * sizeof(previous[0]),
-            oldGuides.empty() ? sizeof(emptyGuide) : oldGuides.size() * sizeof(oldGuides[0])};
-        const size_t outputBytes[] = {colorBytes, displayBytes, sizeof(uint32_t)};
-        for (size_t bytes : inputBytes)
-            if (bytes > Device.maxBufferLength)
-            {
-                error = "Metal temporal input exceeds buffer limit";
-                return false;
-            }
-        for (size_t bytes : outputBytes)
-            if (bytes > Device.maxBufferLength)
-            {
-                error = "Metal temporal output exceeds buffer limit";
-                return false;
-            }
-        Buffer inputs[InputCount], outputs[OutputCount];
-        for (uint32_t i = 0; i < InputCount; ++i)
-            if (!CreateBuffer(inputs[i], inputBytes[i], sources[i], "Arvo temporal input", error))
-                return false;
-        for (uint32_t i = 0; i < OutputCount; ++i)
-        {
-            if (!CreateBuffer(outputs[i], outputBytes[i], nullptr, "Arvo temporal output", error))
-                return false;
-            if (!outputs[i].Handle.contents)
-            {
-                error = "Metal temporal output is not CPU-visible";
-                return false;
-            }
-        }
-        std::memset(outputs[ErrorOutput].Handle.contents, 0, sizeof(uint32_t));
-        constexpr uint32_t Batch = 16384, Threads = 64;
-        for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
-        {
-            if (cancelled())
-                return false;
-            controls.Count = std::min(Batch, uint32_t(count) - controls.Begin);
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (command == nil || encoder == nil)
-                {
-                    error = "Metal temporal command allocation failed";
-                    return false;
-                }
-                [encoder setComputePipelineState:TemporalDenoisePipeline];
-                for (NSUInteger i = 0; i < InputCount; ++i)
-                    [encoder setBuffer:inputs[i].Handle offset:0 atIndex:i];
-                for (NSUInteger i = 0; i < OutputCount; ++i)
-                    [encoder setBuffer:outputs[i].Handle offset:0 atIndex:OutputBinding + i];
-                [encoder setBytes:&controls length:sizeof(controls) atIndex:ControlsBinding];
-                [encoder dispatchThreadgroups:MTLSizeMake((controls.Count + Threads - 1) / Threads, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(Threads, 1, 1)];
-                [encoder endEncoding];
-                if (!CommitAndWait(command, "Metal temporal reconstruction", cancelled, error))
-                    return false;
-            }
-            uint32_t failure = 0;
-            std::memcpy(&failure, outputs[ErrorOutput].Handle.contents, sizeof(failure));
-            if (failure)
-            {
-                error = "Metal temporal reconstruction reported invalid configuration or radiance";
-                return false;
-            }
-        }
-        std::vector<TemporalPixel> filtered(count);
-        Image encoded(controls.Width, controls.Height);
-        std::memcpy(filtered.data(), outputs[ColorOutput].Handle.contents, colorBytes);
-        std::memcpy(encoded.GetPixelsRGBA8().data(), outputs[DisplayOutput].Handle.contents, displayBytes);
-        if (cancelled())
-            return false;
-        result = std::move(filtered);
-        display = std::move(encoded);
-        return true;
-    }
+                                   std::string& error) const;
 
-    bool EnsureGeometryGuidePipelines(std::string& error) const
-    {
-        if (GeometryGuidePipelines[0] != nil && GeometryGuidePipelines[1] != nil)
-            return true;
-        if (@available(macOS 11.0, *))
-        {
-            NSError* detail = nil;
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            options.languageVersion = MTLLanguageVersion2_3;
-            options.fastMathEnabled = NO;
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalGeometryGuidesSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (library == nil)
-            {
-                error = ErrorDescription(detail, "Metal geometry guide compilation failed");
-                return false;
-            }
-            const std::array<NSString*, 2> names{@"ArvoGenerateGeometryGuideRays",
-                                                 @"ArvoResolveGeometryGuideHits"};
-            id<MTLComputePipelineState> compiled[2]{};
-            constexpr uint32_t Threads = 64;
-            bool success = true;
-            for (size_t stage = 0; stage < names.size(); ++stage)
-            {
-                id<MTLFunction> function = [library newFunctionWithName:names[stage]];
-                if (function != nil)
-                    compiled[stage] = [Device newComputePipelineStateWithFunction:function error:&detail];
-                ReleaseObject(function);
-                if (compiled[stage] == nil || compiled[stage].maxTotalThreadsPerThreadgroup < Threads)
-                {
-                    success = false;
-                    break;
-                }
-            }
-            ReleaseObject(library);
-            if (!success)
-            {
-                for (id<MTLComputePipelineState> pipeline : compiled)
-                    ReleaseObject(pipeline);
-                error = ErrorDescription(detail, "Metal geometry guide pipeline creation failed");
-                return false;
-            }
-            for (size_t stage = 0; stage < names.size(); ++stage)
-                GeometryGuidePipelines[stage] = compiled[stage];
-            return true;
-        }
-        error = "Metal geometry guides require macOS 11 or later";
-        return false;
-    }
+    bool EnsureGeometryGuidePipelines(std::string& error) const;
 
-    template <class Output>
+    template <class GuideOutput>
     bool GeometryGuideStage(GeometryGuideData::Controls controls,
                             const std::vector<GeometryGuideData::EncodedRay>& rays,
                             const std::vector<RayQueryHit>& hits, const Detail::CancellationProbe& cancelled,
-                            std::vector<Output>& result, std::string& error) const
-    {
-        constexpr bool Generate = std::is_same<Output, GeometryGuideData::EncodedRay>::value;
-        if (!EnsureGeometryGuidePipelines(error))
-            return false;
-        const size_t count = size_t(controls.Width) * controls.Height, bytes = count * sizeof(Output);
-        if (bytes > Device.maxBufferLength || rays.size() * sizeof(rays[0]) > Device.maxBufferLength ||
-            hits.size() * sizeof(hits[0]) > Device.maxBufferLength)
-        {
-            error = "Metal geometry guides exceed the device buffer limit";
-            return false;
-        }
-        Buffer rayInput, hitInput, output, errors;
-        if constexpr (!Generate)
-        {
-            if (rays.size() != count || hits.size() != count)
-            {
-                error = "Metal geometry guide input extent mismatch";
-                return false;
-            }
-            if (!CreateVectorBuffer(rayInput, rays, "Arvo geometry guide rays", error) ||
-                !CreateVectorBuffer(hitInput, hits, "Arvo geometry guide hits", error))
-                return false;
-        }
-        if (!CreateBuffer(output, bytes, nullptr, "Arvo geometry guide output", error) ||
-            !CreateBuffer(errors, sizeof(uint32_t), nullptr, "Arvo geometry guide errors", error))
-            return false;
-        if (!errors.Handle.contents || !output.Handle.contents)
-        {
-            error = "Metal geometry guide buffers are not CPU-visible";
-            return false;
-        }
-        std::memset(errors.Handle.contents, 0, sizeof(uint32_t));
-        constexpr uint32_t Batch = 16384, Threads = 64;
-        for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
-        {
-            if (cancelled())
-                return false;
-            controls.Count = std::min(Batch, uint32_t(count) - controls.Begin);
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (command == nil || encoder == nil)
-                {
-                    error = "Metal geometry guide command allocation failed";
-                    return false;
-                }
-                [encoder setComputePipelineState:GeometryGuidePipelines[Generate ? 0 : 1]];
-                if constexpr (Generate)
-                {
-                    [encoder setBuffer:output.Handle offset:0 atIndex:0];
-                    [encoder setBuffer:errors.Handle offset:0 atIndex:1];
-                    [encoder setBytes:&controls length:sizeof(controls) atIndex:2];
-                }
-                else
-                {
-                    [encoder setBuffer:rayInput.Handle offset:0 atIndex:0];
-                    [encoder setBuffer:hitInput.Handle offset:0 atIndex:1];
-                    [encoder setBuffer:output.Handle offset:0 atIndex:2];
-                    [encoder setBuffer:errors.Handle offset:0 atIndex:3];
-                    [encoder setBytes:&controls length:sizeof(controls) atIndex:4];
-                }
-                [encoder dispatchThreadgroups:MTLSizeMake((controls.Count + Threads - 1) / Threads, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(Threads, 1, 1)];
-                [encoder endEncoding];
-                if (!CommitAndWait(command, "Metal geometry guides", cancelled, error))
-                    return false;
-            }
-            uint32_t failure = 0;
-            std::memcpy(&failure, errors.Handle.contents, sizeof(failure));
-            if (failure)
-            {
-                error = "Metal geometry guide generation or resolve failed";
-                return false;
-            }
-        }
-        if (cancelled())
-            return false;
-        std::vector<Output> decoded(count);
-        std::memcpy(decoded.data(), output.Handle.contents, bytes);
-        result = std::move(decoded);
-        return true;
-    }
+                            std::vector<GuideOutput>& result, std::string& error) const;
 
-    bool EnsureSpatialDenoisePipeline(std::string& error) const
-    {
-        if (SpatialDenoisePipeline != nil)
-            return true;
-        if (@available(macOS 11.0, *))
-        {
-            NSError* detail = nil;
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            options.languageVersion = MTLLanguageVersion2_3;
-            options.fastMathEnabled = NO;
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalSpatialDenoiseSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (library == nil)
-            {
-                error = ErrorDescription(detail, "Metal spatial denoising compilation failed.");
-                return false;
-            }
-            id<MTLFunction> function = [library newFunctionWithName:@"ArvoSpatialDenoise"];
-            id<MTLComputePipelineState> pipeline =
-                function == nil ? nil : [Device newComputePipelineStateWithFunction:function error:&detail];
-            ReleaseObject(function);
-            ReleaseObject(library);
-            constexpr uint32_t Threads = 64;
-            if (pipeline == nil || pipeline.maxTotalThreadsPerThreadgroup < Threads)
-            {
-                error = ErrorDescription(detail, "Metal spatial denoising pipeline is unavailable.");
-                ReleaseObject(pipeline);
-                return false;
-            }
-            SpatialDenoisePipeline = pipeline;
-            return true;
-        }
-        error = "Metal spatial denoising requires macOS 11 or later.";
-        return false;
-    }
+    bool EnsureSpatialDenoisePipeline(std::string& error) const;
 
     bool AllocateDenoisedNative(const std::vector<AdaptiveReconstructionData::Pixel>& input,
         AdaptiveReconstructionData::Controls controls, const Detail::CancellationProbe& cancellation,
-        std::vector<uint32_t>& result, std::string& error) const
-    {
-        constexpr uint32_t Threads = 64, Batch = 16384;
-        if (AdaptiveDenoisePipeline == nil)
-        {
-            if (@available(macOS 11.0, *))
-            {
-                NSError* detail = nil;
-                MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-                options.languageVersion = MTLLanguageVersion2_3;
-                options.fastMathEnabled = NO;
-                id<MTLLibrary> library = [Device newLibraryWithSource:
-                    [NSString stringWithUTF8String:Detail::MetalAdaptiveDenoiseSource] options:options error:&detail];
-                ReleaseObject(options);
-                if (library == nil)
-                {
-                    error = ErrorDescription(detail, "Metal adaptive allocation compilation failed.");
-                    return false;
-                }
-                id<MTLFunction> function = [library newFunctionWithName:@"ArvoAdaptiveDenoise"];
-                id<MTLComputePipelineState> pipeline = function == nil ? nil :
-                    [Device newComputePipelineStateWithFunction:function error:&detail];
-                ReleaseObject(function); ReleaseObject(library);
-                if (pipeline == nil || pipeline.maxTotalThreadsPerThreadgroup < Threads)
-                {
-                    error = ErrorDescription(detail, "Metal adaptive allocation pipeline is unavailable.");
-                    ReleaseObject(pipeline); return false;
-                }
-                AdaptiveDenoisePipeline = pipeline;
-            }
-            else
-            {
-                error = "Metal adaptive allocation requires macOS 11 or later.";
-                return false;
-            }
-        }
-        const size_t inputBytes = input.size() * sizeof(input.front()), bytes = input.size() * sizeof(uint32_t);
-        if (std::max(inputBytes, bytes) > Device.maxBufferLength)
-        {
-            error = "Metal adaptive allocation exceeds the device buffer limit.";
-            return false;
-        }
-        Buffer raw, counts;
-        if (!CreateVectorBuffer(raw, input, "Arvo Metal allocation pilots", error) ||
-            !CreateBuffer(counts, bytes, nullptr, "Arvo Metal production budgets", error))
-            return false;
-        const uint32_t pixels = uint32_t(input.size());
-        for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
-        {
-            if (cancellation())
-                return false;
-            controls.Count = std::min(Batch, pixels - controls.Begin);
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (command == nil || encoder == nil)
-                {
-                    error = "Metal allocation command creation failed.";
-                    return false;
-                }
-                [encoder setComputePipelineState:AdaptiveDenoisePipeline];
-                [encoder setBuffer:raw.Handle offset:0 atIndex:0];
-                [encoder setBuffer:counts.Handle offset:0 atIndex:1];
-                [encoder setBytes:&controls length:sizeof(controls) atIndex:2];
-                [encoder dispatchThreadgroups:MTLSizeMake((controls.Count + Threads - 1) / Threads, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(Threads, 1, 1)];
-                [encoder endEncoding];
-                if (!CommitAndWait(command, "Metal adaptive allocation", cancellation, error))
-                    return false;
-            }
-        }
-        if (cancellation())
-            return false;
-        const uint32_t* data = static_cast<const uint32_t*>(counts.Handle.contents);
-        if (!data)
-        {
-            error = "Metal production budgets are not CPU-visible.";
-            return false;
-        }
-        result.assign(data, data + pixels);
-        return true;
-    }
+        std::vector<uint32_t>& result, std::string& error) const;
 
     GeometryGuideResult CaptureGuidesNative(const Scene &scene, const Camera &camera,
                                             const RenderSettings &settings,
-                                            const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const
-    {
-        return Detail::CaptureGeometryGuides(
-            scene, camera, settings, spatialAlbedo, stopped,
-            [&](const GeometryGuideData::Controls& controls, std::vector<GeometryGuideData::EncodedRay>& rays,
-                std::string& error)
-            { return GeometryGuideStage(controls, {}, {}, stopped, rays, error); },
-            [&](const std::vector<Ray>& rays)
-            { return QueryNative(scene, rays, {settings.Acceleration, settings.BvhPolicy}, stopped); },
-            [&](const GeometryGuideData::Controls& controls,
-                const std::vector<GeometryGuideData::EncodedRay>& rays,
-                const std::vector<RayQueryHit>& hits, std::vector<GeometryGuide>& guides, std::string& error)
-            { return GeometryGuideStage(controls, rays, hits, stopped, guides, error); });
-    }
+                                            const Detail::CancellationProbe &stopped, bool spatialAlbedo = false) const;
 
     bool ReconstructNative(const LinearFilm &film, const RenderSettings &settings,
                            const GeometryGuideImage *guides, const Detail::CancellationProbe &cancellation,
-                           ReconstructedImage &result, std::string &error) const
-    {
-        namespace Data = ReconstructionData;
-        if (!ValidateReconstructionInput(film, settings.Reconstruction, error) ||
-            !ValidateReconstructionGuides(film, settings.Reconstruction, guides, error) ||
-            !EnsureSpatialDenoisePipeline(error))
-            return false;
-        const size_t inputBytes = film.Pixels.size() * sizeof(Data::Pixel);
-        const size_t colorBytes = film.Pixels.size() * sizeof(Vec4);
-        const size_t displayBytes = film.Pixels.size() * sizeof(uint32_t);
-        if (std::max({inputBytes, colorBytes, displayBytes}) > Device.maxBufferLength)
-        {
-            error = "Metal reconstruction film exceeds the device's maximum buffer length.";
-            return false;
-        }
-        std::vector<Data::Pixel> input;
-        input.reserve(film.Pixels.size());
-        for (const FilmPixel& pixel : film.Pixels)
-        {
-            if (cancellation())
-                return false;
-            input.push_back({pixel.MeanRadiance.X, pixel.MeanRadiance.Y, pixel.MeanRadiance.Z,
-                             pixel.LuminanceM2, pixel.SampleCount});
-            if (guides)
-                Data::PackGuide(input.back(), *guides, input.size() - 1);
-        }
-        Buffer raw, previous, next, display, failures;
-        if (!CreateVectorBuffer(raw, input, "Arvo Metal reconstruction raw film", error) ||
-            !CreateBuffer(previous, colorBytes, nullptr, "Arvo Metal reconstruction previous", error) ||
-            !CreateBuffer(next, colorBytes, nullptr, "Arvo Metal reconstruction next", error) ||
-            !CreateBuffer(display, displayBytes, nullptr, "Arvo Metal reconstruction display", error) ||
-            !CreateBuffer(failures, sizeof(uint32_t), nullptr, "Arvo Metal reconstruction status", error))
-            return false;
-        if (!failures.Handle.contents)
-        {
-            error = "Metal reconstruction status is not CPU-visible.";
-            return false;
-        }
-        std::memset(failures.Handle.contents, 0, sizeof(uint32_t));
-        const ReconstructionOptions& options = settings.Reconstruction;
-        Data::Controls controls{film.Width,
-                                film.Height,
-                                0,
-                                0,
-                                0,
-                                ReconstructionUsesMoments(settings.Integrator) ? Data::MomentGuidance : 0,
-                                options.NoiseScale,
-                                options.RelativeColorScale,
-                                options.AbsoluteColorScale,
-                                settings.GammaCorrection ? 1u : 0u,
-                                options.NormalScale,
-                                options.RelativePlaneScale};
-        if (guides)
-            controls.Flags |= Data::GeometryGuidance;
-        constexpr uint32_t Threads = 64, Batch = 16384;
-        const uint32_t pixels = uint32_t(film.Pixels.size());
-        for (controls.Pass = 0; controls.Pass < options.Passes; ++controls.Pass)
-        {
-            for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
-            {
-                if (cancellation())
-                    return false;
-                controls.Count = std::min(Batch, pixels - controls.Begin);
-                @autoreleasepool
-                {
-                    id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                    if (command == nil || encoder == nil)
-                    {
-                        error = "Metal reconstruction command allocation failed.";
-                        return false;
-                    }
-                    [encoder setComputePipelineState:SpatialDenoisePipeline];
-                    [encoder setBuffer:raw.Handle offset:0 atIndex:0];
-                    [encoder setBuffer:previous.Handle offset:0 atIndex:1];
-                    [encoder setBuffer:next.Handle offset:0 atIndex:2];
-                    [encoder setBuffer:failures.Handle offset:0 atIndex:3];
-                    [encoder setBytes:&controls length:sizeof(controls) atIndex:4];
-                    [encoder setBuffer:display.Handle offset:0 atIndex:5];
-                    [encoder dispatchThreadgroups:MTLSizeMake((controls.Count + Threads - 1) / Threads, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(Threads, 1, 1)];
-                    [encoder endEncoding];
-                    if (!CommitAndWait(command, "Metal spatial denoising", cancellation, error))
-                        return false;
-                }
-                uint32_t failure = 0;
-                std::memcpy(&failure, failures.Handle.contents, sizeof(failure));
-                if (failure)
-                {
-                    error = "Metal spatial denoising reported invalid state.";
-                    return false;
-                }
-            }
-            std::swap(previous, next);
-        }
-        const Vec4* colors = static_cast<const Vec4*>(previous.Handle.contents);
-        const uint8_t* rgba = static_cast<const uint8_t*>(display.Handle.contents);
-        if (!colors || !rgba)
-        {
-            error = "Metal reconstructed image is not CPU-visible.";
-            return false;
-        }
-        ReconstructedImage output{film.Width, film.Height, {}, Image(film.Width, film.Height)};
-        output.Pixels.reserve(pixels);
-        for (uint32_t row = 0; row < film.Height; ++row)
-        {
-            if (cancellation())
-                return false;
-            const size_t first = size_t(row) * film.Width;
-            for (uint32_t column = 0; column < film.Width; ++column)
-            {
-                const Vec4 pixel = colors[first + column];
-                output.Pixels.push_back({pixel.X, pixel.Y, pixel.Z});
-            }
-            std::memcpy(output.Display.GetPixelsRGBA8().data() + first * sizeof(uint32_t),
-                        rgba + first * sizeof(uint32_t), size_t(film.Width) * sizeof(uint32_t));
-        }
-        result = std::move(output);
-        return true;
-    }
+                           ReconstructedImage &result, std::string &error) const;
 
-    bool EnsurePointGiPipelines(std::string& error) const
-    {
-        namespace G = MetalPointGi;
-        if (PointGiPipelines[G::Initialize] != nil)
-            return true;
-        if (@available(macOS 11.0, *))
-        {
-            NSError* detail = nil;
-            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
-            options.languageVersion = MTLLanguageVersion2_3;
-            options.fastMathEnabled = NO;
-            id<MTLLibrary> library =
-                [Device newLibraryWithSource:[NSString stringWithUTF8String:Detail::MetalPointGiSource]
-                                     options:options
-                                       error:&detail];
-            ReleaseObject(options);
-            if (library == nil)
-            {
-                error = ErrorDescription(detail, "Metal Point GI compilation failed.");
-                return false;
-            }
-            constexpr const char* Entries[G::StageCount] = {"ArvoPointGiInitialize", "ArvoPointGiBake",
-                                                            "ArvoPointGiCamera"};
-            id<MTLComputePipelineState> compiled[G::StageCount] = {};
-            bool valid = true;
-            for (uint32_t stage = 0; stage < G::StageCount && valid; ++stage)
-            {
-                id<MTLFunction> entry =
-                    [library newFunctionWithName:[NSString stringWithUTF8String:Entries[stage]]];
-                if (entry != nil)
-                    compiled[stage] = [Device newComputePipelineStateWithFunction:entry error:&detail];
-                ReleaseObject(entry);
-                if (compiled[stage] == nil || compiled[stage].maxTotalThreadsPerThreadgroup < G::Threads)
-                {
-                    error =
-                        std::string(Entries[stage]) + ": " +
-                        ErrorDescription(detail, "Metal Point GI pipeline cannot support its threadgroup.");
-                    valid = false;
-                }
-            }
-            ReleaseObject(library);
-            for (uint32_t stage = 0; stage < G::StageCount; ++stage)
-                if (valid)
-                    PointGiPipelines[stage] = compiled[stage];
-                else
-                    ReleaseObject(compiled[stage]);
-            return valid;
-        }
-        error = "Metal Point GI requires macOS 11 or later for MSL 2.3 arithmetic.";
-        return false;
-    }
+    bool EnsurePointGiPipelines(std::string& error) const;
 
     bool RenderPointGi(const Scene& scene, const FrameConstants& constants, const PointGiOptions& options,
-                       const Detail::CancellationProbe& cancellation, RenderResult& result) const
-    {
-        namespace G = MetalPointGi;
-        if (!ValidatePointGiOptions(options, result.Error))
-            return false;
-        const PreparedEmissionScene emission = MetalEmission::PrepareEmitters(scene);
-        constexpr size_t UniformSourceLimit = size_t(1) << 24;
-        if (emission.Sources.size() > UniformSourceLimit)
-        {
-            result.Error = "Metal Point GI emitter count exceeds the uniform sampler's exact range.";
-            return false;
-        }
-        for (const PackedEmitter& source : emission.Sources)
-            if (!(source.Flags & EmitterCastsShadows))
-            {
-                result.Error = "Metal Point GI requires shadow casting on every emitter.";
-                return false;
-            }
-        G::Geometry geometry;
-        if (constants.MaxReflectionBounces &&
-            !G::BuildGeometry(scene, options, cancellation, geometry, result.Error))
-            return false;
-        if (cancellation() || !EnsurePointGiPipelines(result.Error))
-            return false;
-        const size_t radianceBytes = geometry.Surfaces.size() * sizeof(G::Radiance);
-        const size_t maximumBytes = std::max(
-            {geometry.Surfaces.size() * sizeof(G::Surface), geometry.Nodes.size() * sizeof(G::Node),
-             geometry.Indices.size() * sizeof(uint32_t), emission.Sources.size() * sizeof(PackedEmitter),
-             radianceBytes, size_t(G::WorkBatch) * sizeof(GroupStatistics)});
-        if (maximumBytes > Device.maxBufferLength)
-        {
-            result.Error = "Metal Point GI cache exceeds the device's maximum buffer length.";
-            return false;
-        }
-        Buffer sources, surfaces, nodes, indices, previous, next, total, statistics, errors;
-        if (!CreateVectorBuffer(sources, emission.Sources, "Arvo Metal Point GI emitters", result.Error) ||
-            !CreateVectorBuffer(surfaces, geometry.Surfaces, "Arvo Metal Point GI surfaces", result.Error) ||
-            !CreateVectorBuffer(nodes, geometry.Nodes, "Arvo Metal Point GI hierarchy", result.Error) ||
-            !CreateVectorBuffer(indices, geometry.Indices, "Arvo Metal Point GI indices", result.Error) ||
-            !CreateBuffer(previous, radianceBytes, nullptr, "Arvo Metal Point GI previous order",
-                          result.Error) ||
-            !CreateBuffer(next, radianceBytes, nullptr, "Arvo Metal Point GI next order", result.Error) ||
-            !CreateBuffer(total, radianceBytes, nullptr, "Arvo Metal Point GI total", result.Error) ||
-            !CreateBuffer(statistics, size_t(G::WorkBatch) * sizeof(GroupStatistics), nullptr,
-                          "Arvo Metal Point GI statistics", result.Error) ||
-            !CreateBuffer(errors, sizeof(uint32_t), nullptr, "Arvo Metal Point GI status", result.Error))
-            return false;
-        G::Controls controls{uint32_t(geometry.Surfaces.size()),
-                             uint32_t(geometry.Nodes.size()),
-                             uint32_t(emission.Sources.size()),
-                             options.Seed ^ constants.SamplingSeed,
-                             options.DirectSamples,
-                             options.GatherSamples};
-        const std::function<bool(uint32_t, uint32_t, uint32_t)> dispatch = [&](uint32_t stage, uint32_t first, uint32_t count) {
-            if (cancellation() || !ResetTraversalError(result.Error))
-                return false;
-            controls.Begin = first;
-            controls.Count = count;
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> command = [CommandQueue commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-                if (command == nil || encoder == nil)
-                {
-                    result.Error = "Metal Point GI command allocation failed.";
-                    return false;
-                }
-                [encoder setComputePipelineState:PointGiPipelines[stage]];
-                [encoder setBuffer:Nodes.Handle offset:0 atIndex:0];
-                [encoder setBuffer:PrimitiveRefs.Handle offset:0 atIndex:1];
-                [encoder setBuffer:Triangles.Handle offset:0 atIndex:2];
-                [encoder setBuffer:Spheres.Handle offset:0 atIndex:3];
-                [encoder setBuffer:Materials.Handle offset:0 atIndex:4];
-                [encoder setBuffer:sources.Handle offset:0 atIndex:5];
-                [encoder setBytes:&constants length:sizeof(constants) atIndex:6];
-                [encoder setBuffer:Accumulation.Handle offset:0 atIndex:7];
-                [encoder setBuffer:SampleCounts.Handle offset:0 atIndex:8];
-                [encoder setBuffer:statistics.Handle offset:0 atIndex:9];
-                [encoder setBuffer:TextureDescriptors.Handle offset:0 atIndex:10];
-                [encoder setBuffer:TextureTexels.Handle offset:0 atIndex:11];
-                [encoder setBuffer:SampleTargets.Handle offset:0 atIndex:12];
-                BindInstanceBuffers(encoder);
-                [encoder setBuffer:surfaces.Handle offset:0 atIndex:G::SurfacesBinding];
-                [encoder setBuffer:nodes.Handle offset:0 atIndex:G::NodesBinding];
-                [encoder setBuffer:indices.Handle offset:0 atIndex:G::IndicesBinding];
-                [encoder setBuffer:previous.Handle offset:0 atIndex:G::PreviousBinding];
-                [encoder setBuffer:next.Handle offset:0 atIndex:G::NextBinding];
-                [encoder setBuffer:total.Handle offset:0 atIndex:G::TotalBinding];
-                [encoder setBytes:&controls length:sizeof(controls) atIndex:G::ControlsBinding];
-                [encoder setBuffer:errors.Handle offset:0 atIndex:G::ErrorsBinding];
-                const uint32_t groups = (count + G::Threads - 1) / G::Threads;
-                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(G::Threads, 1, 1)];
-                [encoder endEncoding];
-                // Each order becomes immutable before swapping buffers. The command
-                // retains its resources if the shared device-lost timeout fires.
-                if (!CommitAndWait(command, "Metal Point GI dispatch", cancellation, result.Error) ||
-                    !CheckTraversalError(result.Error))
-                    return false;
-            }
-            const uint32_t* failure = static_cast<const uint32_t*>(errors.Handle.contents);
-            if (!failure || *failure)
-            {
-                result.Error =
-                    "Metal Point GI kernel reported invalid configuration, cache or numerical state.";
-                return false;
-            }
-            if (stage != G::Initialize)
-            {
-                const GroupStatistics* counters = static_cast<const GroupStatistics*>(statistics.Handle.contents);
-                if (!counters)
-                {
-                    result.Error = "Metal Point GI statistics are not CPU-visible.";
-                    return false;
-                }
-                for (uint32_t row = 0; row < count; ++row)
-                {
-                    result.Statistics.PrimaryRays += counters[row].PrimaryRays.Value();
-                    result.Statistics.ShadowRays += counters[row].ShadowRays.Value();
-                    result.Statistics.ReflectionRays += counters[row].ReflectionRays.Value();
-                    result.Statistics.PrimitiveTests += counters[row].PrimitiveTests.Value();
-                }
-            }
-            return true;
-        };
-        const std::function<bool(uint32_t, uint32_t)> population = [&](uint32_t stage, uint32_t count) {
-            for (uint32_t first = 0; first < count; first += G::WorkBatch)
-                if (!dispatch(stage, first, std::min(G::WorkBatch, count - first)))
-                    return false;
-            return true;
-        };
-        const std::function<bool(uint32_t, uint32_t, uint32_t)> samples = [&](uint32_t stage, uint32_t count, uint32_t budget) {
-            for (controls.FirstSample = 0; controls.FirstSample < budget;
-                 controls.FirstSample += G::SampleBatch)
-            {
-                controls.Samples = std::min(G::SampleBatch, budget - controls.FirstSample);
-                if (!population(stage, count))
-                    return false;
-            }
-            return true;
-        };
-        const uint32_t pixels = constants.Width * constants.Height;
-        if (!population(G::Initialize, pixels))
-            return false;
-        for (controls.Order = 0; controls.Order < constants.MaxReflectionBounces; ++controls.Order)
-        {
-            if (!samples(G::Bake, controls.Surfaces,
-                         controls.Order == 0 ? controls.DirectSamples : controls.GatherSamples))
-                return false;
-            std::swap(previous, next);
-        }
-        return samples(G::Camera, pixels, constants.TotalSamples);
-    }
+                       const Detail::CancellationProbe& cancellation, RenderResult& result) const;
 
     [[nodiscard]] RenderResult RenderNative(
         const Scene& scene,
@@ -3741,6 +2054,7 @@ struct MetalRayTracingRHI::Impl
         constants.RouletteStartDepth = settings.Transport.RouletteStartDepth;
         constants.SamplingSequence = static_cast<uint32_t>(settings.Sampling);
         constants.SamplingSeed = settings.SamplingSeed;
+        constants.CameraInterior = Interior.Resolve(scene, camera, constants.CameraParents);
         constants.Acceleration = static_cast<std::uint32_t>(settings.Acceleration);
         constants.AdaptiveEnabled = settings.Adaptive.Enabled ? 1u : 0u;
         constants.AdaptivePilotSamples = settings.Adaptive.PilotSamples;
@@ -3781,6 +2095,7 @@ struct MetalRayTracingRHI::Impl
         constants.TextureTexelCount = TextureTexelCount;
 
         const std::chrono::steady_clock::time_point renderBegin = std::chrono::steady_clock::now();
+        result.Statistics.Traversal = NativeObjects.Handle ? TraversalBackend::Metal : TraversalBackend::Software;
         if (vcm)
         {
             bool success = RenderVcm(scene, constants, settings, cancellation, result);
@@ -4018,10 +2333,15 @@ struct MetalRayTracingRHI::Impl
     mutable std::uint32_t TextureTexelCount = 0u;
     mutable std::uint32_t FramePixelCapacity = 0u;
     mutable std::weak_ptr<const Scene> CachedOwner;
+    mutable CameraInteriorCache Interior;
     mutable AccelerationOptions CachedAcceleration = AccelerationType::Bvh;
     mutable Detail::PersistentRenderQueue MetalQueue;
 };
 
+
+#include "Dispatch/MetalLightPaths.inl"
+#include "Dispatch/MetalDensityEstimation.inl"
+#include "Dispatch/MetalReconstruction.inl"
 MetalRayTracingRHI::MetalRayTracingRHI()
     : m_Impl(std::make_unique<Impl>())
 {
@@ -4038,9 +2358,13 @@ BackendInfo MetalRayTracingRHI::GetBackendInfo() const
     info.IsNative = availability.Available;
     info.IsHardwareAccelerated = availability.Available;
     info.IsAvailable = availability.Available;
+    if (availability.Available && m_Impl->NativeTraversal)
+    {
+        info.HardwareTraversal = TraversalBackend::Metal;
+    }
     info.Description = availability.Available
         ? std::string("Native Metal compute ray tracing backend on ")
-            + availability.DeviceName
+            + availability.DeviceName + (m_Impl->NativeTraversal ? ", Metal RT" : ", software BVH")
         : std::string("Unavailable")
             + (availability.Terminal ? " (terminal)" : "")
             + ": "

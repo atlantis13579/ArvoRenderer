@@ -24,6 +24,7 @@ struct Response
 {
     int Status = 0;
     Bytes Body;
+    std::map<std::string, std::string> Headers;
 };
 using CancellationProbe = std::function<bool()>;
 using HeaderHandler = std::function<void(const Message&, std::size_t, int& bodyTimeoutSeconds)>;
@@ -39,7 +40,8 @@ Message Read(Socket socket, std::size_t maximumBody = 16 * 1024 * 1024,
 Message ReadRequest(Socket socket, std::size_t maximumBody, const HeaderHandler&,
                     const CancellationProbe& cancelled = {}, int timeoutSeconds = 600);
 void Reply(Socket socket, int status, const Bytes& body, const std::string& type = "text/plain",
-           const CancellationProbe& cancelled = {});
+           const CancellationProbe& cancelled = {},
+           const std::map<std::string, std::string>& metadata = {});
 void Reply(Socket socket, int status, const std::string& body);
 Response Request(const std::string& endpoint, const std::string& method,
                  const std::string& path, const std::string& body,

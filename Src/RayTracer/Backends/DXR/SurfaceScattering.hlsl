@@ -11,6 +11,7 @@ struct SurfaceBsdf
     float3 Normal, GeometricNormal, Tangent, Bitangent, View, Reflectance;
     float IncidentIndex, TransmittedIndex, ViewGeometryCosine;
     uint Mode;
+    bool FrontFace;
 };
 struct SurfaceEvaluation
 {
@@ -39,6 +40,7 @@ SurfaceBsdf MakeSurfaceBsdf(MaterialData material, Payload hit, float3 view, flo
     surface.Normal = hit.Normal;
     view = normalize(view);
     surface.Mode = mode;
+    surface.FrontFace = front;
     surface.ViewGeometryCosine = abs(dot(view, surface.GeometricNormal));
     const float3 helper = abs(surface.Normal.y) < BasisParallelThreshold
         ? float3(0, 1, 0) : float3(1, 0, 0);

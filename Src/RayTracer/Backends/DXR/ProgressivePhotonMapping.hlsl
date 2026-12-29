@@ -161,8 +161,8 @@ static const uint PositionDimension = 0x504f534eu, DirectionDimension = 0x444952
 static const uint ScatterDimension = 0x42534446u, LobeDimension = 0x4c4f4245u,
                   RouletteDimension = 0x52524f55u;
 static const uint VisibleDimension = 0x56495349u, InteriorDimension = 0x494e5445u;
-static const uint RasterDimension = 0, LightSelectDimension = 0, LightPositionDimension = 1;
-static const uint LightDirectionDimension = 3, LightEndpointDimensions = 5, LightVertexDimensions = 4;
+static const uint LightSelectDimension = 0, LightPositionDimension = 1;
+static const uint LightDirectionDimension = 3, LightEndpointDimensions = 5, LightVertexDimensions = 5, InteriorFlightOffset = 4;
 static const uint LightLobeOffset = 2, LightRouletteOffset = 3;
 #include "Surface.hlsl"
 #include "MaterialTypes.hlsl"
@@ -279,6 +279,7 @@ float Random01(uint value)
     return float(Hash(value) >> FloatFractionShift) / FloatFractionRange;
 }
 #include "Sequence.hlsl"
+#include "InteriorLayers.hlsl"
 float PpmLightRandom(uint path, uint dimension)
 {
     return Random01(Hash(PopulationSeed ^ LightDomainWord) ^ Hash(PassIndex ^ PassDomainWord) ^ Hash(path) ^
@@ -386,24 +387,16 @@ PpmArrival PpmTrace(float3 origin, float3 direction)
     // rounding-sized offset. Ordinary occluders must keep their exact limit.
     bool proxy = arrival.Surface && Materials[arrival.Hit.MaterialIndex].SampledEmitter != 0;
     float closest = PpmEmitterLimit(hitDistance, proxy, RayEpsilon);
-    for (uint source = 0; source < EmitterCount; ++source)
+    for (uint source = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         source < rectangleEnd; ++source)
         if (PpmRectangle(Emitters[source], origin, direction, MaximumRayDistance, closest))
         {
             arrival.Source = source;
             arrival.Surface = false;
         }
     if (arrival.Source == PpmInvalid)
-        for (uint source = 0; source < EmitterCount; ++source)
-        {
-            PackedEmitter light = Emitters[source];
-            if (arrival.Surface ? light.Primitive != InvalidPrimitiveIndex &&
-                                      light.Primitive == arrival.Hit.PrimitiveIndex
-                                : light.Kind == PackedEmitterEnvironment)
-            {
-                arrival.Source = source;
-                break;
-            }
-        }
+        arrival.Source = LookupEmitter(Emitters, EmitterCount, !arrival.Surface, arrival.Hit.PrimitiveIndex);
     arrival.Position = origin + (arrival.Surface ? hitDistance : closest) * direction;
     return arrival;
 }
@@ -418,7 +411,7 @@ SurfaceSample PpmMirror(SurfaceBsdf surface)
     event.Event = ScatteringReflection | ScatteringDelta;
     return event;
 }
-float3 PpmDirectLight(PpmArrival arrival, SurfaceBsdf surface, SampleContext random, uint domain,
+float3 PpmDirectLight(float3 exteriorAbsorption, PpmArrival arrival, SurfaceBsdf surface, SampleContext random, uint domain,
                       bool filterTransmission, inout PpmCounters counts)
 {
     EmitterEndpoint endpoint = SampleEmitterEndpoint(
@@ -455,8 +448,13 @@ float3 PpmDirectLight(PpmArrival arrival, SurfaceBsdf surface, SampleContext ran
     float3 estimate =
         float3(double3(receiver.Value) * double3((IsSurfaceEmitter(Emitters[endpoint.EmitterIndex]) ? emission.Value : PpmRadiance(Emitters[endpoint.EmitterIndex], -wi))) *
                (double(abs(dot(surface.Normal, wi))) * geometry / pdf));
-    if (transmitted && (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0 && pointSource)
-        estimate *= exp(-length(emission.Origin - arrival.Position) / surface.Material.Optical.w);
+    {
+        const bool inside = surface.Material.Model == MaterialDielectric && dot(wi, arrival.Hit.GeometricNormal) < 0;
+        const float3 absorption = inside ? surface.Material.InteriorAbsorption.xyz : exteriorAbsorption;
+        const float gap = infinite ? MaximumRayDistance : length(emission.Origin - arrival.Position);
+        const float opticalDepth = inside && surface.Material.Optical.w > 0 ? gap / surface.Material.Optical.w : 0;
+        estimate *= exp(-gap * absorption - opticalDepth);
+    }
     if (!PpmSpectrum(estimate))
     {
         PpmFail();
@@ -480,7 +478,9 @@ float3 PpmDirectLight(PpmArrival arrival, SurfaceBsdf surface, SampleContext ran
     if (blocker.Flags & SurfaceHitFlag)
         return 0;
     float closest = maximum;
-    for (uint source = 0; source < EmitterCount; ++source)
+    for (uint source = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         source < rectangleEnd; ++source)
         if (PpmRectangle(Emitters[source], start, wi, maximum, closest))
             return 0;
     return estimate;
@@ -515,7 +515,7 @@ void PpmCameraPath(uint pixel)
     CameraEndpointSample camera =
         SampleCameraEndpoint(frame,
                              CameraPixelRaster(coordinate.x, coordinate.y, FullWidth, FullHeight,
-                                               Sample2D(random, RasterDimension)),
+                                               CameraRasterSample(random)),
                              Sample2D(random, LensDimension));
     if (!(camera.Flags & CameraEndpointValid))
     {
@@ -525,7 +525,9 @@ void PpmCameraPath(uint pixel)
     float3 origin = camera.Origin, direction = camera.Direction, beta = 1;
     double3 direct = 0;
     float etaScale = 1;
-    uint interiorMaterial = PpmInvalid, candidates = 0;
+    InteriorLayers layers = (InteriorLayers)0;
+    uint parentLayer = 0;
+    uint interiorMaterial = CameraInterior, candidates = 0;
     PpmCounters counts = (PpmCounters)0;
     for (uint depth = 0; depth <= MaxReflectionBounces + 1; ++depth)
     {
@@ -547,7 +549,7 @@ void PpmCameraPath(uint pixel)
             PpmFail(ControlsError);
             break;
         }
-        if (depth == 0 && arrival.Surface && !(arrival.Hit.Flags & SurfaceFrontFaceFlag) &&
+        if (interiorMaterial == ~0u && arrival.Surface && !(arrival.Hit.Flags & SurfaceFrontFaceFlag) &&
             (Materials[arrival.Hit.MaterialIndex].Optical.w > 0 ||
              any(Materials[arrival.Hit.MaterialIndex].InteriorAbsorption.xyz > 0)))
             interiorMaterial = arrival.Hit.MaterialIndex;
@@ -606,11 +608,14 @@ void PpmCameraPath(uint pixel)
             material.Model = MaterialDiffuse;
         float3 color = PpmColor(arrival.Hit);
         SurfaceBsdf surface = MakeSurfaceBsdf(material, arrival.Hit, -direction, color);
-        bool subsurfaceTransmission =
-            (material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) && !SurfaceDelta(surface);
+        const uint exterior = material.Model == MaterialDielectric && (arrival.Hit.Flags & SurfaceFrontFaceFlag) == 0 ?
+            CameraParent(layers, parentLayer) : interiorMaterial;
+        const float3 exteriorAbsorption = exterior == ~0u ? 0.0f.xxx :
+            Materials[exterior].InteriorAbsorption.xyz;
+        bool subsurfaceTransmission = material.Optical.w > 0 && !SurfaceDelta(surface);
         bool continuous = !SurfaceDelta(surface) && mirror < 1;
         if (continuous && (TransportFlags & NeeBit))
-            direct += double3(beta) * double3(PpmDirectLight(arrival, surface, random, domain,
+            direct += double3(beta) * double3(PpmDirectLight(exteriorAbsorption, arrival, surface, random, domain,
                                                               subsurfaceTransmission, counts)) *
                       double(1 - mirror);
         // A legacy receiver is a sampled mixture: its branch probability already
@@ -662,10 +667,11 @@ void PpmCameraPath(uint pixel)
         }
         direction = event.Direction;
         origin = SurfaceOffset(surface, arrival.Position, direction);
-        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
-            (event.Event & ScatteringTransmission))
-            interiorMaterial = (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0
-                ? arrival.Hit.MaterialIndex : PpmInvalid;
+        if ((event.Event & ScatteringTransmission) != 0)
+        {
+            CrossCameraInterior(layers, interiorMaterial, parentLayer, depth,
+                                (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0, arrival.Hit.MaterialIndex);
+        }
     }
     state.DirectRed += direct.x;
     state.DirectGreen += direct.y;
@@ -691,7 +697,12 @@ void PpmLightPath(uint localPath)
     float3 origin =
         launch.Origin + launch.Normal * (dot(launch.Normal, direction) >= 0 ? RayEpsilon : -RayEpsilon);
     bool deltaPrefix = true;
-    uint interiorMaterial = PpmInvalid;
+    InteriorLayers layers = (InteriorLayers)0;
+    uint parentLayer = 0;
+    const PackedEmitter originEmitter = Emitters[source.EmitterIndex];
+    uint interiorMaterial = originEmitter.Kind == PackedEmitterPoint ||
+        originEmitter.Kind == PackedEmitterRectangle ? originEmitter.MaterialIndex : ~0u;
+    uint nextLayer = interiorMaterial != ~0u ? originEmitter.Instance : ~0u;
     PpmCounters counts = (PpmCounters)0;
     for (uint depth = 0; depth <= MaxReflectionBounces; ++depth)
     {
@@ -710,7 +721,7 @@ void PpmLightPath(uint localPath)
             PpmFail(ControlsError);
             break;
         }
-        if (depth == 0 && arrival.Surface && !(arrival.Hit.Flags & SurfaceFrontFaceFlag) &&
+        if (interiorMaterial == ~0u && arrival.Surface && !(arrival.Hit.Flags & SurfaceFrontFaceFlag) &&
             (Materials[arrival.Hit.MaterialIndex].Optical.w > 0 ||
              any(Materials[arrival.Hit.MaterialIndex].InteriorAbsorption.xyz > 0)))
             interiorMaterial = arrival.Hit.MaterialIndex;
@@ -726,7 +737,7 @@ void PpmLightPath(uint localPath)
             {
                 flight = SubsurfaceFreeFlight(interior.Optical.w,
                     interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                    direction, boundary, PpmLightRandom(path, dimension + LightLobeOffset));
+                    direction, boundary, PpmLightRandom(path, dimension + InteriorFlightOffset));
             }
             else
             {
@@ -734,7 +745,7 @@ void PpmLightPath(uint localPath)
                 flight.Distance = boundary;
                 flight.Scattered = 0;
             }
-            flux *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
+            flux *= exp(-interior.InteriorAbsorption.xyz * flight.Distance);
             float3 collisionPosition = origin + flight.Distance * direction;
             if (flight.Scattered)
             {
@@ -767,7 +778,7 @@ void PpmLightPath(uint localPath)
                     PpmFail();
                     break;
                 }
-                flux *= phase.Weight;
+                flux *= flight.Weight * phase.Weight;
                 if (!PpmSpectrum(flux))
                 {
                     PpmFail();
@@ -834,10 +845,16 @@ void PpmLightPath(uint localPath)
         }
         direction = event.Direction;
         origin = SurfaceOffset(surface, arrival.Position, direction);
-        if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
-            (event.Event & ScatteringTransmission))
-            interiorMaterial = (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0
-                ? arrival.Hit.MaterialIndex : PpmInvalid;
+        if ((event.Event & ScatteringTransmission) != 0)
+        {
+            if (CrossInterior(layers, interiorMaterial, parentLayer, depth,
+                              (arrival.Hit.Flags & SurfaceFrontFaceFlag) != 0, arrival.Hit.MaterialIndex) && nextLayer != ~0u)
+            {
+                const PackedEmitter layer = Emitters[nextLayer];
+                interiorMaterial = layer.MaterialIndex;
+                nextLayer = layer.Instance;
+            }
+        }
     }
     PpmCommit(counts);
 }

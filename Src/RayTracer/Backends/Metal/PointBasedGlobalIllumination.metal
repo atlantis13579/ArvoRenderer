@@ -302,7 +302,9 @@ uint GiRectangle(GiWorld world, RayData ray, thread GiNumber& distance, thread b
     uint identity = GiInvalid;
     front = false;
     const GiVector origin = GiWide(ray.Origin), direction = GiWide(ray.Direction);
-    for (uint index = 0; index < world.Controls->Sources; ++index)
+    for (uint index = EmitterGroupBegin(world.Sources, world.Controls->Sources, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(world.Sources, world.Controls->Sources, PackedEmitterEnvironment);
+         index < rectangleEnd; ++index)
     {
         const PackedEmitter light = world.Sources[index];
         if (light.Kind != PackedEmitterRectangle)
@@ -708,6 +710,7 @@ void GiBakeSurface(GiWorld world, GiCache cache, device const GiRadiance* previo
                 SampleContext random =
                     MakeSampleContext(identity, side, c.Surfaces, i, budget, world.Frame->SamplingSequence, world.Frame->SamplingSeed);
                 random.PixelSeed = Hash(random.PixelSeed ^ Hash(c.Seed) ^ Hash(c.Order) ^ GiBakeDomain);
+                random.SamplingSeed ^= Hash(c.Seed) ^ Hash(c.Order) ^ GiBakeDomain ^ Hash(identity >> 14u);
                 GiVector sample = subsurface
                     ? GiSubsurfaceBake(world, cache, previous, surface, random, statistics)
                     : c.Order == 0 ? GiDirect(world, receiver, random, statistics)
@@ -762,6 +765,7 @@ GiVector GiCameraRadiance(GiWorld world, GiCache cache, device const GiRadiance*
                 RayEpsilon, MaximumRayDistance};
     ApplyThinLens(ray, f, Sample2D(random, LensSampleDimension));
     random.PixelSeed = Hash(random.PixelSeed ^ Hash(world.Controls->Seed) ^ GiGatherDomain);
+    random.SamplingSeed ^= Hash(world.Controls->Seed) ^ GiGatherDomain;
     HitData hit{};
     hit.Distance = ray.MaximumDistance;
     IncrementCounter(statistics.Primary);
@@ -854,7 +858,7 @@ kernel void ArvoPointGiBake(
     device const PackedMaterial* materials [[buffer(4)]], device const PackedEmitter* sources [[buffer(5)]],
     constant FrameConstants& frame [[buffer(6)]], device GiStatistics* statistics [[buffer(9)]],
     device const PackedTextureDescriptor* textures [[buffer(10)]], device const uint* texels [[buffer(11)]],
-    device const InstanceRecord* instances [[buffer(13)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(13)]],
     device const InstanceNode* instanceNodes [[buffer(14)]], device atomic_uint* instanceError [[buffer(15)]],
     device const GiSurface* surfaces [[buffer(16)]], device const GiNode* hierarchy [[buffer(17)]],
     device const uint* indices [[buffer(18)]], device const GiRadiance* previous [[buffer(19)]],
@@ -868,7 +872,7 @@ kernel void ArvoPointGiBake(
     statistics[lane] = counters;
     SceneGeometryBuffers geometry{
         {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
-            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount} ARVO_RT_GEOMETRY},
         instances,
         instanceNodes,
         instanceError,
@@ -893,7 +897,7 @@ kernel void ArvoPointGiCamera(
     constant FrameConstants& frame [[buffer(6)]], device float4* film [[buffer(7)]],
     device uint* counts [[buffer(8)]], device GiStatistics* statistics [[buffer(9)]],
     device const PackedTextureDescriptor* textures [[buffer(10)]], device const uint* texels [[buffer(11)]],
-    device const InstanceRecord* instances [[buffer(13)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(13)]],
     device const InstanceNode* instanceNodes [[buffer(14)]], device atomic_uint* instanceError [[buffer(15)]],
     device const GiSurface* surfaces [[buffer(16)]], device const GiNode* hierarchy [[buffer(17)]],
     device const uint* indices [[buffer(18)]], device const GiRadiance* total [[buffer(21)]],
@@ -906,7 +910,7 @@ kernel void ArvoPointGiCamera(
     statistics[lane] = counters;
     SceneGeometryBuffers geometry{
         {nodes, references, triangles, spheres, frame.NodeCount, frame.TriangleCount, frame.Acceleration, 0,
-            {materials, textures, texels, frame.MaterialCount, frame.TextureCount}},
+            {materials, textures, texels, frame.MaterialCount, frame.TextureCount} ARVO_RT_GEOMETRY},
         instances,
         instanceNodes,
         instanceError,

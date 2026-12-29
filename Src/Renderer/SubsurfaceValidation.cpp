@@ -293,7 +293,165 @@ void AppendGeometry(const SceneGeometry& geometry, const Scene& scene, const Tra
         AddPrimitive(std::move(primitive), primitives, regions);
     }
 }
+struct Crossing
+{
+    double Distance;
+    uint32_t MaterialIndex;
+    bool Entering;
+};
+
+// Follow an oblique half-line to infinity. Its parameter is kept in world
+// units across instances, including non-uniform and mirrored transforms.
+void FindCrossings(const SceneGeometry& geometry, const Scene& scene, const Transform& transform,
+                   Point origin, std::vector<Crossing>& crossings)
+{
+    const Point x{transform[0], transform[4], transform[8]};
+    const Point y{transform[1], transform[5], transform[9]};
+    const Point z{transform[2], transform[6], transform[10]};
+    const double determinant = Determinant(x, y, z);
+    if (determinant == 0)
+    {
+        return;
+    }
+    const auto local = [&](Point v) -> Point {
+        return {Determinant(v, y, z) / determinant, Determinant(x, v, z) / determinant,
+                Determinant(x, y, v) / determinant};
+    };
+    const auto dielectric = [&](uint32_t material) {
+        return material < scene.Materials.size() && scene.Materials[material].Model == MaterialModel::Dielectric;
+    };
+    const auto dot = [](Point a, Point b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const Point start = local(Difference(origin, {transform[3], transform[7], transform[11]}));
+    const Point direction = local({0.272019649514, 0.643594252906, 1});
+    const double lengthSquared = dot(direction, direction);
+    for (const Sphere& sphere : geometry.Spheres)
+    {
+        if (!dielectric(sphere.MaterialIndex))
+        {
+            continue;
+        }
+        const Point delta = Difference(start, Position(sphere.Center));
+        const double c = dot(delta, delta) - double(sphere.Radius) * sphere.Radius;
+        if (c < 0)
+        {
+            // A sphere not enclosing the origin contributes only a paired
+            // entry and exit. Keep just the positive root of enclosing ones.
+            const double b = dot(delta, direction);
+            const double root = std::sqrt(b * b - lengthSquared * c);
+            const double exit = b > 0 ? -c / (root + b) : (root - b) / lengthSquared;
+            crossings.push_back({exit, sphere.MaterialIndex, false});
+        }
+    }
+    for (const Triangle& face : geometry.Triangles)
+    {
+        if (!dielectric(face.MaterialIndex))
+        {
+            continue;
+        }
+        const Point a = Difference(Position(face.Position0), start);
+        const Point b = Difference(Position(face.Position1), start);
+        const Point c = Difference(Position(face.Position2), start);
+        const double u = Determinant(direction, b, c);
+        const double v = Determinant(direction, c, a);
+        const double w = Determinant(direction, a, b);
+        if ((std::min({u, v, w}) < 0 && std::max({u, v, w}) > 0) || u + v + w == 0)
+        {
+            continue;
+        }
+        const double distance = Determinant(a, b, c) / (u + v + w);
+        if (distance > 0 && std::isfinite(distance))
+        {
+            crossings.push_back({distance, face.MaterialIndex, u + v + w < 0});
+        }
+    }
+}
 } // namespace
+
+bool HasAttenuatingInterior(const Scene& scene)
+{
+    return std::any_of(scene.Materials.begin(), scene.Materials.end(), [](const Material& m) {
+        const Float3 a = m.InteriorAbsorption;
+        return m.SubsurfaceMeanFreePath > 0 || a.X > 0 || a.Y > 0 || a.Z > 0;
+    });
+}
+
+InteriorStack InitialInterior(const Scene& scene, Float3 origin)
+{
+    InteriorStack layers;
+    layers.fill(InvalidRayPrimitiveIndex);
+    std::vector<Crossing> crossings;
+    FindCrossings(scene, scene, Identity, Position(origin), crossings);
+    for (const GeometryInstance& instance : scene.Instances)
+    {
+        if (instance.GeometryIndex < scene.Geometries.size() && scene.Geometries[instance.GeometryIndex])
+        {
+            FindCrossings(*scene.Geometries[instance.GeometryIndex], scene, instance.ObjectToWorld,
+                          Position(origin), crossings);
+        }
+    }
+    std::sort(crossings.begin(), crossings.end(), [](const Crossing& a, const Crossing& b) {
+        return a.Distance < b.Distance;
+    });
+    // Unmatched outward crossings enumerate solids from inside out.
+    size_t count = 0;
+    // Two triangles sharing an edge can report the same crossing.
+    size_t depth = 0;
+    const Crossing* previous = nullptr;
+    for (const Crossing& hit : crossings)
+    {
+        if (previous && previous->Entering == hit.Entering && previous->MaterialIndex == hit.MaterialIndex &&
+            hit.Distance - previous->Distance <= 32 * std::numeric_limits<double>::epsilon() * hit.Distance)
+        {
+            continue;
+        }
+        previous = &hit;
+        if (hit.Entering)
+        {
+            ++depth;
+        }
+        else if (depth == 0)
+        {
+            layers[count++] = hit.MaterialIndex;
+            if (count == layers.size())
+            {
+                break;
+            }
+        }
+        else
+        {
+            --depth;
+        }
+    }
+    return layers;
+}
+
+uint32_t CameraInteriorCache::Resolve(const Scene& scene, const Camera& camera, InteriorParents& parents)
+{
+    // A moving origin may change sides during the shutter. In that case
+    // leave the first back-face test to the ray at its sampled time.
+    if (camera.Motion.Enabled)
+    {
+        parents.fill(InvalidRayPrimitiveIndex);
+        return InvalidRayPrimitiveIndex;
+    }
+    const Float3 p = camera.Position;
+    if (!Valid || Origin.X != p.X || Origin.Y != p.Y || Origin.Z != p.Z)
+    {
+        if (HasAttenuatingInterior(scene) && !HasSceneMotion(scene))
+        {
+            Layers = InitialInterior(scene, p);
+        }
+        else
+        {
+            Layers.fill(InvalidRayPrimitiveIndex);
+        }
+        Origin = p;
+        Valid = true;
+    }
+    std::copy(Layers.begin() + 1, Layers.end(), parents.begin());
+    return Layers.front();
+}
+
 bool HasSubsurfaceMaterials(const Scene& scene)
 {
     return std::any_of(scene.Materials.begin(), scene.Materials.end(),

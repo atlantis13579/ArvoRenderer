@@ -92,7 +92,8 @@ struct FrameConstants
     float LensRadius;
     float FocusDistance;
     uint SamplingSeed;
-    uint LensPadding1;
+    uint CameraInterior;
+    uint CameraParents[32];
 };
 
 struct Counter64Parts
@@ -112,6 +113,8 @@ struct GroupStatistics
 #include "Hash.metal"
 
 #include "Sequence.metal"
+#include "InteriorLayers.metal"
+#include "RectLightIntersection.metal"
 #include "FilmMoments.metal"
 #include "Adaptive.metal"
 #include "ThinLens.metal"
@@ -315,7 +318,7 @@ MediumParameters SubsurfaceInterior(PackedMaterial material)
     medium.Anisotropy = material.ConductorIndex.w;
     const float3 albedo = material.AlbedoReflectivity.xyz * material.ConductorExtinction.w;
     medium.Scattering = packed_float3(albedo / material.Optical.w);
-    medium.Absorption = packed_float3((float3(1) - albedo) / material.Optical.w);
+    medium.Absorption = packed_float3((float3(1) - albedo) / material.Optical.w + material.InteriorAbsorption.xyz);
     return medium;
 }
 kernel void ArvoTracePixels(
@@ -332,7 +335,7 @@ kernel void ArvoTracePixels(
     device const PackedTextureDescriptor* textures [[buffer(10)]],
     device const uint* textureTexels [[buffer(11)]],
     device uint* sampleTargets [[buffer(12)]],
-    device const InstanceRecord* instances [[buffer(13)]],
+    ARVO_RT_ARGUMENT device const InstanceRecord* instances [[buffer(13)]],
     device const InstanceNode* instanceNodes [[buffer(14)]],
     device atomic_uint* instanceError [[buffer(15)]],
     constant MotionExposure& cameraExposure [[buffer(19)]],
@@ -342,7 +345,7 @@ kernel void ArvoTracePixels(
 {
     SceneGeometryBuffers geometry = {{nodes, primitiveRefs, triangles, spheres,
         constants.NodeCount, constants.TriangleCount, constants.Acceleration, 0,
-            {materials, textures, textureTexels, constants.MaterialCount, constants.TextureCount}},
+            {materials, textures, textureTexels, constants.MaterialCount, constants.TextureCount} ARVO_RT_GEOMETRY},
         instances, instanceNodes, instanceError, constants.InstanceNodeCount};
     uint2 primaryRays = uint2(0u);
     uint2 shadowRays = uint2(0u);
@@ -407,7 +410,9 @@ kernel void ArvoTracePixels(
             float3 radiance = float3(0.0f);
             float3 throughput = float3(1.0f);
             bool includeRegisteredEmission = true;
-            uint interiorMaterial = ~0u;
+            InteriorLayers layers;
+            uint parentLayer = 0;
+            uint interiorMaterial = constants.CameraInterior;
             for (uint bounce = 0u;
                  bounce <= constants.MaxReflectionBounces;
                  ++bounce)
@@ -425,7 +430,9 @@ kernel void ArvoTracePixels(
                         false,
                         hit,
                         primitiveTests);
-                if (bounce == 0 && found && !hit.FrontFace &&
+                float segmentEnd = found ? hit.Distance : ray.MaximumDistance;
+                const uint rectangle = IntersectRectLights(lights, constants.LightCount, ray.Origin, ray.Direction, ray.MinimumDistance, segmentEnd);
+                if (interiorMaterial == ~0u && found && !hit.FrontFace &&
                     (materials[hit.MaterialIndex].Optical.w > 0 ||
                      any(materials[hit.MaterialIndex].InteriorAbsorption.xyz > float3(0))))
                     interiorMaterial = hit.MaterialIndex;
@@ -435,13 +442,13 @@ kernel void ArvoTracePixels(
                     const uint domain = (bounce + 1u) * BounceSeedMultiplier;
                     const PackedMaterial interior = materials[interiorMaterial];
                     MediumParameters medium{};
-                    SubsurfaceFlight flight{float3(1), found ? hit.Distance : ray.MaximumDistance, 0};
+                    SubsurfaceFlight flight{float3(1), segmentEnd, 0};
                     if (interior.Optical.w > 0)
                     {
                         medium = SubsurfaceInterior(interior);
                         flight = SubsurfaceFreeFlight(interior.Optical.w,
                             interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                            ray.Direction, found ? hit.Distance : ray.MaximumDistance,
+                            ray.Direction, segmentEnd,
                             Sample2D(samples, domain ^ FreeFlightScramble).x);
                     }
                     throughput *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
@@ -452,7 +459,7 @@ kernel void ArvoTracePixels(
                         const float3 position = ray.Origin + ray.Direction * flight.Distance;
                         DirectLightContext volumeContext = directContext;
                         volumeContext.Medium = medium;
-                        radiance += throughput * VolumeDirectLighting(volumeContext, position, ray.Direction,
+                        radiance += throughput * VolumeDirectLighting(float3(0), volumeContext, position, ray.Direction,
                             samples, bounce, shadowRays, primitiveTests);
                         if (bounce == constants.MaxReflectionBounces)
                             break;
@@ -468,6 +475,16 @@ kernel void ArvoTracePixels(
                         IncrementCounter(reflectionRays);
                         continue;
                     }
+                }
+                if (rectangle != ~0u)
+                {
+                    if (includeRegisteredEmission)
+                    {
+                        const PackedLight source = lights[rectangle];
+                        const float scale = source.Intensity / (source.Width * source.Height);
+                        radiance += throughput * float3(source.Color) * scale;
+                    }
+                    break;
                 }
                 if (!found)
                 {
@@ -493,6 +510,10 @@ kernel void ArvoTracePixels(
                 const float3 viewDirection = NormalizeSafe(-ray.Direction, hit.Normal);
                 if (material.Model != MaterialLegacy)
                 {
+                    const uint exterior = material.Model == MaterialDielectric && !hit.FrontFace ?
+                        CameraParent(layers, parentLayer, constants.CameraParents) : interiorMaterial;
+                    const float3 exteriorAbsorption = exterior == ~0u ? float3(0) :
+                        materials[exterior].InteriorAbsorption.xyz;
                     const SurfaceBsdf scattering = MakeSurfaceBsdf(geometry.Object.Surface, material, hit, viewDirection, surface,
                                                                    constants.TransportFlags);
                     const float3 emission = includeRegisteredEmission || material.SampledEmitter == 0u
@@ -500,8 +521,7 @@ kernel void ArvoTracePixels(
                     radiance += throughput * (emission + PhysicalDirectLighting(directContext, scattering,
                         position, samples, bounce, shadowRays, primitiveTests,
                         interiorMaterial == ~0u ? 0 : materials[interiorMaterial].Optical.w,
-                        interiorMaterial == ~0u ? float3(0) :
-                            materials[interiorMaterial].InteriorAbsorption.xyz));
+                        exteriorAbsorption));
                     // Distributed ray tracing follows glossy/specular events only.
                     // A diffuse vertexData receives direct lighting, then ends this walk.
                     if (material.Model == MaterialDiffuse || bounce == constants.MaxReflectionBounces)
@@ -516,9 +536,11 @@ kernel void ArvoTracePixels(
                         break;
                     ray.Origin = SurfaceOffset(scattering, position, event.Direction);
                     ray.Direction = event.Direction;
-                    if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > float3(0))) &&
-                        (event.Event & ScatteringTransmission) != 0)
-                        interiorMaterial = hit.FrontFace ? hit.MaterialIndex : ~0u;
+                    if ((event.Event & ScatteringTransmission) != 0)
+                    {
+                        CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                            hit.FrontFace, hit.MaterialIndex, constants.CameraParents);
+                    }
                     includeRegisteredEmission = false;
                     IncrementCounter(reflectionRays);
                     continue;

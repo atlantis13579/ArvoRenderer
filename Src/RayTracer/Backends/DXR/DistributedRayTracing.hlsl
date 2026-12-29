@@ -103,7 +103,9 @@ float Random01(uint seed)
     return float(Hash(seed) & 0x00ffffff) / float(0x01000000);
 }
 
-#include "Sequence.hlsl"
+#include "PathSampling.hlsli"
+#include "InteriorLayers.hlsl"
+#include "RectLightIntersection.hlsl"
 #include "Adaptive.hlsl"
 #include "ThinLens.hlsl"
 
@@ -193,9 +195,10 @@ float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
 #include "Diffuse.hlsl"
 #include "Conductor.hlsl"
 #include "Dielectric.hlsl"
-#include "SurfaceScattering.hlsl"
+#include "PathSurface.hlsli"
 #include "MultipleImportance.hlsl"
 #include "Importance.hlsl"
+#include "LightingVisibility.hlsli"
 #include "EnvironmentLighting.hlsl"
 #include "DirectLighting.hlsl"
 #include "VolumeLighting.hlsl"
@@ -285,7 +288,7 @@ void AccumulateFiniteLight(
         if (maximumDistance > RayEpsilon)
         {
             IncrementLocalCounter(shadowRays);
-            Payload shadow = CastRay(
+            Payload shadow = CastShadowRay(
                 shadowOrigin,
                 shadowOffset / shadowDistance,
                 RayEpsilon,
@@ -322,13 +325,13 @@ MediumParameters SubsurfaceInterior(MaterialData material)
     medium.Anisotropy = material.ConductorIndex.w;
     const float3 albedo = material.AlbedoReflectivity.xyz * material.ConductorExtinction.w;
     medium.Scattering = albedo / material.Optical.w;
-    medium.Absorption = (1 - albedo) / material.Optical.w;
+    medium.Absorption = (1 - albedo) / material.Optical.w + material.InteriorAbsorption.xyz;
     return medium;
 }
 [shader("raygeneration")]
 void RayGen()
 {
-    uint2 pixel = DispatchRaysIndex().xy;
+    const uint2 pixel = BatchOrigin + DispatchRaysIndex().xy;
     if (pixel.x >= Width || pixel.y >= Height)
         return;
 
@@ -382,25 +385,21 @@ void RayGen()
         float3 throughput = 1.0;
         bool includeRegisteredEmission = true;
         float3 radiance = 0.0;
-        uint interiorMaterial = ~0u;
+        InteriorLayers layers = (InteriorLayers)0;
+        uint parentLayer = 0;
+        uint interiorMaterial = CameraInterior;
 
         for (uint bounce = 0; bounce <= MaxReflectionBounces; ++bounce)
         {
-            if (PrimitiveCount == 0)
+            Payload payload = MissPayload(MaximumRayDistance);
+            if (PrimitiveCount != 0)
             {
-                if (includeRegisteredEmission || !HasEnvironmentMap())
-                {
-                    radiance += throughput * Background(direction);
-                }
-                break;
+                payload = CastRay(origin, direction, RayEpsilon, MaximumRayDistance);
             }
-            Payload payload = CastRay(
-                origin,
-                direction,
-                RayEpsilon,
-                MaximumRayDistance);
             const bool found = (payload.Flags & SurfaceHitFlag) != 0;
-            if (bounce == 0 && found && (payload.Flags & SurfaceFrontFaceFlag) == 0 &&
+            float segmentEnd = found ? asfloat(payload.DistanceBits) : MaximumRayDistance;
+            const uint rectangle = IntersectRectLights(origin, direction, RayEpsilon, segmentEnd);
+            if (interiorMaterial == ~0u && found && (payload.Flags & SurfaceFrontFaceFlag) == 0 &&
                 (Materials[payload.MaterialIndex].Optical.w > 0 ||
                  any(Materials[payload.MaterialIndex].InteriorAbsorption.xyz > 0)))
                 interiorMaterial = payload.MaterialIndex;
@@ -416,13 +415,13 @@ void RayGen()
                     medium = SubsurfaceInterior(interior);
                     flight = SubsurfaceFreeFlight(interior.Optical.w,
                         interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                        direction, found ? asfloat(payload.DistanceBits) : MaximumRayDistance,
+                        direction, segmentEnd,
                         Sample2D(samples, domain ^ FreeFlightScramble).x);
                 }
                 else
                 {
                     flight.Weight = 1.0.xxx;
-                    flight.Distance = found ? asfloat(payload.DistanceBits) : MaximumRayDistance;
+                    flight.Distance = segmentEnd;
                     flight.Scattered = 0;
                 }
                 throughput *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
@@ -431,7 +430,7 @@ void RayGen()
                 if (flight.Scattered != 0)
                 {
                     const float3 position = origin + direction * flight.Distance;
-                    radiance += throughput * VolumeDirectLighting(medium, position, direction,
+                    radiance += throughput * VolumeDirectLighting(float3(0, 0, 0), medium, position, direction,
                         samples, bounce, shadowRays);
                     if (bounce == MaxReflectionBounces)
                         break;
@@ -445,6 +444,16 @@ void RayGen()
                     IncrementLocalCounter(reflectionRays);
                     continue;
                 }
+            }
+            if (rectangle != ~0u)
+            {
+                if (includeRegisteredEmission)
+                {
+                    const LightData source = Lights[rectangle];
+                    const float scale = source.Intensity / (source.Width * source.Height);
+                    radiance += throughput * source.Color * scale;
+                }
+                break;
             }
             if (!found)
             {
@@ -468,14 +477,17 @@ void RayGen()
             float3 viewDirection = NormalizeSafe(-direction, payload.Normal);
             if (material.Model != MaterialLegacy)
             {
+                const uint exterior = material.Model == MaterialDielectric && (payload.Flags & SurfaceFrontFaceFlag) == 0 ?
+                    CameraParent(layers, parentLayer) : interiorMaterial;
+                const float3 exteriorAbsorption = exterior == ~0u ? 0.0f.xxx :
+                    Materials[exterior].InteriorAbsorption.xyz;
                 const SurfaceBsdf scattering = MakeSurfaceBsdf(material, payload, viewDirection, surface);
                 const float3 emission = includeRegisteredEmission || material.SampledEmitter == 0u
                     ? material.Emission.xyz : 0.0.xxx;
                 radiance += throughput * (emission + PhysicalDirectLighting(scattering, position,
                     samples, bounce, shadowRays, 0,
                     interiorMaterial == ~0u ? 0 : Materials[interiorMaterial].Optical.w,
-                    interiorMaterial == ~0u ? 0.0.xxx :
-                        Materials[interiorMaterial].InteriorAbsorption.xyz));
+                    exteriorAbsorption));
                 // Distributed tracing samples a single glossy/ideal continuation.
                 // Diffuse surfaces terminate after direct light; no roulette or
                 // diffuse indirect bounce turns this into the path integrator.
@@ -491,9 +503,11 @@ void RayGen()
                     break;
                 origin = SurfaceOffset(scattering, position, continuation.Direction);
                 direction = continuation.Direction;
-                if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
-                    (continuation.Event & ScatteringTransmission) != 0)
-                    interiorMaterial = (payload.Flags & SurfaceFrontFaceFlag) != 0 ? payload.MaterialIndex : ~0u;
+                if ((continuation.Event & ScatteringTransmission) != 0)
+                {
+                    CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                        (payload.Flags & SurfaceFrontFaceFlag) != 0, payload.MaterialIndex);
+                }
                 includeRegisteredEmission = false;
                 IncrementLocalCounter(reflectionRays);
                 continue;
@@ -519,7 +533,7 @@ void RayGen()
                             dot(payload.Normal, directionToLight) >= 0.0
                                 ? payload.Normal
                                 : -payload.Normal;
-                        Payload shadow = CastRay(
+                        Payload shadow = CastShadowRay(
                             position + shadowNormal * RayEpsilon,
                             directionToLight,
                             RayEpsilon,

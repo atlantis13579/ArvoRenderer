@@ -9,6 +9,7 @@
 // masses keep their geometry factors. Infinite-source disk projection differs
 // from angular-to-area conversion. Fixed depth avoids unaccounted roulette PDFs.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -361,7 +362,9 @@ __device__ V::PathVertex NextVertex(const SceneView& scene, const Ray& ray, Grou
         vertex.Reserved[0] = hit.MaterialIndex;
     const bool proxy = found && scene.Materials[hit.MaterialIndex].SampledEmitter != 0;
     float nearest = found ? hit.Distance + (proxy ? RayEpsilon : 0) : ray.MaximumDistance;
-    for (unsigned source = 0; source < scene.Control.Sources; ++source)
+    for (unsigned source = EmitterGroupBegin(scene.Emitters, scene.Control.Sources, ArvoCudaEndpoint::Rectangle),
+         rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Control.Sources, ArvoCudaEndpoint::Environment);
+         source < rectangleEnd; ++source)
         if (scene.Emitters[source].Kind == ArvoCudaEndpoint::Rectangle)
         {
             ++statistics.PrimitiveTests;
@@ -391,16 +394,7 @@ __device__ V::PathVertex NextVertex(const SceneView& scene, const Ray& ray, Grou
         vertex.TexCoordY = hit.TexCoordY;
         vertex.HasTexCoord = hit.HasTexCoord;
     }
-    for (unsigned source = 0; source < scene.Control.Sources; ++source)
-    {
-        const ArvoCudaEndpoint::PackedEmitter& emitter = scene.Emitters[source];
-        if (found ? emitter.Primitive != V::InvalidIndex && emitter.Primitive == hit.PrimitiveIndex
-                  : emitter.Kind == ArvoCudaEndpoint::Environment)
-        {
-            vertex.Emitter = source;
-            break;
-        }
-    }
+    vertex.Emitter = LookupEmitter(scene.Emitters, scene.Control.Sources, !found, hit.PrimitiveIndex);
     return vertex;
 }
 __device__ PhysicalSurface ScatteringFrame(const SceneView& scene, const V::PathVertex& vertex, Vec3 view,
@@ -911,7 +905,9 @@ __device__ bool Unobstructed(const SceneView& scene, Ray ray, GroupStatistics& c
     if (IntersectScene(scene.Nodes, scene.References, scene.Triangles, scene.Spheres, scene.Frame, ray, true,
                        hit, counters.PrimitiveTests))
         return false;
-    for (unsigned i = 0; i < scene.Control.Sources; ++i)
+    for (unsigned i = EmitterGroupBegin(scene.Emitters, scene.Control.Sources, ArvoCudaEndpoint::Rectangle),
+         rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Control.Sources, ArvoCudaEndpoint::Environment);
+         i < rectangleEnd; ++i)
         if (scene.Emitters[i].Kind == ArvoCudaEndpoint::Rectangle)
         {
             ++counters.PrimitiveTests;
@@ -1021,7 +1017,8 @@ __device__ V::Contribution Couple(const SceneView& scene, const V::Path* light, 
             EvaluateScattering(scene, eye, eye.ToPrevious, photon.ToPrevious, ArvoCuda::TransportRadiance);
         value.MultiplyBy(photon.Throughput);
         value.MultiplyBy(scatter.Value);
-        const double areaCorrection = volume ? 1 :
+        // Divide collision density by extinction before merging two volume vertices.
+        const double areaCorrection = volume ? scene.Materials[eye.Material].Optical.W :
             fabs(double(Dot(eye.Normal, photon.ToPrevious))) / projectedArea;
         const Arvo::RayTracing::CudaVcm::Density measure = volume ? V::SphereVolume(controls.MergeRadius) :
                                       V::DiskArea(controls.MergeRadius);
@@ -1262,14 +1259,14 @@ __device__ bool EntryBefore(V::IndexEntry a, V::IndexEntry b)
 }
 } // namespace
 
-extern "C" __global__ void VcmTraceCameraPathsKernel(
+ARVO_KERNEL void VcmTraceCameraPathsKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
     const FrameConstants* frame, const V::WalkControls* controls, V::Path* paths, GroupStatistics* statistics,
     unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= controls->Count)
         return;
     GroupStatistics counters{};
@@ -1279,14 +1276,14 @@ extern "C" __global__ void VcmTraceCameraPathsKernel(
     statistics[local] = counters;
     RecordWalkError(paths[local], errors);
 }
-extern "C" __global__ void VcmTraceLightPathsKernel(
+ARVO_KERNEL void VcmTraceLightPathsKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
     const FrameConstants* frame, const V::WalkControls* controls, V::Path* paths, GroupStatistics* statistics,
     unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= controls->Count)
         return;
     GroupStatistics counters{};
@@ -1299,7 +1296,7 @@ extern "C" __global__ void VcmTraceLightPathsKernel(
 
 // Diagnostic/batched coupling entry also compiles the same device functions
 // used by the forthcoming frame scheduler. Rounded dispatches leave tails alone.
-extern "C" __global__ void VcmEvaluateCouplingsKernel(
+ARVO_KERNEL void VcmEvaluateCouplingsKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
@@ -1308,7 +1305,7 @@ extern "C" __global__ void VcmEvaluateCouplingsKernel(
     const V::CouplingQuery* queries, unsigned queryCount, V::Contribution* contributions,
     GroupStatistics* statistics, unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= queryCount)
         return;
     const Arvo::RayTracing::CudaVcm::CouplingQuery query = queries[local];
@@ -1329,12 +1326,12 @@ extern "C" __global__ void VcmEvaluateCouplingsKernel(
         atomicOr(errors, V::TransportError);
 }
 
-extern "C" __global__ void VcmInitializeFrameKernel(const FrameConstants* frame, const V::WalkControls* walks,
+ARVO_KERNEL void VcmInitializeFrameKernel(const FrameConstants* frame, const V::WalkControls* walks,
                                                     const V::FrameControls* controls, V::PixelState* pixels,
                                                     V::Path* lensRoot, Vec4* film, unsigned* counts,
                                                     unsigned* targets, unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= walks->Count || !FrameConfiguration(*frame, *walks, *controls, errors))
         return;
     const unsigned pixel = walks->Begin + local;
@@ -1359,11 +1356,11 @@ extern "C" __global__ void VcmInitializeFrameKernel(const FrameConstants* frame,
         // endpoint. This root carries only topology, not an extra camera sample.
     }
 }
-extern "C" __global__ void VcmBuildIndexKernel(const V::WalkControls* walks, const V::FrameControls* controls,
+ARVO_KERNEL void VcmBuildIndexKernel(const V::WalkControls* walks, const V::FrameControls* controls,
                                                const V::Path* lights, V::IndexEntry* index,
                                                V::BucketRange* ranges, unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= walks->Count)
         return;
     const unsigned slot = walks->Begin + local;
@@ -1384,10 +1381,10 @@ extern "C" __global__ void VcmBuildIndexKernel(const V::WalkControls* walks, con
     }
     index[slot] = entry;
 }
-extern "C" __global__ void VcmSortIndexKernel(const V::WalkControls* walks, const V::FrameControls* controls,
+ARVO_KERNEL void VcmSortIndexKernel(const V::WalkControls* walks, const V::FrameControls* controls,
                                               V::IndexEntry* index, unsigned span, unsigned stride)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= walks->Count)
         return;
     const unsigned i = walks->Begin + local, partner = i ^ stride;
@@ -1401,11 +1398,11 @@ extern "C" __global__ void VcmSortIndexKernel(const V::WalkControls* walks, cons
         index[partner] = a;
     }
 }
-extern "C" __global__ void VcmBuildRangesKernel(const V::WalkControls* walks,
+ARVO_KERNEL void VcmBuildRangesKernel(const V::WalkControls* walks,
                                                 const V::FrameControls* controls, const V::IndexEntry* index,
                                                 V::BucketRange* ranges, unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= walks->Count)
         return;
     const unsigned i = walks->Begin + local;
@@ -1422,7 +1419,7 @@ extern "C" __global__ void VcmBuildRangesKernel(const V::WalkControls* walks,
     if (i + 1 == controls->IndexCapacity || index[i + 1].Key != key)
         ranges[key].End = i + 1;
 }
-extern "C" __global__ void VcmCameraEstimateKernel(
+ARVO_KERNEL void VcmCameraEstimateKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
@@ -1430,7 +1427,7 @@ extern "C" __global__ void VcmCameraEstimateKernel(
     const V::Path* lights, const V::Path* cameras, const V::IndexEntry* index, const V::BucketRange* ranges,
     V::PixelState* pixels, GroupStatistics* statistics, unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= walks->Count)
         return;
     const unsigned pixel = walks->Begin + local;
@@ -1461,7 +1458,7 @@ extern "C" __global__ void VcmCameraEstimateKernel(
         pixels[pixel].Pass[channel] = sum[channel];
     statistics[local] = counters;
 }
-extern "C" __global__ void VcmSplatEstimateKernel(
+ARVO_KERNEL void VcmSplatEstimateKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const Emitter* emitters,
@@ -1469,7 +1466,7 @@ extern "C" __global__ void VcmSplatEstimateKernel(
     const V::Path* lights, const V::Path* lensRoot, V::IndexEntry* index, V::Contribution* splats,
     GroupStatistics* statistics, unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= walks->Count)
         return;
     const unsigned slot = walks->Begin + local;
@@ -1507,12 +1504,12 @@ extern "C" __global__ void VcmSplatEstimateKernel(
         splats[slot] = contribution;
     statistics[local] = counters;
 }
-extern "C" __global__ void VcmCommitPassKernel(const FrameConstants* frame, const V::WalkControls* walks,
+ARVO_KERNEL void VcmCommitPassKernel(const FrameConstants* frame, const V::WalkControls* walks,
                                                const V::FrameControls* controls, const V::IndexEntry* index,
                                                const V::Contribution* splats, V::PixelState* pixels,
                                                Vec4* film, unsigned* counts, unsigned* errors)
 {
-    const unsigned local = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned local = TransportLane();
     if (local >= walks->Count)
         return;
     const unsigned pixel = walks->Begin + local;
@@ -1559,3 +1556,11 @@ extern "C" __global__ void VcmCommitPassKernel(const FrameConstants* frame, cons
     film[pixel] = {mean[0], mean[1], mean[2], 0};
     counts[pixel] = state.CompletedPasses = walks->Pass + 1;
 }
+
+ARVO_RAYGEN(VcmTraceCameraPathsKernel)
+
+ARVO_RAYGEN(VcmTraceLightPathsKernel)
+
+ARVO_RAYGEN(VcmCameraEstimateKernel)
+
+ARVO_RAYGEN(VcmSplatEstimateKernel)

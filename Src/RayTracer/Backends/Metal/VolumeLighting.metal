@@ -1,7 +1,7 @@
 // Independent Metal in-scattering estimator. Analytic connections include
 // volume transmittance even when surface shadow tests are disabled. Rectangle
 // and phase proposals use n*p solid-angle MIS, not surface cosine densities.
-float3 VolumeConnection(DirectLightContext context, float3 point, float3 direction, float distance,
+float3 VolumeConnection(float3 solidAbsorption, DirectLightContext context, float3 point, float3 direction, float distance,
                         float3 radiance, bool shadows, thread uint2& shadowRays, thread uint2& primitiveTests)
 {
     float visible = 1;
@@ -18,9 +18,10 @@ float3 VolumeConnection(DirectLightContext context, float3 point, float3 directi
         if (IntersectScene(context.Geometry, ray, true, hit, primitiveTests))
             visible -= clamp(context.ShadowStrength, 0.0f, 1.0f);
     }
-    return radiance * visible * MediumTransmission(context.Medium, point, direction, 0, distance);
+    return radiance * visible * exp(-solidAbsorption * distance) *
+           MediumTransmission(context.Medium, point, direction, 0, distance);
 }
-float3 VolumeDirectLighting(DirectLightContext context, float3 point, float3 incoming, SampleContext samples,
+float3 VolumeDirectLighting(float3 solidAbsorption, DirectLightContext context, float3 point, float3 incoming, SampleContext samples,
                             uint bounce, thread uint2& shadowRays, thread uint2& primitiveTests)
 {
     float3 result = float3(0);
@@ -41,7 +42,7 @@ float3 VolumeDirectLighting(DirectLightContext context, float3 point, float3 inc
         const bool shadows = light.CastShadows != 0;
         if (light.Type == LightTypeDirectional)
         {
-            result += VolumeConnection(context, point, normal, MaximumRayDistance, color * light.Intensity,
+            result += VolumeConnection(solidAbsorption, context, point, normal, MaximumRayDistance, color * light.Intensity,
                                        shadows, shadowRays, primitiveTests) *
                       MediumPhase(dot(incoming, normal), context.Medium.Anisotropy);
             continue;
@@ -55,7 +56,7 @@ float3 VolumeDirectLighting(DirectLightContext context, float3 point, float3 inc
             const float distance = sqrt(squared);
             const float3 direction = offset / distance;
             result +=
-                VolumeConnection(context, point, direction, distance, color * (light.Intensity / squared),
+                VolumeConnection(solidAbsorption, context, point, direction, distance, color * (light.Intensity / squared),
                                  shadows, shadowRays, primitiveTests) *
                 MediumPhase(dot(incoming, direction), context.Medium.Anisotropy);
             continue;
@@ -89,7 +90,7 @@ float3 VolumeDirectLighting(DirectLightContext context, float3 point, float3 inc
             const float competitor = importance ? phase : 1 / (4 * Pi);
             const float weight = MisWeight(AreaLightSamples * density, competitor, context.TransportFlags) *
                                  phase / (AreaLightSamples * density);
-            result += VolumeConnection(context, point, direction, distance, emission, shadows, shadowRays,
+            result += VolumeConnection(solidAbsorption, context, point, direction, distance, emission, shadows, shadowRays,
                                        primitiveTests) *
                       weight;
         }
@@ -112,7 +113,7 @@ float3 VolumeDirectLighting(DirectLightContext context, float3 point, float3 inc
             const float weight =
                 (nee ? MisWeight(density, AreaLightSamples * lightDensity, context.TransportFlags) : 1) *
                 MediumPhase(dot(incoming, direction), context.Medium.Anisotropy) / density;
-            result += VolumeConnection(context, point, direction, distance, emission, shadows, shadowRays,
+            result += VolumeConnection(solidAbsorption, context, point, direction, distance, emission, shadows, shadowRays,
                                        primitiveTests) *
                       weight;
         }
@@ -143,7 +144,7 @@ float3 VolumeDirectLighting(DirectLightContext context, float3 point, float3 inc
                 const float phase = MediumPhase(dot(incoming, direction), context.Medium.Anisotropy);
                 const float competitor = proposal == 0 ? (importance ? phase : 1 / (4 * Pi)) : EnvironmentMapPdf(environment, direction);
                 const float weight = (nee ? MisWeight(pdf, competitor, context.TransportFlags) : 1) * phase / pdf;
-                result += VolumeConnection(context, point, direction, MaximumRayDistance,
+                result += VolumeConnection(solidAbsorption, context, point, direction, MaximumRayDistance,
                     DirectEnvironmentRadiance(context, direction), true, shadowRays, primitiveTests) * weight;
             }
         }

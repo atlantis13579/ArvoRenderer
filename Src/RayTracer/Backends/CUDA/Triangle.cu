@@ -4,7 +4,8 @@
         const PackedTriangle& triangle,
         const FrameConstants& scene,
         const Ray& ray,
-        Hit& hit)
+        Hit& hit,
+        bool nativeCandidate = false)
     {
         const Vec3 position0 = ToVec3(triangle.Position0);
         const Vec3 edge1 = ToVec3(triangle.Edge1);
@@ -32,6 +33,12 @@
         }
 
         const float barycentric0 = 1.0f - barycentric1 - barycentric2;
+        // Adjacent faces may have different normals or materials. Let the
+        // software BVH arbitrate the shared edge when roundoff can swap faces.
+        if (nativeCandidate && fminf(barycentric0, fminf(barycentric1, barycentric2)) <= 32.0f * FLT_EPSILON)
+        {
+            return false;
+        }
         const Vec3 geometricNormal = Normalize(Cross(edge1, edge2));
         Vec3 normal = geometricNormal;
         if ((triangle.Flags & 1u) != 0)

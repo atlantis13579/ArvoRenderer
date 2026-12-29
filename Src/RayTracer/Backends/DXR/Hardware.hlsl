@@ -3,6 +3,12 @@
 // https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#ray-extents
 RaytracingAccelerationStructure SceneAcceleration : register(t0);
 
+bool NeedsInstanceValidation(float3 origin, float3 direction)
+{
+    const float largest = max(abs(direction.x), max(abs(direction.y), abs(direction.z)));
+    return BoundedTransforms == 0u || any(abs(origin) > 1.e20f) || largest < 1.e-10f || largest > 1.e10f;
+}
+
 Payload CastHardwareRay(EncodedRay input)
 {
     Payload payload = MissEncodedPayload(input.Maximum);
@@ -25,15 +31,20 @@ Payload CastHardwareRay(EncodedRay input)
         conditioned.Direction = asuint(ray.Direction);
         conditioned.Minimum = asuint(ray.TMin);
         conditioned.Maximum = asuint(ray.TMax);
-        bool valid;
-        DispatchSoftwareTraversal(conditioned, true, valid);
-        if (!valid)
-            return payload;
+        if (NeedsInstanceValidation(ray.Origin, ray.Direction))
+        {
+            bool valid;
+            DispatchSoftwareTraversal(conditioned, true, valid);
+            if (!valid)
+            {
+                return payload;
+            }
+        }
         payload.DistanceBits = conditioned.Maximum;
     }
     // Each BLAS contains one geometry type. The TLAS contribution selects its
     // triangle/sphere hit group, while InstanceID addresses shared metadata.
-    TraceRay(SceneAcceleration, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, 0, 1, 0, ray, payload);
+    TraceRay(SceneAcceleration, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
     if (InstanceCount != 0 && (payload.Flags & SurfaceHitFlag) != 0u)
     {
         // Visit the closest representable layer again without accepting any hit.

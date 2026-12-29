@@ -71,7 +71,7 @@ struct Child
             throw std::runtime_error("Cannot create local worker lifetime group");
         const std::wstring wideToken = std::filesystem::u8path(token).wstring();
         std::wstring command = Quote(executable.wstring()) + L" --bind 127.0.0.1 --port " + std::to_wstring(port) +
-            L" --backend cpu --content-root " + Quote(content.wstring()) + L" --token " + Quote(wideToken);
+            L" --backend auto --content-root " + Quote(content.wstring()) + L" --token " + Quote(wideToken);
         SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         const HANDLE output = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                           &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -129,7 +129,7 @@ struct Child
                uint16_t port, const std::string& token, const std::filesystem::path& log)
     {
         std::vector<std::string> args{executable.string(), "--bind", "127.0.0.1", "--port", std::to_string(port),
-            "--backend", "cpu", "--content-root", content.string(), "--token", token};
+            "--backend", "auto", "--content-root", content.string(), "--token", token};
         std::vector<char*> argv;
         for (std::string& arg : args)
             argv.push_back(arg.data());

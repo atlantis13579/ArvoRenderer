@@ -4,6 +4,7 @@
 #include "RayTracer/Backends/CPU/EmitterEndpoint.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
+#include "RayTracer/Backends/CPU/RectLightIntersection.h"
 #include <algorithm>
 #include <cmath>
 
@@ -82,32 +83,7 @@ Float3 Emitted(const EnvironmentDistribution* environment, const PackedEmitter& 
 }
 uint32_t FindSource(const PreparedEmissionScene& scene, uint32_t primitive, bool environment)
 {
-    for (uint32_t i = 0; i < scene.Sources.size(); ++i)
-        if (environment ? scene.Sources[i].Kind == EmitterKind::Environment
-                        : (primitive != InvalidRayPrimitiveIndex && scene.Sources[i].Primitive == primitive))
-            return i;
-    return InvalidEmitterIndex;
-}
-bool RectangleHit(const PackedEmitter& source, const Ray& ray, float& distance)
-{
-    if (source.Kind != EmitterKind::Rectangle)
-        return false;
-    const float denominator = Dot(source.Direction, ray.Direction);
-    if (denominator == 0)
-        return false;
-    const float candidate = Dot(source.Direction, source.Origin - ray.Origin) / denominator;
-    if (!(candidate > ray.MinDistance && candidate < ray.MaxDistance && candidate <= distance))
-        return false;
-    const Float3 helper =
-        std::abs(source.Direction.Y) < BasisParallelThreshold ? Float3(0, 1, 0) : Float3(1, 0, 0);
-    const Float3 tangent = Normalize(Cross(helper, source.Direction)),
-                 bitangent = Cross(source.Direction, tangent);
-    const Float3 delta = ray.Origin + ray.Direction * candidate - source.Origin;
-    if (std::abs(Dot(delta, tangent)) > source.Width / 2 ||
-        std::abs(Dot(delta, bitangent)) > source.Height / 2)
-        return false;
-    distance = candidate;
-    return true;
+    return LookupEmitter(scene.Sources, environment, primitive);
 }
 struct Transport
 {
@@ -123,21 +99,7 @@ bool Visible(const Transport& transport, Float3 origin, Float3 direction, float 
 {
     transport.Statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
     Ray ray{origin, direction, RayEpsilon, distance};
-    uint64_t tests = 0;
-    bool blocked = transport.Accelerator.Occluded(ray, tests);
-    if (!blocked)
-        for (const Arvo::RayTracing::PackedEmitter& source : transport.Emitters.Sources)
-            if (source.Kind == EmitterKind::Rectangle)
-            {
-                ++tests;
-                if (RectangleHit(source, ray, distance))
-                {
-                    blocked = true;
-                    break;
-                }
-            }
-    transport.Statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
-    return !blocked;
+    return !OccludedScene(transport.Accelerator, transport.Emitters, ray, transport.Statistics);
 }
 float LightPdf(const PreparedEmissionScene& scene, uint32_t source, Float3 normal, Float3 launch,
                Float3 previous, Float3 position, bool infinite)
@@ -294,15 +256,10 @@ MetropolisPath Evaluate(const Transport& transport, const MetropolisPrimaryState
         SurfaceHit hit;
         hit.Distance = ray.MaxDistance;
         const bool found = transport.Accelerator.Intersect(ray, hit, tests);
-        float nearest = found ? hit.Distance + RayEpsilon : ray.MaxDistance;
-        uint32_t source = InvalidEmitterIndex;
-        for (uint32_t i = 0; i < transport.Emitters.Sources.size(); ++i)
-            if (transport.Emitters.Sources[i].Kind == EmitterKind::Rectangle)
-            {
-                ++tests;
-                if (RectangleHit(transport.Emitters.Sources[i], ray, nearest))
-                    source = i;
-            }
+        const bool emitterProxy = found && hit.MaterialIndex < transport.SceneData.Materials.size() &&
+            transport.SceneData.Materials[hit.MaterialIndex].SampledEmitter;
+        float nearest = found ? hit.Distance + (emitterProxy ? RayEpsilon : 0) : ray.MaxDistance;
+        uint32_t source = ClosestRectangle(transport.Emitters, ray, nearest, tests);
         transport.Statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         const bool rectangle = source != InvalidEmitterIndex;
         const bool infinite = !found && !rectangle;
@@ -491,7 +448,8 @@ MetropolisPrimaryState ProposeMetropolis(const MetropolisPrimaryState& current, 
     }
     return proposed;
 }
-bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerator, const CameraFrame& camera,
+bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerator,
+                       const PreparedEmissionScene& emitters, const CameraFrame& camera,
                            const RenderSettings& settings, LinearFilm& film, AtomicStatistics& statistics,
                            const CancellationProbe& cancellation, const MetropolisDispatcher& dispatch,
                            std::string& error)
@@ -504,7 +462,6 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
         error = "MLT requires bounded depth, fixed mutation budgets and full physical visibility.";
         return false;
     }
-    const Arvo::RayTracing::PreparedEmissionScene emitters = PrepareEmitters(scene);
     for (const Arvo::RayTracing::PackedEmitter& emitter : emitters.Sources)
         if (!(emitter.Flags & EmitterCastsShadows))
         {

@@ -47,7 +47,8 @@ namespace Arvo::Distributed::Protocol
 // Version 32 carries textured emission and material-specific emitted-radiance spectra.
 // Version 33 carries wavelength-dependent dielectric indices on both sides of a boundary.
 // Version 34 carries dielectric interior absorption per world unit.
-inline constexpr const char *Version = "36";
+// Version 37 identifies the per-patch dicing plan and transport batch bounds.
+inline constexpr const char *Version = "37";
 std::string EncodeInstanceMotions(std::vector<InstanceMotionOverride>);
 std::vector<InstanceMotionOverride> ParseInstanceMotions(const std::string&);
 void ApplyInstanceMotions(RayTracing::Scene&, const std::vector<InstanceMotionOverride>&);

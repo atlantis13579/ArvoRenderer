@@ -10,6 +10,9 @@
 #else
 #include <dlfcn.h>
 #endif
+#ifdef ARVO_OPTIX
+#include "Core/OptixPipeline.h"
+#endif
 #endif
 
 namespace Arvo::Lightmap
@@ -110,12 +113,98 @@ class Compute final:public CudaCompute
             Api.Check(Api.cuMemcpyHtoD(ptr,source.Data,bytes),"CUDA upload");
         return {reinterpret_cast<const T*>(ptr),source.Count};
     }
+    void FreeSince(size_t first) noexcept
+    {
+        while(Allocations.size()>first)
+        {
+            Api.cuMemFree(Allocations.back());
+            Allocations.pop_back();
+        }
+    }
+#ifdef ARVO_OPTIX
+    OptixDeviceContext NativeContext=nullptr;
+    Optix::Pipeline Pipeline;
+    BakeLaunch Launch{};
+    CUdeviceptr Parameters=0;
+
+    void ReleaseNative() noexcept
+    {
+        if(NativeContext)
+        {
+            Pipeline.Release();
+            optixDeviceContextDestroy(NativeContext);
+            NativeContext=nullptr;
+        }
+    }
+
+    bool PrepareNative(const Scene& scene)
+    {
+        if(!scene.Triangles.Count || scene.Triangles.Count>UINT32_MAX/3)
+        {
+            return false;
+        }
+        NativeContext=Optix::CreateHardwareContext(Context);
+        Optix::Record records[5]{};
+        if(!NativeContext || !Pipeline.Create(NativeContext,LightmapOptixPtx,"BakeFootprints",
+                                              sizeof(BakeLaunch),false,records))
+        {
+            return false;
+        }
+        const CUdeviceptr sbt=Allocate(sizeof(records));
+        Api.Check(Api.cuMemcpyHtoD(sbt,records,sizeof(records)),"Upload OptiX lightmap records");
+        Pipeline.BindRecords(sbt);
+        Launch.Job=Upload(Span<Scene>{&Gpu,1}).Data;
+        Launch.Tasks=reinterpret_cast<const Footprint*>(Tasks);
+        Launch.Estimates=reinterpret_cast<Estimate*>(Estimates);
+        Parameters=Allocate(sizeof(Launch));
+
+        std::vector<Vec3> vertices;
+        vertices.reserve(3*scene.Triangles.Count);
+        for(const Triangle& triangle:scene.Triangles)
+        {
+            for(const Vertex& vertex:triangle.Corners)
+            {
+                vertices.push_back(vertex.Position);
+            }
+        }
+        CUdeviceptr positions=0;
+        const unsigned flags=OPTIX_GEOMETRY_FLAG_NONE;
+        OptixBuildInput input{};
+        input.type=OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+        input.triangleArray.vertexBuffers=&positions;
+        input.triangleArray.numVertices=unsigned(vertices.size());
+        input.triangleArray.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
+        input.triangleArray.vertexStrideInBytes=sizeof(Vec3);
+        input.triangleArray.flags=&flags;
+        input.triangleArray.numSbtRecords=1;
+        OptixAccelBuildOptions options{};
+        options.operation=OPTIX_BUILD_OPERATION_BUILD;
+        options.buildFlags=OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+        OptixAccelBufferSizes sizes{};
+        if(optixAccelComputeMemoryUsage(NativeContext,&options,&input,1,&sizes)!=OPTIX_SUCCESS)
+        {
+            return false;
+        }
+        const CUdeviceptr output=Allocate(sizes.outputSizeInBytes);
+        const size_t temporary=Allocations.size();
+        positions=Allocate(vertices.size()*sizeof(Vec3));
+        Api.Check(Api.cuMemcpyHtoD(positions,vertices.data(),vertices.size()*sizeof(Vec3)),"Upload lightmap vertices");
+        const CUdeviceptr scratch=Allocate(sizes.tempSizeInBytes);
+        const OptixResult result=optixAccelBuild(NativeContext,nullptr,&options,&input,1,scratch,
+            sizes.tempSizeInBytes,output,sizes.outputSizeInBytes,&Launch.Geometry,nullptr,0);
+        Api.Check(Api.cuCtxSynchronize(),"Build lightmap acceleration structure");
+        FreeSince(temporary);
+        return result==OPTIX_SUCCESS;
+    }
+#endif
     void Release() noexcept
     {
         if(Pushed)
         {
-            for(CUdeviceptr p:Allocations)
-                Api.cuMemFree(p);
+#ifdef ARVO_OPTIX
+            ReleaseNative();
+#endif
+            FreeSince(0);
             if(Module)
                 Api.cuModuleUnload(Module);
             CUcontext previous=nullptr; Api.cuCtxPopCurrent(&previous); Pushed=false;
@@ -138,8 +227,6 @@ public:
             Api.Check(Api.cuDeviceGet(&Device,0),"CUDA select device");
             Api.Check(Api.cuDevicePrimaryCtxRetain(&Context,Device),"CUDA create compute context");
             Api.Check(Api.cuCtxPushCurrent(Context),"CUDA activate compute context"); Pushed=true;
-            Api.Check(Api.cuModuleLoadData(&Module,LightmapPtx),"CUDA load lightmap kernel");
-            Api.Check(Api.cuModuleGetFunction(&Kernel,Module,"BakeFootprints"),"CUDA find lightmap kernel");
             char name[256]={}; Api.Check(Api.cuDeviceGetName(name,sizeof(name),Device),"CUDA device name");
             std::cout<<"Offline CUDA compute: "<<name<<" (no graphics API)\n"<<std::flush;
             Gpu.Materials=Upload(scene.Materials); Gpu.Triangles=Upload(scene.Triangles);
@@ -155,6 +242,26 @@ public:
             }
             Gpu.Textures=Upload(Span<Image>{images.data(),uint32_t(images.size())});
             Capacity=8192; Tasks=Allocate(Capacity*sizeof(Footprint)); Estimates=Allocate(Capacity*sizeof(Estimate));
+#ifdef ARVO_OPTIX
+            const size_t shared=Allocations.size();
+            try
+            {
+                if(PrepareNative(scene))
+                {
+                    std::cout<<"Lightmap traversal: OptiX\n"<<std::flush;
+                    return;
+                }
+            }
+            catch(const std::runtime_error& error)
+            {
+                std::cerr<<error.what()<<'\n';
+            }
+            ReleaseNative();
+            FreeSince(shared);
+#endif
+            Api.Check(Api.cuModuleLoadData(&Module,LightmapPtx),"CUDA load lightmap kernel");
+            Api.Check(Api.cuModuleGetFunction(&Kernel,Module,"BakeFootprints"),"CUDA find lightmap kernel");
+            std::cout<<"Lightmap traversal: software BVH\n"<<std::flush;
         }
         catch (...)
         {
@@ -174,8 +281,26 @@ public:
         for(uint32_t first=0;first<Gpu.Options.Samples;first+=32)
         {
             uint32_t end=std::min(first+32,Gpu.Options.Samples);
-            void* arguments[]={&Gpu,&Tasks,&Estimates,&count,&first,&end};
-            Api.Check(Api.cuLaunchKernel(Kernel,(count+63)/64,1,1,64,1,1,0,nullptr,arguments,nullptr),"CUDA trace lightmap paths");
+#ifdef ARVO_OPTIX
+            if(NativeContext)
+            {
+                Launch.First=first;
+                Launch.End=end;
+                Api.Check(Api.cuMemcpyHtoD(Parameters,&Launch,sizeof(Launch)),"Upload OptiX lightmap parameters");
+                const OptixResult status=optixLaunch(Pipeline.Handle,nullptr,Parameters,sizeof(Launch),
+                                                     &Pipeline.Table,count,1,1);
+                if(status!=OPTIX_SUCCESS)
+                {
+                    throw std::runtime_error(std::string("OptiX lightmap launch failed: ")+optixGetErrorName(status));
+                }
+            }
+            else
+#endif
+            {
+                void* arguments[]={&Gpu,&Tasks,&Estimates,&count,&first,&end};
+                Api.Check(Api.cuLaunchKernel(Kernel,(count+63)/64,1,1,64,1,1,0,nullptr,arguments,nullptr),
+                          "CUDA trace lightmap paths");
+            }
             Api.Check(Api.cuCtxSynchronize(),"CUDA finish lightmap paths");
         }
         Api.Check(Api.cuMemcpyDtoH(estimates.data(),Estimates,tasks.size()*sizeof(Estimate)),"CUDA read lightmap estimates");

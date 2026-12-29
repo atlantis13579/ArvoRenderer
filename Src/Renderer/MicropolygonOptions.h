@@ -38,6 +38,7 @@ struct MicropolygonOptions
 struct MicropolygonPlan
 {
     uint64_t Fingerprint = 0;
+    // One level word per input patch, balanced to a 2:1 edge ratio.
     std::vector<uint32_t> Components;
 };
 bool ValidateMicropolygonOptions(const MicropolygonOptions&, std::string& error);

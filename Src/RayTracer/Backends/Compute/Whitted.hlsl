@@ -119,6 +119,8 @@ cbuffer Globals : register(b0)
     float LensRadius;
     float FocusDistance;
     uint SamplingSeed;
+    uint CameraInterior;
+    uint4 CameraParents[8];
 };
 
 uint Hash(uint value)
@@ -137,6 +139,8 @@ float Random01(uint seed)
 }
 
 #include "Sequence.hlsl"
+#include "InteriorLayers.hlsl"
+#include "RectLightIntersection.hlsl"
 #include "FilmMoments.hlsl"
 #include "Adaptive.hlsl"
 #include "ThinLens.hlsl"
@@ -238,7 +242,7 @@ struct WhittedBranch
     float3 Weight;
     uint Depth;
     uint IncludeRegisteredEmission;
-    uint InteriorMaterial;
+    uint InteriorMaterial, ParentLayer;
 };
 struct WhittedEvents
 {
@@ -287,9 +291,8 @@ float WhittedVisibility(SurfaceBsdf surface, float3 position, float3 direction,
 }
 float3 WhittedBeam(SurfaceBsdf surface, float3 currentAbsorption, float3 direction, float distance)
 {
-    const float3 absorption = any(surface.Material.InteriorAbsorption.xyz > 0) ?
-        (dot(surface.GeometricNormal, direction) < 0 ? surface.Material.InteriorAbsorption.xyz : 0.0f.xxx) :
-        currentAbsorption;
+    const float3 absorption = surface.Material.Model == MaterialDielectric &&
+        dot(surface.GeometricNormal, direction) < 0 ? surface.Material.InteriorAbsorption.xyz : currentAbsorption;
     return exp(-distance * absorption);
 }
 float3 WhittedDiffuseLight(SurfaceBsdf surface, float3 position, float3 direction, float3 radiance,
@@ -614,12 +617,14 @@ void TracePixelsKernel(
             // A depth-first traversal stores one deferred sibling per level.
             // Host validation and this shader share the capacity bound; no branch
             // is discarded for low energy, and total work can grow exponentially.
+            InteriorLayers layers = (InteriorLayers)0;
             WhittedBranch pending[WhittedBranchCapacity];
             WhittedBranch root = (WhittedBranch)0;
             root.Ray = ray;
             root.Weight = 1.0f.xxx;
             root.IncludeRegisteredEmission = 1u;
-            root.InteriorMaterial = InvalidPrimitiveIndex;
+            root.InteriorMaterial = CameraInterior;
+            root.ParentLayer = 0;
             pending[0] = root;
             uint pendingCount = 1;
             [loop]
@@ -639,12 +644,24 @@ void TracePixelsKernel(
                 hit.TexCoord = 0.0f.xx;
                 hit.HasTexCoord = 0u;
                 const bool found = IntersectScene(ray, false, hit, primitiveTests);
-                if (bounce == 0 && found && hit.FrontFace == 0 &&
+                float segmentEnd = found ? hit.Distance : ray.MaximumDistance;
+                const uint rectangle = IntersectRectLights(ray.Origin, ray.Direction, ray.MinimumDistance, segmentEnd);
+                if (interiorMaterial == ~0u && found && hit.FrontFace == 0 &&
                     any(Materials[hit.MaterialIndex].InteriorAbsorption.xyz > 0))
                     interiorMaterial = hit.MaterialIndex;
                 const float3 absorption = interiorMaterial == InvalidPrimitiveIndex ? 0.0f.xxx :
                     Materials[interiorMaterial].InteriorAbsorption.xyz;
-                throughput *= exp(-absorption * (found ? hit.Distance : ray.MaximumDistance));
+                throughput *= exp(-absorption * segmentEnd);
+                if (rectangle != ~0u)
+                {
+                    if (branch.IncludeRegisteredEmission != 0u)
+                    {
+                        const PackedLight source = Lights[rectangle];
+                        const float scale = source.Intensity / (source.Width * source.Height);
+                        radiance += throughput * source.Color * scale;
+                    }
+                    continue;
+                }
                 if (!found)
                 {
                     if (branch.IncludeRegisteredEmission != 0u || !HasEnvironmentMap())
@@ -664,12 +681,16 @@ void TracePixelsKernel(
                 const float3 viewDirection = normalize(-ray.Direction);
                 if (material.Model != MaterialLegacy)
                 {
+                    const uint exterior = material.Model == MaterialDielectric && !hit.FrontFace ?
+                        CameraParent(layers, branch.ParentLayer) : interiorMaterial;
+                    const float3 exteriorAbsorption = exterior == ~0u ? 0.0f.xxx :
+                        Materials[exterior].InteriorAbsorption.xyz;
                     const SurfaceBsdf surfaceBsdf = MakeSurfaceBsdf(material, hit, viewDirection, surface);
                     const WhittedEvents events = WhittedDeltaEvents(surfaceBsdf);
                     const float3 emission = branch.IncludeRegisteredEmission != 0u || material.SampledEmitter == 0u
                         ? material.Emission.xyz : 0.0f.xxx;
                     radiance += throughput * (emission + WhittedPhysicalLighting(surfaceBsdf, events,
-                        position, shadowRays, primitiveTests, samples, bounce, absorption));
+                        position, shadowRays, primitiveTests, samples, bounce, exteriorAbsorption));
                     if (bounce == MaxReflectionBounces)
                         continue;
                     [unroll]
@@ -689,10 +710,13 @@ void TracePixelsKernel(
                         continuation.Weight = weight;
                         continuation.Depth = bounce + 1;
                         continuation.IncludeRegisteredEmission = 0u;
-                        continuation.InteriorMaterial =
-                            (event.Event & ScatteringTransmission) != 0u &&
-                            any(material.InteriorAbsorption.xyz > 0) ?
-                            (hit.FrontFace != 0 ? hit.MaterialIndex : InvalidPrimitiveIndex) : interiorMaterial;
+                        continuation.InteriorMaterial = interiorMaterial;
+                        continuation.ParentLayer = branch.ParentLayer;
+                        if ((event.Event & ScatteringTransmission) != 0)
+                        {
+                            CrossCameraInterior(layers, continuation.InteriorMaterial, continuation.ParentLayer,
+                                                bounce, hit.FrontFace != 0, hit.MaterialIndex);
+                        }
                         pending[pendingCount++] = continuation;
                         IncrementCounter(reflectionRays);
                     }
@@ -832,6 +856,7 @@ void TracePixelsKernel(
                 continuation.Depth = bounce + 1;
                 continuation.IncludeRegisteredEmission = 1u;
                 continuation.InteriorMaterial = interiorMaterial;
+                continuation.ParentLayer = branch.ParentLayer;
                 pending[pendingCount++] = continuation;
                 IncrementCounter(reflectionRays);
             }

@@ -210,7 +210,9 @@ RayData GiRay(GiSurface surface, bool front, float3 direction)
 uint GiRectangle(RayData ray, double maximum, out bool front, out double distance, inout uint2 tests)
 {
     uint nearest = GiInvalid; distance = maximum; front = false;
-    [loop] for (uint i = 0; i < GiSourceCount; ++i)
+    [loop] for (uint i = EmitterGroupBegin(Emitters, GiSourceCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, GiSourceCount, PackedEmitterEnvironment);
+         i < rectangleEnd; ++i)
     {
         PackedEmitter source = Emitters[i];
         if (source.Kind != PackedEmitterRectangle)
@@ -562,6 +564,7 @@ SampleContext GiBakeSample(uint identity, uint side, uint sample, uint count)
 {
     SampleContext result = MakeSampleContext(identity, side, GiSurfaceCount, sample, count, SamplingSequence, SamplingSeed);
     result.PixelSeed = Hash(result.PixelSeed ^ Hash(GiSeed) ^ Hash(GiOrder) ^ GiBakeDomain);
+    result.SamplingSeed ^= Hash(GiSeed) ^ Hash(GiOrder) ^ GiBakeDomain ^ Hash(identity >> 14u);
     return result;
 }
 [numthreads(GiThreads, 1, 1)]
@@ -653,6 +656,7 @@ double3 GiCameraSample(uint x, uint y, uint sampleIndex, inout GiStatistics coun
     ray.MinimumDistance = RayEpsilon; ray.MaximumDistance = MaximumRayDistance;
     ApplyThinLens(ray, Sample2D(random, LensSampleDimension));
     random.PixelSeed = Hash(random.PixelSeed ^ Hash(GiSeed) ^ GiGatherDimension);
+    random.SamplingSeed ^= Hash(GiSeed) ^ GiGatherDimension;
     HitData hit = (HitData)0; hit.Distance = ray.MaximumDistance;
     IncrementCounter(counters.Primary);
     bool found = IntersectScene(ray, false, hit, counters.Tests);

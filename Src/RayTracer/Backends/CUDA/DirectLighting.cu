@@ -30,9 +30,8 @@ __device__ Vec3 PhysicalMediumBeam(const PhysicalScene& scene, const PhysicalSur
     const float meanFreePath = boundaryMeanFreePath > 0
         ? (Dot(surface.Geometry, direction) < 0 ? boundaryMeanFreePath : 0) : currentInterior;
     const Vec3 boundaryAbsorption = ToVec3(surface.Material.InteriorAbsorption);
-    const bool absorbing = boundaryAbsorption.X > 0 || boundaryAbsorption.Y > 0 || boundaryAbsorption.Z > 0;
-    const Vec3 absorption = absorbing ?
-        (Dot(surface.Geometry, direction) < 0 ? boundaryAbsorption : Vec3{}) : currentAbsorption;
+    const Vec3 absorption = surface.Material.Model == DielectricMaterial &&
+        Dot(surface.Geometry, direction) < 0 ? boundaryAbsorption : currentAbsorption;
     const Vec3 beer{expf(-distance * absorption.X), expf(-distance * absorption.Y),
                     expf(-distance * absorption.Z)};
     if (meanFreePath > 0)

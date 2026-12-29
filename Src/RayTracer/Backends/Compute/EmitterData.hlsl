@@ -24,3 +24,59 @@ struct PackedEmitter
     uint MaterialIndex;
     float SelectionProbability;
 };
+
+// Analytic groups precede the optional environment. The geometry suffix is
+// ordered by virtual primitive ID even across instances and mixed shape types.
+uint EmitterGroupBegin(StructuredBuffer<PackedEmitter> sources, uint count, uint group)
+{
+    uint first = 0, last = count;
+    while (first < last)
+    {
+        const uint middle = first + (last - first) / 2;
+        if (sources[middle].Kind < group)
+        {
+            first = middle + 1;
+        }
+        else
+        {
+            last = middle;
+        }
+    }
+    return first;
+}
+
+uint LookupEmitter(StructuredBuffer<PackedEmitter> sources, uint count, bool environment, uint primitive)
+{
+    if (environment)
+    {
+        const uint index = EmitterGroupBegin(sources, count, PackedEmitterEnvironment);
+        if (index < count && sources[index].Kind == PackedEmitterEnvironment)
+        {
+            return index;
+        }
+        return ~0u;
+    }
+    if (primitive == ~0u)
+    {
+        return ~0u;
+    }
+    uint first = 0, last = count;
+    while (first < last)
+    {
+        const uint middle = first + (last - first) / 2;
+        const uint id = sources[middle].Primitive;
+        if (id == primitive)
+        {
+            return middle;
+        }
+        if (id == ~0u || id < primitive)
+        {
+            first = middle + 1;
+        }
+        else
+        {
+            last = middle;
+        }
+    }
+    return ~0u;
+}

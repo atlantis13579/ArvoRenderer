@@ -35,3 +35,12 @@ float2 Sample2D(SampleContext context, uint dimension)
     default: return float2(0.0f); // Invalid selections are rejected before dispatch.
     }
 }
+
+float2 CameraRasterSample(SampleContext samples)
+{
+    if (samples.SampleCount == 1 && samples.Sequence == IndependentSequence && samples.SamplingSeed == 0)
+    {
+        return float2(0.5f, 0.5f);
+    }
+    return Sample2D(samples, 0u);
+}

@@ -1,5 +1,6 @@
 #include "RayTracer/Backends/CPU/VolumeLighting.h"
 #include "EnvironmentMap.h"
+#include "RayTracer/Backends/CPU/InteriorAbsorption.h"
 #include "RayTracer/Backends/CPU/HomogeneousMedium.h"
 #include "RayTracer/Backends/CPU/SpectralTransport.h"
 #include <algorithm>
@@ -17,11 +18,15 @@ struct VolumeIncident
     AtomicStatistics& Statistics;
     const SceneAccelerator& Accelerator;
     const SampleContext& Samples;
+    Float3 SolidAbsorption;
 
     Float3 operator()(Float3 direction, float distance, Float3 emitted, bool shadows) const
     {
         Ray connection{Position, direction, 0, distance};
-        const Float3 beam = MediumTransmittance(Medium, connection, distance);
+        // A bounded fog volume need not extend to the light. Absorption
+        // by the enclosing solid applies to the entire connection.
+        const Float3 beam = Multiply(MediumTransmittance(Medium, connection, distance),
+                                     InteriorTransmittance(SolidAbsorption, distance));
         float visible = 1;
         if (shadows && Settings.ShadowsEnabled && Settings.ShadowStrength > 0)
         {
@@ -43,12 +48,13 @@ struct VolumeIncident
 Float3 VolumeDirectLighting(const Scene& scene, const SceneAccelerator& accelerator, Float3 position,
                             Float3 incoming, const RenderSettings& settings, AtomicStatistics& statistics,
                             const CancellationProbe& cancellation, const SampleContext& samples,
-                            uint32_t bounce, const SpectralPath* spectral, const MediumOptions* activeMedium)
+                            uint32_t bounce, const SpectralPath* spectral, const MediumOptions* activeMedium,
+                            Float3 solidAbsorption)
 {
     const MediumOptions medium = activeMedium ? *activeMedium :
         spectral && spectral->Enabled() ? spectral->Medium() : settings.Medium;
     Float3 result;
-    const VolumeIncident incident{position, medium, settings, statistics, accelerator, samples};
+    const VolumeIncident incident{position, medium, settings, statistics, accelerator, samples, solidAbsorption};
     for (const Arvo::RayTracing::DirectionalLight& light : scene.DirectionalLights)
     {
         const Float3 lightColor = spectral ? spectral->DirectionalColor(scene, light) : light.Color;

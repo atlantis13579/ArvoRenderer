@@ -13,6 +13,7 @@
 // Interior collisions occupy the same fixed path slots and use a normalized
 // three-dimensional kernel with extinction compensation at camera collisions.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -47,6 +48,7 @@ constexpr unsigned SecondDimensionScramble = 0x68bc21ebu;
 constexpr unsigned EmissionSourceDomain = 0x50485352u, EmissionPositionDomain = 0x5048504fu;
 constexpr unsigned EmissionDirectionDomain = 0x50484449u, BounceDomain = 0x9e3779b9u;
 constexpr unsigned ScatterDomain = 0x53434154u, LobeDomain = 0x4c4f4245u, RouletteDomain = 0x52554c45u;
+constexpr unsigned InteriorFlightDomain = 0x464c4954u;
 constexpr unsigned CameraDomain = 0x43414d45u, ApertureDomain = 0x41504552u;
 constexpr double KernelPi = 3.1415926535897932384626433832795;
 constexpr double MinimumNormalAlignment = 0.9, MaximumNormalSeparation = 0.1;
@@ -117,10 +119,11 @@ struct alignas(16) FrameConstants
     unsigned* InstanceError;
     float LensRadius, FocusDistance;
     unsigned int SamplingSeed;
-    unsigned int SamplingPadding[3];
-        const PackedMaterial* SurfaceMaterials;
-        const PackedTexture* SurfaceTextureDescriptors;
-        const unsigned* SurfaceTextureTexels;
+    unsigned int CameraInterior, SamplingPadding[2];
+    const PackedMaterial* SurfaceMaterials;
+    const PackedTexture* SurfaceTextureDescriptors;
+    const unsigned* SurfaceTextureTexels;
+    unsigned CameraParents[32];
 };
 struct alignas(16) GroupStatistics
 {
@@ -141,7 +144,7 @@ struct Hit
     float TexCoordX, TexCoordY;
     unsigned HasTexCoord, PrimitiveIndex;
 };
-static_assert(sizeof(FrameConstants) == 304 && offsetof(FrameConstants, InstanceRecords) == 224);
+static_assert(sizeof(FrameConstants) == 432 && offsetof(FrameConstants, CameraParents) == 296 && offsetof(FrameConstants, InstanceRecords) == 224);
 static_assert(sizeof(PackedTriangle) == 192 && sizeof(PackedMaterial) == 176);
 
 __device__ Vec3 Vector(float3 v)
@@ -216,6 +219,7 @@ __device__ float Random01(unsigned seed)
     return float(Hash(seed) & MantissaMask) / MantissaRange;
 }
 #include "Sequence.cu"
+#include "InteriorLayers.cu"
 #include "SurfaceTextures.cu"
 #include "EmitterTextures.cu"
 #include "Triangle.cu"
@@ -341,7 +345,9 @@ __device__ Intersection Trace(const SceneView& scene, const Ray& ray, GroupStati
                        scene.Materials[endpoint.Surface.MaterialIndex].SampledEmitter != 0;
     float nearest = endpoint.Geometry ? endpoint.Surface.Distance + (proxy ? RayEpsilon : 0)
                                      : ray.MaximumDistance;
-    for (unsigned i = 0; i < scene.Control.EmitterCount; ++i)
+    for (unsigned i = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Rectangle),
+         rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Environment);
+         i < rectangleEnd; ++i)
         if (Rectangle(scene.Emitters[i], ray, nearest))
             endpoint.Source = i;
     if (endpoint.Source != P::Invalid)
@@ -352,17 +358,7 @@ __device__ Intersection Trace(const SceneView& scene, const Ray& ray, GroupStati
     }
     if (endpoint.Geometry)
         endpoint.Position = Add(ray.Origin, Multiply(ray.Direction, endpoint.Surface.Distance));
-    for (unsigned i = 0; i < scene.Control.EmitterCount; ++i)
-    {
-        const ArvoCudaEndpoint::PackedEmitter& source = scene.Emitters[i];
-        if (endpoint.Geometry
-                ? source.Primitive != P::Invalid && source.Primitive == endpoint.Surface.PrimitiveIndex
-                : source.Kind == ArvoCudaEndpoint::Environment)
-        {
-            endpoint.Source = i;
-            break;
-        }
-    }
+    endpoint.Source = LookupEmitter(scene.Emitters, scene.Control.EmitterCount, !endpoint.Geometry, endpoint.Surface.PrimitiveIndex);
     return endpoint;
 }
 __device__ Vec3 Radiance(const SceneView& scene, const Emitter& source, Vec3 direction)
@@ -412,7 +408,12 @@ __device__ void Emit(const SceneView& scene, unsigned path, P::Photon* photons, 
     Ray ray{Displaced(Vector(light.Emission.Origin), Vector(light.Emission.Normal), direction), direction,
             RayEpsilon, MaximumRayDistance};
     bool deltaPrefix = true;
-    unsigned interiorMaterial = P::Invalid;
+    InteriorLayers layers;
+    unsigned parentLayer = 0;
+    const ArvoCudaEndpoint::PackedEmitter& originEmitter = scene.Emitters[light.EmitterIndex];
+    unsigned interiorMaterial = originEmitter.Kind == ArvoCudaEndpoint::Point ||
+        originEmitter.Kind == ArvoCudaEndpoint::Rectangle ? originEmitter.MaterialIndex : ~0u;
+    unsigned nextLayer = interiorMaterial != ~0u ? originEmitter.Instance : ~0u;
     for (unsigned depth = 0; depth < control.SlotsPerPath; ++depth)
     {
         if (!Valid(flux))
@@ -430,7 +431,7 @@ __device__ void Emit(const SceneView& scene, unsigned path, P::Photon* photons, 
             atomicOr(scene.Error, P::InvalidConfiguration);
             return;
         }
-        if (depth == 0 && hit.Geometry && !hit.Surface.FrontFace &&
+        if (interiorMaterial == ~0u && hit.Geometry && !hit.Surface.FrontFace &&
             (scene.Materials[hit.Surface.MaterialIndex].Optical.W > 0 ||
              scene.Materials[hit.Surface.MaterialIndex].InteriorAbsorption.X > 0 ||
              scene.Materials[hit.Surface.MaterialIndex].InteriorAbsorption.Y > 0 ||
@@ -452,9 +453,9 @@ __device__ void Emit(const SceneView& scene, unsigned path, P::Photon* photons, 
                                 interior.AlbedoReflectivity.Y * interior.ConductorExtinction.W,
                                 interior.AlbedoReflectivity.Z * interior.ConductorExtinction.W),
                     Native(ray.Direction), boundary,
-                    PhotonVariates(control, path, bounce ^ LobeDomain).x);
+                    PhotonVariates(control, path, bounce ^ InteriorFlightDomain).x);
             }
-            flux = Multiply(flux, Vector(flight.Weight));
+            // Store incident flux before applying the local albedo.
             flux = Multiply(flux, Vec3{expf(-interior.InteriorAbsorption.X * flight.Distance),
                                         expf(-interior.InteriorAbsorption.Y * flight.Distance),
                                         expf(-interior.InteriorAbsorption.Z * flight.Distance)});
@@ -488,7 +489,7 @@ __device__ void Emit(const SceneView& scene, unsigned path, P::Photon* photons, 
                     atomicOr(scene.Error, P::NumericalFailure);
                     return;
                 }
-                flux = Multiply(flux, phase.Weight);
+                flux = Multiply(Multiply(flux, Vector(flight.Weight)), phase.Weight);
                 if ((scene.Frame.TransportFlags & RouletteBit) && depth + 1 >= scene.Frame.RouletteStartDepth)
                 {
                     const float survival = Survival(flux);
@@ -544,10 +545,16 @@ __device__ void Emit(const SceneView& scene, unsigned path, P::Photon* photons, 
         }
         ray.Origin = PhysicalRayOrigin(surface, hit.Position, event.Direction);
         ray.Direction = event.Direction;
-        if ((surface.Material.Optical.W > 0 || surface.Material.InteriorAbsorption.X > 0 ||
-             surface.Material.InteriorAbsorption.Y > 0 || surface.Material.InteriorAbsorption.Z > 0) &&
-            (event.Event & ArvoCuda::ScatteringTransmission) != 0)
-            interiorMaterial = hit.Surface.FrontFace ? hit.Surface.MaterialIndex : P::Invalid;
+        if ((event.Event & ArvoCuda::ScatteringTransmission) != 0)
+        {
+            if (CrossInterior(layers, interiorMaterial, parentLayer, depth,
+                              hit.Surface.FrontFace, hit.Surface.MaterialIndex) && nextLayer != ~0u)
+            {
+                const ArvoCudaEndpoint::PackedEmitter& layer = scene.Emitters[nextLayer];
+                interiorMaterial = layer.MaterialIndex;
+                nextLayer = layer.Instance;
+            }
+        }
     }
 }
 
@@ -702,7 +709,7 @@ __device__ Vec3 VolumeDensity(const SceneView& scene, const P::Photon* photons, 
             }
     return {float(red), float(green), float(blue)};
 }
-__device__ Vec3 Direct(const SceneView& scene, const SampleContext& sequence, unsigned domain, Vec3 point,
+__device__ Vec3 Direct(Vec3 exteriorAbsorption, const SceneView& scene, const SampleContext& sequence, unsigned domain, Vec3 point,
                        const PhysicalSurface& surface, const Hit* subsurfaceBoundary,
                        GroupStatistics& statistics)
 {
@@ -729,7 +736,7 @@ __device__ Vec3 Direct(const SceneView& scene, const SampleContext& sequence, un
         geometry =
             (pointLight ? 1 : fabs(double(Dot(Vector(emitted.Normal), incoming)))) / (distance * distance);
     }
-    const bool transmitted = subsurfaceBoundary &&
+    const bool transmitted = surface.Material.Optical.W > 0 &&
         (subsurfaceBoundary->FrontFace ? Dot(incoming, subsurfaceBoundary->GeometricNormal) < 0
                                        : Dot(incoming, subsurfaceBoundary->GeometricNormal) > 0);
     if (transmitted && !pointLight && !(emitted.Flags & ArvoCudaEmission::DeltaDirection))
@@ -745,11 +752,16 @@ __device__ Vec3 Direct(const SceneView& scene, const SampleContext& sequence, un
     Vec3 value{float(double(scattering.Value.X) * emission.X * weight),
                float(double(scattering.Value.Y) * emission.Y * weight),
                float(double(scattering.Value.Z) * emission.Z * weight)};
-    if (transmitted && subsurfaceBoundary->FrontFace && pointLight)
     {
-        const Vec3 separation = Subtract(Vector(emitted.Origin), point);
-        value = Multiply(value, expf(-norm3df(separation.X, separation.Y, separation.Z) /
-            surface.Material.Optical.W));
+        const bool inside = surface.Material.Model == DielectricMaterial && Dot(incoming, subsurfaceBoundary->GeometricNormal) < 0;
+        const Vec3 absorption = inside ? ToVec3(surface.Material.InteriorAbsorption) : exteriorAbsorption;
+        const Vec3 gap = Subtract(Vector(emitted.Origin), point);
+        const float length = infinite ? MaximumRayDistance : norm3df(gap.X, gap.Y, gap.Z);
+        const float scatter = inside && surface.Material.Optical.W > 0 ? length / surface.Material.Optical.W : 0;
+        const Vec3 beam{expf(-scatter - length * absorption.X),
+                        expf(-scatter - length * absorption.Y),
+                        expf(-scatter - length * absorption.Z)};
+        value = Multiply(value, beam);
     }
     if (!Valid(value) || !Positive(value))
         return value;
@@ -773,7 +785,9 @@ __device__ Vec3 Direct(const SceneView& scene, const SampleContext& sequence, un
                        true, occluder, statistics.PrimitiveTests))
         return {};
     float closest = shadow.MaximumDistance;
-    for (unsigned source = 0; source < scene.Control.EmitterCount; ++source)
+    for (unsigned source = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Rectangle),
+         rectangleEnd = EmitterGroupBegin(scene.Emitters, scene.Control.EmitterCount, ArvoCudaEndpoint::Environment);
+         source < rectangleEnd; ++source)
         if (Rectangle(scene.Emitters[source], shadow, closest))
             return {};
     return value;
@@ -783,7 +797,9 @@ __device__ Vec3 Camera(const SceneView& scene, const P::Photon* photons, const u
 {
     Vec3 result{}, throughput{1, 1, 1};
     float etaScale = 1;
-    unsigned interiorMaterial = P::Invalid;
+    InteriorLayers layers;
+    unsigned parentLayer = 0;
+    unsigned interiorMaterial = scene.Frame.CameraInterior;
     for (unsigned depth = 0; depth <= scene.Control.SlotsPerPath; ++depth)
     {
         if (!Valid(throughput) || !isfinite(etaScale))
@@ -804,7 +820,7 @@ __device__ Vec3 Camera(const SceneView& scene, const P::Photon* photons, const u
             atomicOr(scene.Error, P::InvalidConfiguration);
             return {};
         }
-        if (depth == 0 && hit.Geometry && !hit.Surface.FrontFace &&
+        if (interiorMaterial == ~0u && hit.Geometry && !hit.Surface.FrontFace &&
             (scene.Materials[hit.Surface.MaterialIndex].Optical.W > 0 ||
              scene.Materials[hit.Surface.MaterialIndex].InteriorAbsorption.X > 0 ||
              scene.Materials[hit.Surface.MaterialIndex].InteriorAbsorption.Y > 0 ||
@@ -825,7 +841,7 @@ __device__ Vec3 Camera(const SceneView& scene, const P::Photon* photons, const u
                     make_float3(interior.AlbedoReflectivity.X * interior.ConductorExtinction.W,
                                 interior.AlbedoReflectivity.Y * interior.ConductorExtinction.W,
                                 interior.AlbedoReflectivity.Z * interior.ConductorExtinction.W),
-                    Native(ray.Direction), boundary, Sample2D(sequence, domain ^ LobeDomain).x);
+                    Native(ray.Direction), boundary, Sample2D(sequence, domain ^ InteriorFlightDomain).x);
             }
             throughput = Multiply(throughput, Vector(flight.Weight));
             throughput = Multiply(throughput, Vec3{expf(-interior.InteriorAbsorption.X * flight.Distance),
@@ -856,16 +872,17 @@ __device__ Vec3 Camera(const SceneView& scene, const P::Photon* photons, const u
         float mirror;
         PhysicalSurface surface =
             Scattering(scene, hit, Multiply(ray.Direction, -1), ArvoCuda::TransportRadiance, mirror);
-        const bool subsurfaceTransmission =
-            (surface.Material.Optical.W > 0 || surface.Material.InteriorAbsorption.X > 0 ||
-             surface.Material.InteriorAbsorption.Y > 0 || surface.Material.InteriorAbsorption.Z > 0) &&
-            !PhysicalDelta(surface);
+        const unsigned exterior = surface.Material.Model == DielectricMaterial && !hit.Surface.FrontFace ?
+            CameraParent(layers, parentLayer, scene.Frame.CameraParents) : interiorMaterial;
+        const Vec3 exteriorAbsorption = exterior == ~0u ? Vec3{} :
+            ToVec3(scene.Materials[exterior].InteriorAbsorption);
+        const bool subsurfaceTransmission = surface.Material.Optical.W > 0 && !PhysicalDelta(surface);
         if (!PhysicalDelta(surface) && mirror < 1)
         {
             Vec3 illumination = Density(scene, photons, heads, hit, surface, depth);
             if (scene.Frame.TransportFlags & NeeBit)
-                illumination = Add(illumination, Direct(scene, sequence, domain, hit.Position, surface,
-                    subsurfaceTransmission ? &hit.Surface : nullptr, statistics));
+                illumination = Add(illumination, Direct(exteriorAbsorption, scene, sequence, domain, hit.Position, surface,
+                    &hit.Surface, statistics));
             result = Add(result, Multiply(Multiply(throughput, illumination), 1 - mirror));
         }
         PhysicalSample event{};
@@ -900,16 +917,17 @@ __device__ Vec3 Camera(const SceneView& scene, const P::Photon* photons, const u
         }
         ray.Origin = PhysicalRayOrigin(surface, hit.Position, event.Direction);
         ray.Direction = event.Direction;
-        if ((surface.Material.Optical.W > 0 || surface.Material.InteriorAbsorption.X > 0 ||
-             surface.Material.InteriorAbsorption.Y > 0 || surface.Material.InteriorAbsorption.Z > 0) &&
-            (event.Event & ArvoCuda::ScatteringTransmission) != 0)
-            interiorMaterial = hit.Surface.FrontFace ? hit.Surface.MaterialIndex : P::Invalid;
+        if ((event.Event & ArvoCuda::ScatteringTransmission) != 0)
+        {
+            CrossCameraInterior(layers, interiorMaterial, parentLayer, depth,
+                                hit.Surface.FrontFace, hit.Surface.MaterialIndex, scene.Frame.CameraParents);
+        }
     }
     return result;
 }
 } // namespace
 
-extern "C" __global__ void PhotonEmitKernel(const PackedAccelerationNode* nodes,
+ARVO_KERNEL void PhotonEmitKernel(const PackedAccelerationNode* nodes,
                                             const PackedPrimitiveRef* references,
                                             const PackedTriangle* triangles, const PackedSphere* spheres,
                                             const PackedMaterial* materials, const PackedTexture* textures,
@@ -917,7 +935,7 @@ extern "C" __global__ void PhotonEmitKernel(const PackedAccelerationNode* nodes,
                                             const FrameConstants* frame, const P::Controls* controls,
                                             P::Photon* photons, GroupStatistics* statistics, unsigned* error)
 {
-    unsigned lane = blockIdx.x * blockDim.x + threadIdx.x, path = controls->Begin + lane;
+    unsigned lane = TransportLane(), path = controls->Begin + lane;
     if (lane >= controls->Count || path >= controls->PhotonPaths)
         return;
     statistics[lane] = {};
@@ -929,10 +947,10 @@ extern "C" __global__ void PhotonEmitKernel(const PackedAccelerationNode* nodes,
                           texels, emitters,   *frame,    *controls, error};
     Emit(scene, path, photons, statistics[lane]);
 }
-extern "C" __global__ void PhotonIndexKernel(const P::Controls* controls, P::Photon* photons, unsigned* heads,
+ARVO_KERNEL void PhotonIndexKernel(const P::Controls* controls, P::Photon* photons, unsigned* heads,
                                              unsigned* error)
 {
-    unsigned lane = blockIdx.x * blockDim.x + threadIdx.x, slot = controls->Begin + lane;
+    unsigned lane = TransportLane(), slot = controls->Begin + lane;
     if (lane >= controls->Count || slot >= controls->PhotonPaths * controls->SlotsPerPath ||
         !photons[slot].Kind)
         return;
@@ -941,7 +959,7 @@ extern "C" __global__ void PhotonIndexKernel(const P::Controls* controls, P::Pho
     // No thread traverses a partially published list during this construction.
     photons[slot].Next = atomicExch(heads + Bucket(cell, controls->BucketCount), slot);
 }
-extern "C" __global__ void PhotonCameraKernel(const PackedAccelerationNode* nodes,
+ARVO_KERNEL void PhotonCameraKernel(const PackedAccelerationNode* nodes,
                                               const PackedPrimitiveRef* references,
                                               const PackedTriangle* triangles, const PackedSphere* spheres,
                                               const PackedMaterial* materials, const PackedTexture* textures,
@@ -950,7 +968,7 @@ extern "C" __global__ void PhotonCameraKernel(const PackedAccelerationNode* node
                                               const P::Photon* photons, const unsigned* heads, Vec4* film,
                                               unsigned* counts, GroupStatistics* statistics, unsigned* error)
 {
-    unsigned lane = blockIdx.x * blockDim.x + threadIdx.x, pixel = controls->Begin + lane;
+    unsigned lane = TransportLane(), pixel = controls->Begin + lane;
     if (lane >= controls->Count || pixel >= frame->Width * frame->Height)
         return;
     statistics[lane] = {};
@@ -959,7 +977,7 @@ extern "C" __global__ void PhotonCameraKernel(const PackedAccelerationNode* node
     unsigned x = pixel % frame->Width + frame->TileX, y = pixel / frame->Width + frame->TileY;
     SampleContext sequence = MakeSampleContext(x, y, frame->FullWidth, controls->Sample, frame->TotalSamples,
                                       frame->SamplingSequence, frame->SamplingSeed);
-    float2 jitter = Sample2D(sequence, CameraDomain);
+    float2 jitter = CameraRasterSample(sequence);
     float2 raster = ArvoCudaCamera::PixelRaster(x, y, frame->FullWidth, frame->FullHeight, jitter);
     const ArvoCudaCamera::Frame sensor{Native(frame->CameraPosition),
                                        Native(frame->CameraForward),
@@ -988,3 +1006,7 @@ extern "C" __global__ void PhotonCameraKernel(const PackedAccelerationNode* node
     if (!Valid(ToVec3(film[pixel])) || !isfinite(film[pixel].W))
         atomicOr(error, P::NumericalFailure);
 }
+
+ARVO_RAYGEN(PhotonEmitKernel)
+
+ARVO_RAYGEN(PhotonCameraKernel)

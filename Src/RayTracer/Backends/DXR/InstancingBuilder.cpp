@@ -283,6 +283,21 @@ class Construction
         {
             if (i % CancellationStride == 0 && Stop())
                 return false;
+            const Pending& placement = PendingInstances[i];
+            if (placement.Instance.Motion.Enabled)
+            {
+                Output.BoundedTransforms = false;
+            }
+            // A well-conditioned, bounded transform keeps ordinary rays in
+            // float range in both directions. Retain the full check otherwise.
+            for (size_t j = 0; j < 12; ++j)
+            {
+                if (std::abs(placement.Transform[j]) > 1.e6 || std::abs(placement.Instance.Inverse[j]) > 1.e6)
+                {
+                    Output.BoundedTransforms = false;
+                    break;
+                }
+            }
             Output.Records.push_back(PendingInstances[i].Instance);
             Output.Transforms.push_back(PendingInstances[i].Transform);
         }

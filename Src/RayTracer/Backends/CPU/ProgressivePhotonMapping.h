@@ -1,4 +1,5 @@
 #pragma once
+#include "Renderer/EmitterData.h"
 #include "RayTracer/Backends/CPU/CpuTransport.h"
 #include <array>
 
@@ -14,7 +15,8 @@ struct ProgressivePhotonPixel
 void AdvanceProgressivePhotonPixel(ProgressivePhotonPixel&, uint64_t arrivals,
                                    const std::array<double, 3>& weightedFlux, double alpha);
 using ProgressivePhotonDispatcher = std::function<void(uint32_t, const std::function<void(uint32_t)>&)>;
-bool RenderProgressivePhotonFrame(const Scene&, const SceneAccelerator&, const CameraFrame&,
+bool RenderProgressivePhotonFrame(const Scene&, const SceneAccelerator&,
+                       const PreparedEmissionScene&, const CameraFrame&,
                                   const RenderSettings&, LinearFilm&, AtomicStatistics&,
                                   const CancellationProbe&, const ProgressivePhotonDispatcher&,
                                   std::string& error);

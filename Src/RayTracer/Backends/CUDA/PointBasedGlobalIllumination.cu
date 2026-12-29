@@ -9,6 +9,7 @@
 // Sample windows bound kernel duration. Finish every window/surfel of an order
 // before swapping the immutable previous-order buffer with the next buffer.
 #include <cuda_runtime.h>
+#include "Transport.cuh"
 #include "TextureTexels.cuh"
 #include "EnvironmentMap.cuh"
 #include <math_constants.h>
@@ -346,7 +347,9 @@ struct RectHit
 __device__ RectHit Rectangle(const World& world, Ray ray, double maximum, unsigned long long& tests)
 {
     RectHit hit;
-    for (unsigned source = 0; source < world.Control.Sources; ++source)
+    for (unsigned source = EmitterGroupBegin(world.Sources, world.Control.Sources, ArvoCudaEndpoint::Rectangle),
+         rectangleEnd = EmitterGroupBegin(world.Sources, world.Control.Sources, ArvoCudaEndpoint::Environment);
+         source < rectangleEnd; ++source)
     {
         const ArvoCudaEndpoint::PackedEmitter& emitter = world.Sources[source];
         if (emitter.Kind != E::Rectangle)
@@ -462,7 +465,7 @@ __device__ SampleContext BakeSample(const World& world, unsigned identity, bool 
 {
     return {
         identity, front ? 0u : 1u, Hash(identity ^ Hash(world.Control.Seed) ^ (front ? 0u : BackSideSeed)),
-        sample,   count,           world.Frame.SamplingSequence, world.Frame.SamplingSeed};
+        sample,   count,           world.Frame.SamplingSequence, world.Frame.SamplingSeed ^ Hash(world.Control.Seed ^ 0x42414b45u) ^ Hash(identity >> 14u)};
 }
 __device__ double3 Direct(const World& world, const G::Surfel& point, bool front, SampleContext sample,
                           GroupStatistics& statistics)
@@ -764,7 +767,7 @@ __device__ bool ControlsValid(const World& world)
 }
 } // namespace
 
-extern "C" __global__ void PointGiBakeKernel(
+ARVO_KERNEL void PointGiBakeKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const E::PackedEmitter* sources,
@@ -772,7 +775,7 @@ extern "C" __global__ void PointGiBakeKernel(
     const G::Node* hierarchy, const unsigned* order, const G::Radiance* previous, G::Radiance* next,
     G::Radiance* total, GroupStatistics* statistics, unsigned* errors)
 {
-    unsigned lane = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned lane = TransportLane();
     if (lane >= controls->Count)
         return;
     statistics[lane] = {};
@@ -839,7 +842,7 @@ extern "C" __global__ void PointGiBakeKernel(
     statistics[lane] = work;
 }
 
-extern "C" __global__ void PointGiCameraKernel(
+ARVO_KERNEL void PointGiCameraKernel(
     const PackedAccelerationNode* nodes, const PackedPrimitiveRef* references,
     const PackedTriangle* triangles, const PackedSphere* spheres, const PackedMaterial* materials,
     const PackedTexture* textures, const unsigned* texels, const E::PackedEmitter* sources,
@@ -847,7 +850,7 @@ extern "C" __global__ void PointGiCameraKernel(
     const G::Node* hierarchy, const unsigned* order, const G::Radiance* total, Vec4* film, unsigned* counts,
     GroupStatistics* statistics, unsigned* errors)
 {
-    unsigned lane = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned lane = TransportLane();
     if (lane >= controls->Count)
         return;
     statistics[lane] = {};
@@ -888,6 +891,7 @@ extern "C" __global__ void PointGiCameraKernel(
                 RayEpsilon, MaximumRayDistance};
         ApplyThinLens(ray, *frame, Sample2D(random, LensSampleDimension));
         random.PixelSeed = Hash(random.PixelSeed ^ Hash(controls->Seed) ^ GatherDomain);
+        random.SamplingSeed ^= Hash(controls->Seed) ^ GatherDomain;
         ++work.PrimaryRays;
         Hit hit;
         bool found = Intersect(world, ray, hit, work.PrimitiveTests);
@@ -979,3 +983,7 @@ extern "C" __global__ void PointGiCameraKernel(
     counts[pixel] = samples;
     statistics[lane] = work;
 }
+
+ARVO_RAYGEN(PointGiBakeKernel)
+
+ARVO_RAYGEN(PointGiCameraKernel)

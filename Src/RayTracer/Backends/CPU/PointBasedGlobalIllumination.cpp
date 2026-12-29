@@ -465,7 +465,7 @@ SampleContext BakeSamples(uint32_t identity, bool front, uint32_t sample, uint32
                           const PointGiLightingOptions& options)
 {
     return {identity, front ? 0u : 1u, Hash(identity ^ Hash(options.Seed) ^ (front ? 0u : BackSideSeed)),
-            sample,   count,           options.Sequence, options.SamplingSeed};
+            sample,   count,           options.Sequence, options.SamplingSeed ^ Hash(options.Seed ^ 0x42414b45u) ^ Hash(identity >> 14u)};
 }
 bool BoxHit(const PointGiNode& node, const Ray& ray, double far)
 {
@@ -556,7 +556,7 @@ RectangleHit FindRectangle(const PreparedEmissionScene& sources, const Ray& ray,
                            uint64_t& tests)
 {
     RectangleHit hit;
-    for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
+    for (const Arvo::RayTracing::PackedEmitter& source : RectangleEmitterRange{sources.Sources})
     {
         if (source.Kind != EmitterKind::Rectangle)
             continue;
@@ -952,6 +952,7 @@ bool GatherPointGiIrradiance(const PointGiSurfaceCache& cache, const std::vector
     }
 }
 bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
+                       const PreparedEmissionScene& sources,
                         const PointGiSurfaceCache& cache, const PointGiLightingOptions& options,
                         PointGiLighting& output, AtomicStatistics& statistics,
                         const Detail::CancellationProbe& cancelled, std::string& error)
@@ -962,7 +963,6 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
         ValidateLighting(options);
         uint64_t work = 0;
         PollLighting(work, cancelled);
-        const Arvo::RayTracing::PreparedEmissionScene sources = PrepareEmitters(scene);
         if (sources.Sources.size() > MaximumUniformEmitters)
             throw std::runtime_error("Point GI source catalog exceeds uniform selection precision.");
         for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
@@ -1068,7 +1068,8 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
         return false;
     }
 }
-bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator, const CameraFrame& camera,
+bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
+                       const PreparedEmissionScene& sources, const CameraFrame& camera,
                         const RenderSettings& settings, LinearFilm& output, AtomicStatistics& statistics,
                         const Detail::CancellationProbe& cancelled, const PointGiDispatcher& dispatch,
                         std::string& error)
@@ -1085,7 +1086,6 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                 "Point GI requires bounded diffuse orders, fixed camera samples and full visibility.");
         if (!Detail::ValidateMaterialTransport(scene, BackendType::CPU, settings.Integrator, error))
             return false;
-        const Arvo::RayTracing::PreparedEmissionScene sources = PrepareEmitters(scene);
         for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
             if (!(source.Flags & EmitterCastsShadows))
                 throw std::runtime_error("Point GI requires shadows on every source.");
@@ -1104,7 +1104,7 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
             if (!BuildPointGiSurfaceCache(scene,
                                           {settings.PointGi.MaximumArea, settings.PointGi.MaximumSurfels},
                                           cache, cancelled, error) ||
-                !BakePointGiDiffuse(scene, accelerator, cache, options, lighting, statistics, cancelled,
+                !BakePointGiDiffuse(scene, accelerator, sources, cache, options, lighting, statistics, cancelled,
                                     error))
                 return false;
         }
@@ -1125,6 +1125,7 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                 // Decorrelate camera transport from the fixed surface bake. The
                 // raster/lens streams remain identical to the other cameras.
                 random.PixelSeed = Hash(random.PixelSeed ^ Hash(settings.PointGi.Seed) ^ GatherDomain);
+                random.SamplingSeed ^= Hash(settings.PointGi.Seed) ^ GatherDomain;
                 ++statistics.PrimaryRays;
                 uint64_t tests = 0;
                 SurfaceHit hit;

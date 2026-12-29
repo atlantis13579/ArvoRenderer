@@ -77,11 +77,13 @@ bool GatherPointGiIrradiance(const PointGiSurfaceCache&, const std::vector<Point
                              uint32_t receiverIndex, bool front, const PointGiLightingOptions&,
                              std::array<double, 3>& irradiance, AtomicStatistics&,
                              const Detail::CancellationProbe&, std::string& error);
-bool BakePointGiDiffuse(const Scene&, const SceneAccelerator&, const PointGiSurfaceCache&,
+bool BakePointGiDiffuse(const Scene&, const SceneAccelerator&,
+                       const PreparedEmissionScene&, const PointGiSurfaceCache&,
                         const PointGiLightingOptions&, PointGiLighting&, AtomicStatistics&,
                         const Detail::CancellationProbe&, std::string& error);
 using PointGiDispatcher = std::function<void(uint32_t, const std::function<void(uint32_t)>&)>;
-bool RenderPointGiFrame(const Scene&, const SceneAccelerator&, const CameraFrame&, const RenderSettings&,
+bool RenderPointGiFrame(const Scene&, const SceneAccelerator&,
+                       const PreparedEmissionScene&, const CameraFrame&, const RenderSettings&,
                         LinearFilm&, AtomicStatistics&, const Detail::CancellationProbe&,
                         const PointGiDispatcher&, std::string& error);
 } // namespace Arvo::RayTracing::Cpu

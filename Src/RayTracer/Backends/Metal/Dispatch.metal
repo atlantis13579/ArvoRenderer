@@ -5,11 +5,21 @@ constant uint BvhAcceleration = 0u;
 constant uint KdTreeAcceleration = 1u;
 constant uint BihAcceleration = 2u;
 
+#if defined(ARVO_METAL_RT)
+#include "NativeTraversal.metal"
+#endif
+
 bool IntersectObject(ObjectGeometry object, RayData ray, bool anyHit, thread HitData &hit,
                      thread uint2 &primitiveTests)
 {
 #if defined(ARVO_OBSERVE_PATH_TIME)
     ARVO_OBSERVE_PATH_TIME(object.SceneTime, anyHit, false);
+#endif
+#if defined(ARVO_METAL_RT)
+    if (object.Native)
+    {
+        return IntersectNative(object, ray, anyHit, hit, primitiveTests);
+    }
 #endif
     if (object.Acceleration == BvhAcceleration)
         return IntersectBvh(object, ray, anyHit, hit, primitiveTests);

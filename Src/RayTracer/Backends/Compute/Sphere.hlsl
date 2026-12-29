@@ -12,7 +12,9 @@ bool IntersectSphere(PackedSphere sphere, uint primitiveIndex, RayData ray, inou
     const float a = dot(direction, direction);
     const float halfB = dot(offset, direction);
     const float c = dot(offset, offset) - sphere.CenterRadius.w * sphere.CenterRadius.w;
-    const float discriminant = halfB * halfB - a * c;
+    // Evaluate the discriminant at the closest point, retaining small radii.
+    precise const float3 closestOffset = offset - direction * (halfB / a);
+    precise const float discriminant = a * (sphere.CenterRadius.w * sphere.CenterRadius.w - dot(closestOffset, closestOffset));
     if (!isfinite(discriminant) || discriminant < 0.0f)
         return false;
     const float root = sqrt(discriminant);
@@ -36,7 +38,7 @@ bool IntersectSphere(PackedSphere sphere, uint primitiveIndex, RayData ray, inou
         {
             continue;
         }
-        const float3 geometricNormal = normalize(ray.Origin + ray.Direction * distance - sphere.CenterRadius.xyz);
+        const float3 geometricNormal = normalize(closestOffset + direction * ((rootIndex == 0 ? -root : root) / a));
         const float2 uv = float2(0.5f + atan2(geometricNormal.z, geometricNormal.x) / (2 * Pi),
                                  1 - acos(clamp(geometricNormal.y, -1, 1)) / Pi);
         if (!SurfaceCovered(sphere.MaterialIndex, uv, ray.Origin, ray.Direction, distance))

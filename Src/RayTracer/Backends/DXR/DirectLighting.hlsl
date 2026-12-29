@@ -18,11 +18,10 @@ float3 PhysicalConnectionBeam(SurfaceBsdf surface, float3 origin, float3 outgoin
         const bool inside = (interiorMeanFreePath > 0) != transmitted;
         meanFreePath = inside ? surface.Material.Optical.w : 0;
     }
-    if (any(surface.Material.InteriorAbsorption.xyz > 0))
+    if (surface.Material.Model == MaterialDielectric &&
+        ((dot(surface.GeometricNormal, outgoing) < 0) == surface.FrontFace))
     {
-        const bool transmitted = dot(outgoing, surface.GeometricNormal) < 0;
-        const bool inside = any(interiorAbsorption > 0) != transmitted;
-        absorption = inside ? surface.Material.InteriorAbsorption.xyz : 0.0.xxx;
+        absorption = surface.Material.InteriorAbsorption.xyz;
     }
     const float3 beer = exp(-distance * absorption);
     if (meanFreePath > 0)
@@ -54,7 +53,7 @@ float PhysicalVisibility(SurfaceBsdf surface, float3 position, float3 direction,
         direction = segment / distance;
     }
     IncrementLocalCounter(shadowRays);
-    const Payload blocker = CastRay(origin, direction, RayEpsilon, maximum);
+    const Payload blocker = CastShadowRay(origin, direction, RayEpsilon, maximum);
     return (blocker.Flags & SurfaceHitFlag) != 0u ? 1 - saturate(ShadowStrength) : 1;
 }
 float3 PhysicalLightConnection(SurfaceBsdf surface, float3 position, float3 direction,

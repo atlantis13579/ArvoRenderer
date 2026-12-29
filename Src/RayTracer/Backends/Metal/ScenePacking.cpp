@@ -241,6 +241,7 @@ class ScenePacker
                 return false;
             ranges.push_back(range);
         }
+        output.Objects = std::move(hierarchy.Objects);
         output.Instances = std::move(hierarchy.Records);
         output.InstanceNodes = std::move(hierarchy.Nodes);
         for (size_t index = 0; index < output.Instances.size(); ++index)

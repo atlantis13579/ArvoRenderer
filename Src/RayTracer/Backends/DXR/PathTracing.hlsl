@@ -106,35 +106,9 @@ float Random01(uint seed)
     return float(Hash(seed) & 0x00ffffff) / float(0x01000000);
 }
 
-// Keep pure sampling, spectra and BSDFs in separately compiled callable stages.
-// RayGen still owns visibility and the complete offline walk. Interactive preview
-// selects the cheaper Whitted library; no offline transport mode is specialized out.
-// Callable indices follow the host PathCallableNames after software traversal.
-// The only nested call is PathSpectrum -> PathSampling (depth two).
-// DXR Functional Spec: https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#callable-shaders
-#define Sample2D Sample2DInline
-#include "Sequence.hlsl"
-#undef Sample2D
-struct PathSamplingRequest
-{
-    SampleContext Context;
-    uint Dimension;
-    float2 Value;
-};
-static const uint PathSamplingCallableIndex = 2;
-[shader("callable")]
-void PathSampling(inout PathSamplingRequest request)
-{
-    request.Value = Sample2DInline(request.Context, request.Dimension);
-}
-float2 Sample2D(SampleContext context, uint dimension)
-{
-    PathSamplingRequest request = (PathSamplingRequest)0;
-    request.Context = context;
-    request.Dimension = dimension;
-    CallShader(PathSamplingCallableIndex, request);
-    return request.Value;
-}
+#include "PathSampling.hlsli"
+#include "InteriorLayers.hlsl"
+#include "RectLightIntersection.hlsl"
 #include "Adaptive.hlsl"
 #include "ThinLens.hlsl"
 
@@ -356,53 +330,8 @@ float3 SpectralFilmSample(float3 radiance, WavelengthPacket wavelengths)
 #include "Diffuse.hlsl"
 #include "Conductor.hlsl"
 #include "Dielectric.hlsl"
-#define EvaluateSurface EvaluateSurfaceInline
-#define SampleSurface SampleSurfaceInline
-#include "SurfaceScattering.hlsl"
-#undef EvaluateSurface
-#undef SampleSurface
-
-// BSDF evaluation/sampling remains DXR-owned. A callable boundary prevents
-// each direct-light and continuation site from cloning the material program.
-struct PathSurfaceRequest
-{
-    SurfaceBsdf Surface;
-    float3 Direction;
-    uint Operation;
-    float2 Variates;
-    float Lobe;
-    SurfaceEvaluation Evaluation;
-    SurfaceSample Sample;
-};
-static const uint PathSurfaceEvaluate = 0, PathSurfaceSample = 1;
-static const uint PathSurfaceCallableIndex = 1;
-[shader("callable")]
-void PathSurface(inout PathSurfaceRequest request)
-{
-    if (request.Operation == PathSurfaceEvaluate)
-        request.Evaluation = EvaluateSurfaceInline(request.Surface, request.Direction);
-    else
-        request.Sample = SampleSurfaceInline(request.Surface, request.Variates, request.Lobe);
-}
-SurfaceEvaluation EvaluateSurface(SurfaceBsdf surface, float3 direction)
-{
-    PathSurfaceRequest request = (PathSurfaceRequest)0;
-    request.Surface = surface;
-    request.Direction = direction;
-    request.Operation = PathSurfaceEvaluate;
-    CallShader(PathSurfaceCallableIndex, request);
-    return request.Evaluation;
-}
-SurfaceSample SampleSurface(SurfaceBsdf surface, float2 variates, float lobe)
-{
-    PathSurfaceRequest request = (PathSurfaceRequest)0;
-    request.Surface = surface;
-    request.Variates = variates;
-    request.Lobe = lobe;
-    request.Operation = PathSurfaceSample;
-    CallShader(PathSurfaceCallableIndex, request);
-    return request.Sample;
-}
+#include "PathSurface.hlsli"
+#include "LightingVisibility.hlsli"
 #include "EnvironmentLighting.hlsl"
 #include "DirectLighting.hlsl"
 #include "VolumeLighting.hlsl"
@@ -526,7 +455,7 @@ void AccumulateFiniteLight(
         if (maximumDistance > RayEpsilon)
         {
             IncrementLocalCounter(shadowRays);
-            Payload shadow = CastRay(
+            Payload shadow = CastShadowRay(
                 shadowOrigin,
                 shadowOffset / shadowDistance,
                 RayEpsilon,
@@ -565,13 +494,13 @@ MediumParameters SubsurfaceInterior(MaterialData material)
     const float inverseDistance = 1 / material.Optical.w;
     const float3 albedo = material.AlbedoReflectivity.xyz * material.ConductorExtinction.w;
     medium.Scattering = albedo * inverseDistance;
-    medium.Absorption = (1 - albedo) * inverseDistance;
+    medium.Absorption = (1 - albedo) * inverseDistance + material.InteriorAbsorption.xyz;
     return medium;
 }
 [shader("raygeneration")]
 void RayGen()
 {
-    uint2 pixel = DispatchRaysIndex().xy;
+    const uint2 pixel = BatchOrigin + DispatchRaysIndex().xy;
     if (pixel.x >= Width || pixel.y >= Height)
         return;
 
@@ -624,18 +553,25 @@ void RayGen()
         const float wavelength = wavelengths.Lambda[0];
         const MediumParameters exteriorMedium = EvaluateSpectralMedium(ParticipatingMedium, wavelength);
         const uint NoSubsurfaceInterior = ~0u;
-        uint interiorMaterial = NoSubsurfaceInterior;
+        InteriorLayers layers = (InteriorLayers)0;
+        uint parentLayer = 0;
+        uint interiorMaterial = CameraInterior;
         float3 throughput = 1.0;
         float etaScale = 1;
         bool includeRegisteredEmission = true;
         float3 radiance = 0.0;
 
-        for (uint bounce = 0; bounce <= MaxReflectionBounces; ++bounce)
+        // The final BSDF sample may see the procedural sky. It cannot start another scattering event.
+        const bool proceduralSky = !HasEnvironmentMap();
+        for (uint bounce = 0; bounce <= MaxReflectionBounces + 1u; ++bounce)
         {
             Payload payload = MissPayload(MaximumRayDistance);
             if (PrimitiveCount != 0)
                 payload = CastRay(origin, direction, RayEpsilon, MaximumRayDistance);
-            if (bounce == 0 && (payload.Flags & SurfaceHitFlag) != 0 &&
+            const bool found = (payload.Flags & SurfaceHitFlag) != 0;
+            float segmentEnd = found ? asfloat(payload.DistanceBits) : MaximumRayDistance;
+            const uint rectangle = IntersectRectLights(origin, direction, RayEpsilon, segmentEnd);
+            if (interiorMaterial == ~0u && found &&
                 (payload.Flags & SurfaceFrontFaceFlag) == 0 &&
                 (Materials[payload.MaterialIndex].Optical.w > 0 ||
                  any(Materials[payload.MaterialIndex].InteriorAbsorption.xyz > 0)))
@@ -652,7 +588,7 @@ void RayGen()
             {
                 const uint FreeFlightScramble = 0x7a4d2e91u, PhaseScramble = 0x3c6ef372u;
                 const uint domain = (bounce + 1) * BounceSeedMultiplier;
-                const float endpoint = (payload.Flags & SurfaceHitFlag) != 0 ? asfloat(payload.DistanceBits) : MaximumRayDistance;
+                const float endpoint = segmentEnd;
                 MediumFlight flight;
                 const float2 freeFlight = Sample2D(samples, domain ^ FreeFlightScramble);
                 if (interior.Optical.w > 0)
@@ -664,14 +600,22 @@ void RayGen()
                 else
                     flight = MediumFreeFlight(medium, origin, direction, 0, endpoint, freeFlight);
                 throughput *= flight.Weight;
-                throughput *= exp(-interior.InteriorAbsorption.xyz * flight.Distance);
+                // The fog interval can end before the solid boundary.
+                const float solidDistance = flight.Scattered ? flight.Distance : endpoint;
+                throughput *= exp(-interior.InteriorAbsorption.xyz * solidDistance);
                 if (all(throughput == 0))
                     break;
                 if (flight.Scattered != 0)
                 {
+                    if (bounce > MaxReflectionBounces)
+                    {
+                        break;
+                    }
                     const float3 position = origin + direction * flight.Distance;
-                    radiance += throughput * VolumeDirectLighting(medium, position, direction, samples, bounce, shadowRays, wavelength);
-                    if (bounce == MaxReflectionBounces)
+                    radiance += throughput * VolumeDirectLighting(
+                        interior.Optical.w > 0 ? float3(0, 0, 0) : interior.InteriorAbsorption.xyz,
+                        medium, position, direction, samples, bounce, shadowRays, wavelength);
+                    if (bounce == MaxReflectionBounces && !proceduralSky)
                         break;
                     float3 outgoing;
                     if (interior.Optical.w > 0)
@@ -687,7 +631,7 @@ void RayGen()
                             Sample2D(samples, domain ^ PhaseScramble), (TransportFlags & ImportanceBit) != 0, pdf);
                         throughput *= MediumPhase(dot(direction, outgoing), medium.Anisotropy) / pdf;
                     }
-                    if ((TransportFlags & RouletteBit) != 0 && bounce + 1 >= RouletteStartDepth)
+                    if (bounce < MaxReflectionBounces && (TransportFlags & RouletteBit) != 0 && bounce + 1 >= RouletteStartDepth)
                     {
                         const float survival = RouletteProbability(throughput * etaScale);
                         if (Sample2D(samples, domain ^ RouletteScramble).x >= survival)
@@ -702,13 +646,26 @@ void RayGen()
             }
             else if (interiorMaterial != NoSubsurfaceInterior)
             {
-                const float endpoint = (payload.Flags & SurfaceHitFlag) != 0 ?
-                    asfloat(payload.DistanceBits) : MaximumRayDistance;
+                const float endpoint = segmentEnd;
                 throughput *= exp(-interior.InteriorAbsorption.xyz * endpoint);
             }
-            if ((payload.Flags & SurfaceHitFlag) == 0)
+            if (bounce > MaxReflectionBounces && (found || rectangle != ~0u))
             {
-                if (includeRegisteredEmission || !HasEnvironmentMap())
+                break;
+            }
+            if (rectangle != ~0u)
+            {
+                if (includeRegisteredEmission)
+                {
+                    const LightData source = Lights[rectangle];
+                    const float scale = source.Intensity / (source.Width * source.Height);
+                    radiance += throughput * EvaluateSpectralLight(source.Color, rectangle, wavelength) * scale;
+                }
+                break;
+            }
+            if (!found)
+            {
+                if (includeRegisteredEmission || proceduralSky)
                 {
                     radiance += throughput * EvaluateSpectralBackground(direction, wavelength);
                 }
@@ -722,13 +679,17 @@ void RayGen()
             float3 viewDirection = NormalizeSafe(-direction, payload.Normal);
             if (material.Model != MaterialLegacy)
             {
+                const uint exterior = material.Model == MaterialDielectric && (payload.Flags & SurfaceFrontFaceFlag) == 0 ?
+                    CameraParent(layers, parentLayer) : interiorMaterial;
+                const float3 exteriorAbsorption = exterior == interiorMaterial ? interior.InteriorAbsorption.xyz :
+                    (exterior == ~0u ? 0.0f.xxx : EvaluateSpectralMaterial(Materials[exterior], exterior, wavelength).InteriorAbsorption.xyz);
                 const SurfaceBsdf scattering = MakeSurfaceBsdf(material, payload, viewDirection, surface);
                 const float3 emission = includeRegisteredEmission || material.SampledEmitter == 0u
                     ? material.Emission.xyz : 0.0.xxx;
                 radiance += throughput * (emission + PhysicalDirectLighting(scattering, position,
                     samples, bounce, shadowRays, wavelength, interior.Optical.w,
-                    interior.InteriorAbsorption.xyz));
-                if (bounce == MaxReflectionBounces)
+                    exteriorAbsorption));
+                if (bounce == MaxReflectionBounces && !proceduralSky)
                     break;
                 const uint dimension = (bounce + 1u) * BounceSeedMultiplier;
                 const SurfaceSample continuation = SampleSurface(scattering, Sample2D(samples, dimension),
@@ -741,16 +702,18 @@ void RayGen()
                 // Remove only the refractive radiance scale from the termination
                 // probability. The transported radiance itself retains eta^-2.
                 etaScale *= continuation.RelativeIndex * continuation.RelativeIndex;
-                if ((TransportFlags & RouletteBit) != 0u && bounce + 1u >= RouletteStartDepth)
+                if (bounce < MaxReflectionBounces && (TransportFlags & RouletteBit) != 0u && bounce + 1u >= RouletteStartDepth)
                 {
                     const float survival = RouletteProbability(throughput * etaScale);
                     if (Sample2D(samples, dimension ^ RouletteScramble).x >= survival)
                         break;
                     throughput /= survival;
                 }
-                if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
-                    (continuation.Event & ScatteringTransmission) != 0)
-                    interiorMaterial = (payload.Flags & SurfaceFrontFaceFlag) != 0 ? materialIndex : NoSubsurfaceInterior;
+                if ((continuation.Event & ScatteringTransmission) != 0)
+                {
+                    CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                        (payload.Flags & SurfaceFrontFaceFlag) != 0, materialIndex);
+                }
                 origin = SurfaceOffset(scattering, position, continuation.Direction);
                 direction = continuation.Direction;
                 includeRegisteredEmission = false;
@@ -779,7 +742,7 @@ void RayGen()
                             dot(payload.Normal, directionToLight) >= 0.0
                                 ? payload.Normal
                                 : -payload.Normal;
-                        Payload shadow = CastRay(
+                        Payload shadow = CastShadowRay(
                             position + shadowNormal * RayEpsilon,
                             directionToLight,
                             RayEpsilon,
@@ -873,11 +836,15 @@ void RayGen()
             radiance += throughput * ((includeRegisteredEmission || material.SampledEmitter == 0u
                 ? material.Emission.xyz : float3(0.0f, 0.0f, 0.0f))
                 + (direct - material.Emission.xyz) * (1.0f - reflectivity));
-            if (bounce == MaxReflectionBounces)
+            if (bounce == MaxReflectionBounces && !proceduralSky)
                 break;
             const uint dimension = ((bounce + 1u) * BounceSeedMultiplier);
             float3 outgoing;
             includeRegisteredEmission = Sample2D(samples, dimension ^ LobeSelectionScramble).x < reflectivity;
+            if (bounce == MaxReflectionBounces && includeRegisteredEmission)
+            {
+                break;
+            }
             if (includeRegisteredEmission)
             {
                 outgoing = normalize(reflect(direction, payload.Normal));
@@ -889,7 +856,7 @@ void RayGen()
                 if ((TransportFlags & ImportanceBit) == 0u)
                     throughput *= 2.0f * max(0.0f,dot(payload.Normal,outgoing));
             }
-            if ((TransportFlags & RouletteBit) != 0u && bounce+1u >= RouletteStartDepth)
+            if (bounce < MaxReflectionBounces && (TransportFlags & RouletteBit) != 0u && bounce+1u >= RouletteStartDepth)
             {
                 const float survival = RouletteProbability(throughput * etaScale);
                 if (Sample2D(samples, dimension ^ RouletteScramble).x >= survival)

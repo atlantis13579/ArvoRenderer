@@ -43,11 +43,12 @@ Float3 Strength(Float3 color, float intensity)
             Representable(double(color.Z) * intensity)};
 }
 } // namespace
-PreparedEmissionScene PrepareEmitters(const Scene& scene)
+PreparedEmissionScene PrepareEmitters(const Scene& scene, std::shared_ptr<const EnvironmentDistribution> environment)
 {
     const EmissionCatalog catalog = BuildEmissionCatalog(scene);
     PreparedEmissionScene prepared{catalog.Center, catalog.Radius, {}};
-    prepared.Environment = std::make_shared<const EnvironmentDistribution>(PrepareEnvironmentDistribution(scene.Environment));
+    prepared.Environment = environment ? std::move(environment) :
+        std::make_shared<const EnvironmentDistribution>(PrepareEnvironmentDistribution(scene.Environment));
     prepared.Sources.reserve(catalog.Sources.size());
     for (const EmitterReference& reference : catalog.Sources)
     {

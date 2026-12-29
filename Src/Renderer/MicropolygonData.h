@@ -30,7 +30,7 @@ struct Vertex
 struct Patch
 {
     std::array<Vertex, 3> Corners;
-    UInt4 Metadata;  // Material index, flags, connected component, source group.
+    UInt4 Metadata;  // Material index, flags, plan slot, source group.
     UInt4 CornerIds; // Canonical position IDs; W is reserved.
 };
 struct Range
@@ -48,7 +48,7 @@ struct Controls
     Float4 CameraRightHalfWidth;
     Float4 CameraUpAmplitude;
     Float4 Wave;       // Wavelength, phase in cycles, reserved, reserved.
-    UInt4 Populations; // Patches, components, output triangles, pass.
+    UInt4 Populations; // Patches, plan slots, output triangles, pass.
     UInt4 Extent;      // Full-film width, height, maximum subdivision level, reserved.
     UInt4 Dispatch;    // Begin, count, reserved, reserved.
 };

@@ -11,7 +11,9 @@
         const float a = Dot(scaledDirection, scaledDirection);
         const float halfB = Dot(offset, scaledDirection);
         const float c = Dot(offset, offset) - radius * radius;
-        const float discriminant = halfB * halfB - a * c;
+        // Evaluate the discriminant at the closest point, retaining small radii.
+        const Vec3 closestOffset = Add(offset, Multiply(scaledDirection, -halfB / a));
+        const float discriminant = a * (radius * radius - Dot(closestOffset, closestOffset));
         if (discriminant < 0.0f)
             return false;
         const float root = sqrtf(discriminant);
@@ -32,8 +34,8 @@
             {
                 continue;
             }
-            const Vec3 position = Add(ray.Origin, Multiply(ray.Direction, distance));
-            const Vec3 geometricNormal = Normalize(Subtract(position, center));
+            const Vec3 geometricNormal = Normalize(Add(closestOffset,
+                Multiply(scaledDirection, (rootIndex == 0 ? -root : root) / a)));
             const float2 uv = make_float2(0.5f + atan2f(geometricNormal.Z, geometricNormal.X) / (2 * Pi),
                                           1 - acosf(fminf(1, fmaxf(-1, geometricNormal.Y))) / Pi);
             if (!SurfaceCovered(scene, sphere.MaterialIndex, uv, ray, distance))

@@ -1,20 +1,21 @@
 // Independent DXR phase/light estimator, shared by offline and live preview.
 // Convert area proposals to solid angle before Veach MIS. Separate phase
 // samples own direct emitter paths; continuation excludes duplicate hits.
-float3 VolumeConnection(MediumParameters medium, float3 position, float3 direction, float distance, float3 emission, bool shadows,
+float3 VolumeConnection(float3 solidAbsorption, MediumParameters medium, float3 position, float3 direction, float distance, float3 emission, bool shadows,
                         inout uint2 shadowRays, float wavelength = 0)
 {
     float visibility = 1;
     if (shadows && ShadowStrength > 0)
     {
         IncrementLocalCounter(shadowRays);
-        const Payload blocker = CastRay(position, direction, RayEpsilon, distance - RayEpsilon);
+        const Payload blocker = CastShadowRay(position, direction, RayEpsilon, distance - RayEpsilon);
         if ((blocker.Flags & SurfaceHitFlag) != 0)
             visibility -= saturate(ShadowStrength);
     }
-    return emission * visibility * MediumTransmission(medium, position, direction, 0, distance);
+    return emission * visibility * exp(-solidAbsorption * distance) *
+           MediumTransmission(medium, position, direction, 0, distance);
 }
-float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 incoming, SampleContext samples, uint bounce,
+float3 VolumeDirectLighting(float3 solidAbsorption, MediumParameters medium, float3 position, float3 incoming, SampleContext samples, uint bounce,
                             inout uint2 shadowRays, float wavelength = 0)
 {
     float3 estimate = float3(0, 0, 0);
@@ -33,7 +34,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
         if (light.Type == DirectionalLightType)
         {
             const float phase = MediumPhase(dot(incoming, light.Direction), medium.Anisotropy);
-            estimate += VolumeConnection(medium, position, light.Direction, MaximumRayDistance,
+            estimate += VolumeConnection(solidAbsorption, medium, position, light.Direction, MaximumRayDistance,
                                          light.Color * light.Intensity, light.CastShadows != 0, shadowRays, wavelength) *
                         phase;
             continue;
@@ -46,7 +47,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
                 continue;
             const float distance = sqrt(squaredDistance);
             const float3 direction = delta / distance;
-            estimate += VolumeConnection(medium, position, direction, distance,
+            estimate += VolumeConnection(solidAbsorption, medium, position, direction, distance,
                                          light.Color * (light.Intensity / squaredDistance),
                                          light.CastShadows != 0, shadowRays, wavelength) *
                         MediumPhase(dot(incoming, direction), medium.Anisotropy);
@@ -79,7 +80,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
             const float phase = MediumPhase(dot(incoming, direction), medium.Anisotropy);
             const float phaseDensity = importance ? phase : 1 / (4 * Pi);
             estimate +=
-                VolumeConnection(medium, position, direction, distance, emitted, light.CastShadows != 0, shadowRays, wavelength) *
+                VolumeConnection(solidAbsorption, medium, position, direction, distance, emitted, light.CastShadows != 0, shadowRays, wavelength) *
                 (MisWeight(AreaLightSamples * lightDensity, phaseDensity) * phase /
                  (AreaLightSamples * lightDensity));
         }
@@ -101,7 +102,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
             const float lightDensity = distance * distance / (area * facing);
             const float mis = nee ? MisWeight(phaseDensity, AreaLightSamples * lightDensity) : 1;
             estimate +=
-                VolumeConnection(medium, position, direction, distance, emitted, light.CastShadows != 0, shadowRays, wavelength) *
+                VolumeConnection(solidAbsorption, medium, position, direction, distance, emitted, light.CastShadows != 0, shadowRays, wavelength) *
                 (mis * MediumPhase(dot(incoming, direction), medium.Anisotropy) / phaseDensity);
         }
     }
@@ -131,7 +132,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
                 const float competitor = proposal == 0 ? (importance ? phase : 1 / (4 * Pi)) : EnvironmentMapPdf(direction);
                 const float weight = (nee ? MisWeight(pdf, competitor) : 1) * phase / pdf;
                 const float3 emitted = DirectEnvironmentRadiance(direction, wavelength);
-                estimate += VolumeConnection(medium, position, direction, MaximumRayDistance, emitted, true, shadowRays, wavelength) * weight;
+                estimate += VolumeConnection(solidAbsorption, medium, position, direction, MaximumRayDistance, emitted, true, shadowRays, wavelength) * weight;
             }
         }
     }

@@ -33,6 +33,37 @@ function(arvo_target target)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endfunction()
+option(ARVO_OPTIX "Enable OptiX hardware traversal when the SDK and driver are available" ON)
+find_program(ARVO_NVCC NAMES nvcc HINTS "$ENV{CUDA_PATH}/bin")
+if(ARVO_NVCC)
+    get_filename_component(ARVO_CUDA_BIN "${ARVO_NVCC}" DIRECTORY)
+    find_path(ARVO_CUDA_INCLUDE cuda.h HINTS "${ARVO_CUDA_BIN}/../include")
+    if(ARVO_OPTIX)
+        file(GLOB optix_sdks "$ENV{ProgramData}/NVIDIA Corporation/OptiX SDK *"
+                             "$ENV{LOCALAPPDATA}/NVIDIA/OptiX SDK *")
+        list(SORT optix_sdks COMPARE NATURAL ORDER DESCENDING)
+        find_path(ARVO_OPTIX_INCLUDE optix.h HINTS "$ENV{OPTIX_ROOT}" "$ENV{OptiX_INSTALL_DIR}"
+                  ${optix_sdks} PATH_SUFFIXES include)
+        if(ARVO_OPTIX_INCLUDE)
+            file(STRINGS "${ARVO_OPTIX_INCLUDE}/optix.h" optix_version REGEX "^#define OPTIX_VERSION [0-9]+")
+            if(NOT optix_version MATCHES " ([0-9]+)$" OR CMAKE_MATCH_1 LESS 70700)
+                set(ARVO_OPTIX_INCLUDE "")
+            endif()
+        endif()
+        if(ARVO_OPTIX_INCLUDE AND ARVO_CUDA_INCLUDE)
+            add_library(ArvoOptix STATIC "${ARVO_SRC}/Core/OptixPipeline.cpp")
+            arvo_target(ArvoOptix)
+            target_include_directories(ArvoOptix SYSTEM PUBLIC "${ARVO_OPTIX_INCLUDE}" "${ARVO_CUDA_INCLUDE}")
+            target_compile_definitions(ArvoOptix PUBLIC ARVO_OPTIX)
+            target_link_libraries(ArvoOptix PUBLIC ${CMAKE_DL_LIBS})
+            file(GLOB_RECURSE optix_headers CONFIGURE_DEPENDS "${ARVO_OPTIX_INCLUDE}/optix*.h")
+            message(STATUS "OptiX enabled: ${ARVO_OPTIX_INCLUDE}")
+        else()
+            message(STATUS "OptiX SDK 7.7+ not found, using software CUDA BVH")
+        endif()
+    endif()
+endif()
+
 # Offline compute only: this target never links the renderer or graphics APIs.
 add_library(ArvoLightmapCore STATIC "${ARVO_SRC}/Lightmap/Baker.cpp" "${ARVO_SRC}/Lightmap/CudaCompute.cpp")
 arvo_target(ArvoLightmapCore)
@@ -40,21 +71,22 @@ target_compile_definitions(ArvoLightmapCore PUBLIC ARVO_RENDERER_STATIC ARVO_RAY
 target_link_libraries(ArvoLightmapCore PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 option(ARVO_LIGHTMAP_CUDA "Compile the default offline CUDA lightmap backend" ON)
 if(ARVO_LIGHTMAP_CUDA)
-    find_program(ARVO_NVCC NAMES nvcc HINTS "$ENV{CUDA_PATH}/bin")
     if(ARVO_NVCC)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
-        get_filename_component(ARVO_CUDA_BIN "${ARVO_NVCC}" DIRECTORY)
-        find_path(ARVO_CUDA_INCLUDE cuda.h HINTS "${ARVO_CUDA_BIN}/../include")
         if(NOT ARVO_CUDA_INCLUDE)
             message(FATAL_ERROR "CUDA headers not found for ArvoLightmap")
+        endif()
+        if(TARGET ArvoOptix)
+            target_link_libraries(ArvoLightmapCore PRIVATE ArvoOptix)
+            set(lightmap_optix --optix-include "${ARVO_OPTIX_INCLUDE}")
         endif()
         set(ARVO_LIGHTMAP_PTX "${CMAKE_CURRENT_BINARY_DIR}/LightmapCuda/LightmapPtx.h")
         add_custom_command(OUTPUT "${ARVO_LIGHTMAP_PTX}"
             COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileLightmap.py"
                 --nvcc "${ARVO_NVCC}" --host-compiler "${CMAKE_CXX_COMPILER}"
-                --root "${ARVO_ROOT}" --output "${ARVO_LIGHTMAP_PTX}"
+                --root "${ARVO_ROOT}" --output "${ARVO_LIGHTMAP_PTX}" ${lightmap_optix}
             DEPENDS "${ARVO_ROOT}/Build/CompileLightmap.py" "${ARVO_SRC}/Lightmap/Kernel.cu"
-                "${ARVO_SRC}/Lightmap/Transport.h" "${ARVO_SRC}/Lightmap/Exchange.h"
+                "${ARVO_SRC}/Lightmap/Transport.h" "${ARVO_SRC}/Lightmap/Exchange.h" ${optix_headers}
             COMMENT "Compiling offline CUDA lightmap transport" VERBATIM)
         target_sources(ArvoLightmapCore PRIVATE "${ARVO_LIGHTMAP_PTX}")
         target_include_directories(ArvoLightmapCore PRIVATE "${ARVO_CUDA_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}/LightmapCuda")
@@ -274,45 +306,45 @@ if(WIN32)
         "$ENV{WindowsSdkDir}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
         "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
         REQUIRED)
-    set(ARVO_COMPUTE_SHADERS "${ARVO_SRC}/RayTracer/Backends/Compute")
-    file(GLOB ARVO_COMPUTE_SOURCES CONFIGURE_DEPENDS "${ARVO_COMPUTE_SHADERS}/*.hlsl" "${ARVO_COMPUTE_SHADERS}/*.h" "${ARVO_COMPUTE_SHADERS}/*.hlsli")
-    set(ARVO_COMPUTE_BYTECODE "${ARVO_ROOT}/Intermediate/Shaders/Compute/ComputeShaderBytecode.h")
-    add_custom_command(OUTPUT "${ARVO_COMPUTE_BYTECODE}"
-        COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileShaders.py"
-            --dxc "${ARVO_DXC}" --root "${ARVO_ROOT}" --output "${ARVO_COMPUTE_BYTECODE}"
-        DEPENDS "${ARVO_ROOT}/Build/CompileShaders.py"
-            ${ARVO_COMPUTE_SOURCES}
-        COMMENT "Compiling independent native compute integrators"
-        VERBATIM)
-    target_sources(ArvoIntegrator PRIVATE "${ARVO_COMPUTE_BYTECODE}")
-    target_include_directories(ArvoIntegrator PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/Compute")
-    set(ARVO_DXR_SHADERS "${ARVO_SRC}/RayTracer/Backends/DXR")
-    file(GLOB ARVO_DXR_SOURCES CONFIGURE_DEPENDS "${ARVO_DXR_SHADERS}/*.hlsl" "${ARVO_DXR_SHADERS}/*.h" "${ARVO_DXR_SHADERS}/*.hlsli")
-    set(ARVO_DXR_BYTECODE "${ARVO_ROOT}/Intermediate/Shaders/DXR/DxrShaderBytecode.h")
-    add_custom_command(OUTPUT "${ARVO_DXR_BYTECODE}"
-        COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileShaders.py"
-            --backend dxr --dxc "${ARVO_DXC}" --root "${ARVO_ROOT}" --output "${ARVO_DXR_BYTECODE}"
-        DEPENDS "${ARVO_ROOT}/Build/CompileShaders.py"
-            ${ARVO_DXR_SOURCES} "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl"
-        COMMENT "Compiling independent native DXR integrators"
-        VERBATIM)
-    target_sources(ArvoRenderer PRIVATE "${ARVO_DXR_BYTECODE}")
-    target_include_directories(ArvoRenderer PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/DXR")
-    find_program(ARVO_NVCC NAMES nvcc HINTS "$ENV{CUDA_PATH}/bin")
-    if(ARVO_NVCC)
-        set(ARVO_CUDA_SHADERS "${ARVO_SRC}/RayTracer/Backends/CUDA")
-        file(GLOB ARVO_CUDA_SOURCES CONFIGURE_DEPENDS "${ARVO_CUDA_SHADERS}/*.cu" "${ARVO_CUDA_SHADERS}/*.h" "${ARVO_CUDA_SHADERS}/*.cuh")
-        set(ARVO_CUDA_BYTECODE "${ARVO_ROOT}/Intermediate/Shaders/CUDA/CudaShaderBytecode.h")
-        add_custom_command(OUTPUT "${ARVO_CUDA_BYTECODE}"
-            COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileShaders.py"
-                --backend cuda --nvcc "${ARVO_NVCC}" --host-compiler "${CMAKE_CXX_COMPILER}"
-                --root "${ARVO_ROOT}" --output "${ARVO_CUDA_BYTECODE}"
-            DEPENDS "${ARVO_ROOT}/Build/CompileShaders.py"
-                ${ARVO_CUDA_SOURCES}
-            COMMENT "Compiling independent native CUDA integrators"
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+        set(ARVO_SHADER_MACHINE arm64)
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        set(ARVO_SHADER_MACHINE x86)
+    else()
+        set(ARVO_SHADER_MACHINE x64)
+    endif()
+    function(arvo_shader_bytecode target backend name)
+        set(src "${ARVO_SRC}/RayTracer/Backends/${backend}")
+        set(out "${ARVO_ROOT}/Intermediate/Shaders/${backend}")
+        set(script "${ARVO_ROOT}/Build/CompileShaders.py")
+        if(backend STREQUAL "CUDA")
+            file(GLOB sources CONFIGURE_DEPENDS "${src}/*.cu" "${src}/*.h" "${src}/*.cuh")
+            set(compiler --nvcc "${ARVO_NVCC}" --host-compiler "${CMAKE_CXX_COMPILER}")
+            if(TARGET ArvoOptix)
+                list(APPEND compiler --optix-include "${ARVO_OPTIX_INCLUDE}")
+                list(APPEND sources ${optix_headers})
+                target_link_libraries(${target} PRIVATE ArvoOptix)
+            endif()
+        else()
+            file(GLOB sources CONFIGURE_DEPENDS "${src}/*.hlsl" "${src}/*.h" "${src}/*.hlsli")
+            set(compiler --dxc "${ARVO_DXC}")
+        endif()
+        string(TOLOWER "${backend}" mode)
+        add_custom_command(OUTPUT "${out}/${name}.h" "${out}/${name}.obj"
+            COMMAND "${Python3_EXECUTABLE}" "${script}" --backend "${mode}" ${compiler}
+                --root "${ARVO_ROOT}" --output "${out}/${name}.h" --machine "${ARVO_SHADER_MACHINE}"
+            DEPENDS "${script}" ${sources} ${ARGN}
+            COMMENT "Compiling independent native ${backend} integrators"
             VERBATIM)
-        target_sources(ArvoIntegrator PRIVATE "${ARVO_CUDA_BYTECODE}")
-        target_include_directories(ArvoIntegrator PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/CUDA")
+        set_source_files_properties("${out}/${name}.obj" PROPERTIES EXTERNAL_OBJECT TRUE)
+        target_sources(${target} PRIVATE "${out}/${name}.h" "${out}/${name}.obj")
+        target_include_directories(${target} PRIVATE "${out}")
+    endfunction()
+
+    arvo_shader_bytecode(ArvoIntegrator Compute ComputeShaderBytecode)
+    arvo_shader_bytecode(ArvoRenderer DXR DxrShaderBytecode "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl")
+    if(ARVO_NVCC)
+        arvo_shader_bytecode(ArvoIntegrator CUDA CudaShaderBytecode)
         target_compile_definitions(ArvoIntegrator PRIVATE ARVO_CUDA_KERNELS)
     else()
         message(STATUS "CUDA Toolkit not found: CUDA backend will report unavailable")
@@ -347,6 +379,23 @@ if(APPLE)
             VERBATIM)
         list(APPEND ARVO_METAL_AIR_FILES "${air}")
     endforeach()
+    # Apple family 9 hardware uses Metal 3 argument buffers and intersection queries.
+    execute_process(COMMAND "${ARVO_XCRUN}" -sdk macosx --show-sdk-version
+                    OUTPUT_VARIABLE ARVO_MACOS_SDK OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(ARVO_MACOS_SDK VERSION_GREATER_EQUAL 14)
+        foreach(program Whitted PathTracing DistributedRayTracing BidirectionalPathTracing
+                        MetropolisLightTransport PhotonMapping ProgressivePhotonMapping VertexConnectionMerging
+                        PointBasedGlobalIllumination)
+            set(air "${ARVO_ROOT}/Intermediate/Shaders/Metal/${program}RT.air")
+            add_custom_command(OUTPUT "${air}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${ARVO_ROOT}/Intermediate/Shaders/Metal"
+                COMMAND "${ARVO_XCRUN}" -sdk macosx metal -std=metal3.0 -DARVO_METAL_RT -fno-fast-math -c
+                    "${ARVO_METAL_SHADERS}/${program}.metal" -o "${air}"
+                DEPENDS ${ARVO_METAL_SOURCES}
+                COMMENT "Checking native Metal RT ${program}" VERBATIM)
+            list(APPEND ARVO_METAL_AIR_FILES "${air}")
+        endforeach()
+    endif()
     add_custom_target(ArvoMetalShaders DEPENDS ${ARVO_METAL_AIR_FILES})
     add_dependencies(ArvoIntegrator ArvoMetalShaders)
     set(ARVO_METAL_HEADER "${ARVO_ROOT}/Intermediate/Shaders/Metal/MetalShaderSources.h")

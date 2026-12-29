@@ -135,6 +135,8 @@ cbuffer Globals : register(b0)
     float LensRadius;
     float FocusDistance;
     uint SamplingSeed;
+    uint CameraInterior;
+    uint4 CameraParents[8];
 };
 
 uint Hash(uint value)
@@ -153,6 +155,8 @@ float Random01(uint seed)
 }
 
 #include "Sequence.hlsl"
+#include "InteriorLayers.hlsl"
+#include "RectLightIntersection.hlsl"
 #include "FilmMoments.hlsl"
 #include "Adaptive.hlsl"
 #include "ThinLens.hlsl"
@@ -402,7 +406,7 @@ MediumParameters SubsurfaceInterior(PackedMaterial material)
     medium.Anisotropy = material.ConductorIndex.w;
     const float3 albedo = material.AlbedoReflectivity.xyz * material.ConductorExtinction.w;
     medium.Scattering = albedo / material.Optical.w;
-    medium.Absorption = (1 - albedo) / material.Optical.w;
+    medium.Absorption = (1 - albedo) / material.Optical.w + material.InteriorAbsorption.xyz;
     return medium;
 }
 
@@ -467,7 +471,9 @@ void TracePixelsKernel(
             float3 radiance = 0.0f.xxx;
             float3 throughput = 1.0f.xxx;
             bool includeRegisteredEmission = true;
-            uint interiorMaterial = InvalidPrimitiveIndex;
+            InteriorLayers layers = (InteriorLayers)0;
+            uint parentLayer = 0;
+            uint interiorMaterial = CameraInterior;
             [loop]
             for (uint bounce = 0; bounce <= MaxReflectionBounces; ++bounce)
             {
@@ -480,7 +486,9 @@ void TracePixelsKernel(
                 hit.TexCoord = 0.0f.xx;
                 hit.HasTexCoord = 0u;
                 const bool found = IntersectScene(ray, false, hit, primitiveTests, sceneTime);
-                if (bounce == 0 && found && hit.FrontFace == 0 &&
+                float segmentEnd = found ? hit.Distance : ray.MaximumDistance;
+                const uint rectangle = IntersectRectLights(ray.Origin, ray.Direction, ray.MinimumDistance, segmentEnd);
+                if (interiorMaterial == ~0u && found && hit.FrontFace == 0 &&
                     (Materials[hit.MaterialIndex].Optical.w > 0 ||
                      any(Materials[hit.MaterialIndex].InteriorAbsorption.xyz > 0)))
                     interiorMaterial = hit.MaterialIndex;
@@ -496,13 +504,13 @@ void TracePixelsKernel(
                         medium = SubsurfaceInterior(interior);
                         flight = SubsurfaceFreeFlight(interior.Optical.w,
                             interior.AlbedoReflectivity.xyz * interior.ConductorExtinction.w,
-                            ray.Direction, found ? hit.Distance : ray.MaximumDistance,
+                            ray.Direction, segmentEnd,
                             Sample2D(samples, domain ^ FreeFlightScramble).x);
                     }
                     else
                     {
                         flight.Weight = 1.0f.xxx;
-                        flight.Distance = found ? hit.Distance : ray.MaximumDistance;
+                        flight.Distance = segmentEnd;
                         flight.Scattered = 0;
                     }
                     throughput *= flight.Weight * exp(-interior.InteriorAbsorption.xyz * flight.Distance);
@@ -511,7 +519,7 @@ void TracePixelsKernel(
                     if (flight.Scattered != 0)
                     {
                         const float3 position = ray.Origin + ray.Direction * flight.Distance;
-                        radiance += throughput * VolumeDirectLighting(medium, position, ray.Direction,
+                        radiance += throughput * VolumeDirectLighting(float3(0, 0, 0), medium, position, ray.Direction,
                             samples, bounce, shadowRays, primitiveTests, 0, sceneTime);
                         if (bounce == MaxReflectionBounces)
                             break;
@@ -527,6 +535,16 @@ void TracePixelsKernel(
                         IncrementCounter(reflectionRays);
                         continue;
                     }
+                }
+                if (rectangle != ~0u)
+                {
+                    if (includeRegisteredEmission)
+                    {
+                        const PackedLight source = Lights[rectangle];
+                        const float scale = source.Intensity / (source.Width * source.Height);
+                        radiance += throughput * source.Color * scale;
+                    }
+                    break;
                 }
                 if (!found)
                 {
@@ -547,14 +565,17 @@ void TracePixelsKernel(
                 const float3 viewDirection = normalize(-ray.Direction);
                 if (material.Model != MaterialLegacy)
                 {
+                    const uint exterior = material.Model == MaterialDielectric && !hit.FrontFace ?
+                        CameraParent(layers, parentLayer) : interiorMaterial;
+                    const float3 exteriorAbsorption = exterior == ~0u ? 0.0f.xxx :
+                        Materials[exterior].InteriorAbsorption.xyz;
                     const SurfaceBsdf surfaceBsdf = MakeSurfaceBsdf(material, hit, viewDirection, surface);
                     const float3 emission = includeRegisteredEmission || material.SampledEmitter == 0u
                         ? material.Emission.xyz : 0.0f.xxx;
                     radiance += throughput * (emission + PhysicalDirectLighting(surfaceBsdf, position,
                         samples, bounce, shadowRays, primitiveTests, 0, sceneTime,
                         interiorMaterial == InvalidPrimitiveIndex ? 0 : Materials[interiorMaterial].Optical.w,
-                        interiorMaterial == InvalidPrimitiveIndex ? 0.0f.xxx :
-                            Materials[interiorMaterial].InteriorAbsorption.xyz));
+                        exteriorAbsorption));
                     // This estimator has no diffuse indirect continuation or roulette.
                     // Visible-normal/Fresnel sampling chooses one glossy/ideal event.
                     if (material.Model == MaterialDiffuse || bounce == MaxReflectionBounces)
@@ -571,9 +592,11 @@ void TracePixelsKernel(
                     ray.Direction = continuation.Direction;
                     ray.MinimumDistance = RayEpsilon;
                     ray.MaximumDistance = MaximumRayDistance;
-                    if ((material.Optical.w > 0 || any(material.InteriorAbsorption.xyz > 0)) &&
-                        (continuation.Event & ScatteringTransmission) != 0)
-                        interiorMaterial = hit.FrontFace != 0 ? hit.MaterialIndex : InvalidPrimitiveIndex;
+                    if ((continuation.Event & ScatteringTransmission) != 0)
+                    {
+                        CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                            hit.FrontFace != 0, hit.MaterialIndex);
+                    }
                     includeRegisteredEmission = false;
                     IncrementCounter(reflectionRays);
                     continue;

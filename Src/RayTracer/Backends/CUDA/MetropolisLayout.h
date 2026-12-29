@@ -32,6 +32,7 @@ struct alignas(16) Chain
     PathValue Current;
     unsigned long long RandomState;
     unsigned long long Proposals, Accepted, LargeSteps, RejectedPositive;
+    unsigned long long TailPadding;
 };
 struct alignas(16) Controls
 {

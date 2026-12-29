@@ -180,6 +180,39 @@ void DrawEditorImgui(WindowState& state)
         state.Editor->ClearCameraInput();
 }
 
+std::string Utf8(const wchar_t* text)
+{
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0)
+    {
+        throw std::runtime_error("Invalid UTF-16 text");
+    }
+    std::string result(static_cast<size_t>(bytes), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, result.data(), bytes, nullptr, nullptr) != bytes)
+    {
+        throw std::runtime_error("Could not encode UTF-8 text");
+    }
+    result.pop_back();
+    return result;
+}
+
+std::vector<std::string> CommandLineArguments()
+{
+    int count = 0;
+    std::unique_ptr<LPWSTR[], decltype(&LocalFree)> args(CommandLineToArgvW(GetCommandLineW(), &count), LocalFree);
+    if (!args)
+    {
+        throw std::runtime_error("Could not parse command line");
+    }
+    std::vector<std::string> result;
+    result.reserve(count);
+    for (int i = 0; i < count; ++i)
+    {
+        result.push_back(Utf8(args[i]));
+    }
+    return result;
+}
+
 std::string ChooseModelFile(HWND owner)
 {
     std::array<wchar_t, 32768> path{};
@@ -196,14 +229,7 @@ std::string ChooseModelFile(HWND owner)
             throw std::runtime_error("Could not open the model file picker");
         return {};
     }
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, path.data(), -1, nullptr, 0, nullptr, nullptr);
-    if (bytes <= 0)
-        throw std::runtime_error("Could not encode the selected model path");
-    std::string result(static_cast<std::size_t>(bytes), '\0');
-    if (WideCharToMultiByte(CP_UTF8, 0, path.data(), -1, result.data(), bytes, nullptr, nullptr) <= 0)
-        throw std::runtime_error("Could not encode the selected model path");
-    result.pop_back();
-    return result;
+    return Utf8(path.data());
 }
 
 bool DrawEditorFrame(WindowState& state)
@@ -568,50 +594,38 @@ int RunWindow(HINSTANCE instance, int showCommand, Arvo::Editor::DemoId demo)
 }
 
 }
-int RunLightmap(int,char**);
+int RunLightmap(int, char**);
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     try
     {
-        int commandCount=0;
-        LPWSTR* commandArgs=CommandLineToArgvW(GetCommandLineW(),&commandCount);
-        if (commandArgs && commandCount > 1 && std::wstring(commandArgs[1]) == L"--bake-lightmap")
+        std::vector<std::string> args = CommandLineArguments();
+        if (args.size() > 1 && args[1] == "--bake-lightmap")
         {
-            std::vector<std::string> strings; std::vector<char*> arguments;
-            for(int i=0;i<commandCount;++i)
+            std::vector<char*> arguments;
+            for (std::string& value : args)
             {
-                const int size=WideCharToMultiByte(CP_UTF8,0,commandArgs[i],-1,nullptr,0,nullptr,nullptr);
-                std::string value(size,'\0');
-                WideCharToMultiByte(CP_UTF8,0,commandArgs[i],-1,value.data(),size,nullptr,nullptr);
-                value.pop_back(); strings.push_back(std::move(value));
-            }
-            LocalFree(commandArgs);
-            for(std::string& value:strings)
                 arguments.push_back(value.data());
-            return RunLightmap(commandCount, arguments.data());
+            }
+            arguments.push_back(nullptr);
+            return RunLightmap(static_cast<int>(args.size()), arguments.data());
         }
-        if(commandArgs)
-            LocalFree(commandArgs);
         // Keep client coordinates in physical pixels; Windows bitmap scaling
         // would otherwise blur even a full-resolution DXR viewport on HiDPI displays.
         if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
             throw std::runtime_error("Cannot enable native-pixel editor presentation");
-        int count = 0;
-        LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &count);
         Arvo::Editor::DemoId demo = Arvo::Editor::DemoId::CornellBox;
-        for (int i = 1; i < count; ++i)
+        for (size_t i = 1; i < args.size(); ++i)
         {
-            if (std::wstring(args[i]) == L"--scene" && i + 1 < count)
+            if (args[i] == "--scene" && i + 1 < args.size())
             {
-                const std::wstring key = args[++i];
-                if (!Arvo::Editor::ParseDemo(std::string(key.begin(), key.end()), demo))
+                ++i;
+                if (!Arvo::Editor::ParseDemo(args[i], demo))
                 {
-                    LocalFree(args);
                     throw std::invalid_argument("Unknown editor scene");
                 }
             }
         }
-        LocalFree(args);
         return RunWindow(instance, showCommand, demo);
     }
     catch (const std::exception& e)

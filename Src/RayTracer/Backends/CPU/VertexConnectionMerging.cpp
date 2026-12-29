@@ -3,6 +3,7 @@
 #include "RayTracer/Backends/CPU/VertexConnectionMergingMis.h"
 #include "RayTracer/Backends/CPU/PointKdTree.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
+#include "RayTracer/Backends/CPU/RectLightIntersection.h"
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
@@ -110,23 +111,6 @@ VcmDensity EdgeDensity(const Scene& scene, VcmDensity directional,
         converted.Log2Value -= std::log2(meanFreePath);
     return std::isfinite(converted.Log2Value) ? converted : VcmDensity{};
 }
-bool RectangleHit(const PackedEmitter& source, const Ray& ray, float& nearest)
-{
-    const float denominator = Dot(source.Direction, ray.Direction);
-    if (!denominator)
-        return false;
-    const float distance = Dot(source.Origin - ray.Origin, source.Direction) / denominator;
-    if (!(distance > ray.MinDistance && distance < ray.MaxDistance && distance <= nearest))
-        return false;
-    const Float3 basis =
-        std::abs(source.Direction.Y) < BasisParallelThreshold ? Float3(0, 1, 0) : Float3(1, 0, 0);
-    const Float3 right = Normalize(Cross(basis, source.Direction)), up = Cross(source.Direction, right);
-    const Float3 relative = ray.Origin + ray.Direction * distance - source.Origin;
-    if (std::abs(Dot(relative, right)) > source.Width / 2 || std::abs(Dot(relative, up)) > source.Height / 2)
-        return false;
-    nearest = distance;
-    return true;
-}
 struct WalkContext
 {
     const Scene& World;
@@ -149,13 +133,7 @@ struct WalkContext
         // light just behind it. Ordinary geometry keeps its exact closest hit.
         const bool proxy = surface && World.Materials[vertex.Hit.MaterialIndex].SampledEmitter;
         float nearest = surface ? vertex.Hit.Distance + (proxy ? RayEpsilon : 0) : ray.MaxDistance;
-        for (uint32_t i = 0; i < Emitters.Sources.size(); ++i)
-            if (Emitters.Sources[i].Kind == EmitterKind::Rectangle)
-            {
-                ++tests;
-                if (RectangleHit(Emitters.Sources[i], ray, nearest))
-                    vertex.Emitter = i;
-            }
+        vertex.Emitter = ClosestRectangle(Emitters, ray, nearest, tests);
         Statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         if (vertex.Emitter != InvalidEmitterIndex)
         {
@@ -167,18 +145,7 @@ struct WalkContext
             return vertex;
         }
         vertex.Kind = surface ? VcmVertexKind::Surface : VcmVertexKind::Environment;
-        for (uint32_t i = 0; i < Emitters.Sources.size(); ++i)
-        {
-            const Arvo::RayTracing::PackedEmitter& source = Emitters.Sources[i];
-            const bool matches = surface ? source.Primitive != InvalidRayPrimitiveIndex &&
-                                               source.Primitive == vertex.Hit.PrimitiveIndex
-                                         : source.Kind == EmitterKind::Environment;
-            if (matches)
-            {
-                vertex.Emitter = i;
-                break;
-            }
-        }
+        vertex.Emitter = LookupEmitter(Emitters.Sources, !surface, vertex.Hit.PrimitiveIndex);
         if (surface)
         {
             vertex.Position = ray.Origin + ray.Direction * vertex.Hit.Distance;
@@ -523,22 +490,7 @@ bool VisibleRay(const WalkContext& context, const Ray& ray)
     if (context.Stopped())
         return false;
     context.Statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
-    uint64_t tests = 0;
-    bool blocked = context.Accelerator.Occluded(ray, tests);
-    if (!blocked)
-        for (const Arvo::RayTracing::PackedEmitter& source : context.Emitters.Sources)
-            if (source.Kind == EmitterKind::Rectangle)
-            {
-                ++tests;
-                float nearest = ray.MaxDistance;
-                if (RectangleHit(source, ray, nearest))
-                {
-                    blocked = true;
-                    break;
-                }
-            }
-    context.Statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
-    return !blocked;
+    return !OccludedScene(context.Accelerator, context.Emitters, ray, context.Statistics);
 }
 bool VisibleSegment(const WalkContext& context, Float3 origin, Float3 target)
 {
@@ -872,7 +824,8 @@ VcmContribution MergeVcmSubpaths(const Scene& scene, const PreparedEmissionScene
                                              CameraPdf(camera), true, options);
     const VcmDensity measure = volume ? VcmMergeVolume(radius) : VcmMergeArea(radius);
     const double kernelDensity = std::exp2(-measure.Log2Value) / options.MergingSamples;
-    const double areaCorrection = volume ? 1 :
+    // Divide collision density by extinction before merging two volume vertices.
+    const double areaCorrection = volume ? scene.Materials[eye.Hit.MaterialIndex].SubsurfaceMeanFreePath :
         std::abs(Dot(eye.Hit.Normal, photon.ToPrevious)) / projectedArea;
     result.Raster = camera.Camera.Raster;
     Resolve(result,
@@ -934,6 +887,7 @@ double VcmPassVolumeRadius(double initialRadius, double alpha, uint32_t pass)
     return initialRadius / std::pow(double(pass) + 1, (1 - alpha) / 3);
 }
 bool RenderVertexConnectionMergingFrame(const Scene& scene, const SceneAccelerator& accelerator,
+                       const PreparedEmissionScene& sources,
                                         const CameraFrame& frame, const RenderSettings& settings,
                                         LinearFilm& film, AtomicStatistics& statistics,
                                         const CancellationProbe& cancel, const VcmDispatcher& dispatch,
@@ -958,7 +912,6 @@ try
         error = "CPU VCM light paths exceed the 512 MiB path-cache budget; reduce light paths per pass.";
         return false;
     }
-    const Arvo::RayTracing::PreparedEmissionScene sources = PrepareEmitters(scene);
     for (const Arvo::RayTracing::PackedEmitter& source : sources.Sources)
         if (!(source.Flags & EmitterCastsShadows))
         {

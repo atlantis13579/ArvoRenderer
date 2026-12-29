@@ -1,4 +1,5 @@
 #pragma once
+#include "Renderer/EmitterData.h"
 #include "RayTracer/Backends/CPU/CameraEndpoint.h"
 #include "RayTracer/Backends/CPU/EmitterEndpoint.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
@@ -95,7 +96,8 @@ VcmContribution MergeVcmSubpaths(const Scene&, const PreparedEmissionScene&, con
 double VcmPassRadius(double initialRadius, double alpha, uint32_t pass);
 double VcmPassVolumeRadius(double initialRadius, double alpha, uint32_t pass);
 using VcmDispatcher = std::function<void(uint32_t, const std::function<void(uint32_t)>&)>;
-bool RenderVertexConnectionMergingFrame(const Scene&, const SceneAccelerator&, const CameraFrame&,
+bool RenderVertexConnectionMergingFrame(const Scene&, const SceneAccelerator&,
+                       const PreparedEmissionScene&, const CameraFrame&,
                                         const RenderSettings&, LinearFilm&, AtomicStatistics&,
                                         const CancellationProbe&, const VcmDispatcher&, std::string& error);
 } // namespace Arvo::RayTracing::Cpu

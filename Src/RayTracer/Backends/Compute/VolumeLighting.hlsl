@@ -1,6 +1,6 @@
 // Independent compute volume direct estimator. Phase values replace f*cos;
 // every connection includes analytic Beer attenuation and native visibility.
-float3 VolumeIncident(MediumParameters medium, float3 position, float3 direction, float distance, float3 radiance, bool shadows,
+float3 VolumeIncident(float3 solidAbsorption, MediumParameters medium, float3 position, float3 direction, float distance, float3 radiance, bool shadows,
                       inout uint2 shadowRays, inout uint2 primitiveTests, float wavelength = 0, float sceneTime = 0)
 {
     float visible = 1;
@@ -18,9 +18,10 @@ float3 VolumeIncident(MediumParameters medium, float3 position, float3 direction
         if (IntersectScene(ray, true, hit, primitiveTests, sceneTime))
             visible -= saturate(ShadowStrength);
     }
-    return radiance * visible * MediumTransmission(medium, position, direction, 0, distance);
+    return radiance * visible * exp(-solidAbsorption * distance) *
+           MediumTransmission(medium, position, direction, 0, distance);
 }
-float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 incoming, SampleContext samples, uint bounce,
+float3 VolumeDirectLighting(float3 solidAbsorption, MediumParameters medium, float3 position, float3 incoming, SampleContext samples, uint bounce,
                             inout uint2 shadowRays, inout uint2 primitiveTests, float wavelength = 0, float sceneTime = 0)
 {
     float3 direct = float3(0, 0, 0);
@@ -50,7 +51,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
                 direction = delta / distance;
                 scale /= squared;
             }
-            direct += VolumeIncident(medium, position, direction, distance, light.Color * scale,
+            direct += VolumeIncident(solidAbsorption, medium, position, direction, distance, light.Color * scale,
                                      light.CastShadows != 0, shadowRays, primitiveTests, wavelength, sceneTime) *
                       MediumPhase(dot(incoming, direction), medium.Anisotropy);
             continue;
@@ -85,7 +86,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
             const float competitor = importance ? phase : 1 / (4 * Pi);
             const float weight =
                 MisWeight(AreaLightSamples * density, competitor) * phase / (AreaLightSamples * density);
-            direct += VolumeIncident(medium, position, direction, distance, emitted, light.CastShadows != 0,
+            direct += VolumeIncident(solidAbsorption, medium, position, direction, distance, emitted, light.CastShadows != 0,
                                      shadowRays, primitiveTests, wavelength, sceneTime) *
                       weight;
         }
@@ -107,7 +108,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
             const float density = distance * distance / (area * facing);
             const float weight = (nee ? MisWeight(pdf, AreaLightSamples * density) : 1) *
                                  MediumPhase(dot(incoming, direction), medium.Anisotropy) / pdf;
-            direct += VolumeIncident(medium, position, direction, distance, emitted, light.CastShadows != 0,
+            direct += VolumeIncident(solidAbsorption, medium, position, direction, distance, emitted, light.CastShadows != 0,
                                      shadowRays, primitiveTests, wavelength, sceneTime) *
                       weight;
         }
@@ -138,7 +139,7 @@ float3 VolumeDirectLighting(MediumParameters medium, float3 position, float3 inc
                 const float competitor = proposal == 0 ? (importance ? phase : 1 / (4 * Pi)) : EnvironmentMapPdf(direction);
                 const float weight = (nee ? MisWeight(pdf, competitor) : 1) * phase / pdf;
                 const float3 emitted = DirectEnvironmentRadiance(direction, wavelength);
-                direct += VolumeIncident(medium, position, direction, MaximumRayDistance, emitted, true, shadowRays, primitiveTests, wavelength, sceneTime) * weight;
+                direct += VolumeIncident(solidAbsorption, medium, position, direction, MaximumRayDistance, emitted, true, shadowRays, primitiveTests, wavelength, sceneTime) * weight;
             }
         }
     }

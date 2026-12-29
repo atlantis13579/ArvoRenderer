@@ -114,6 +114,7 @@ struct PackedScene
     std::vector<PackedMaterial> Materials;
     std::vector<PackedLight> Lights;
     Detail::PackedRayTextureAtlas TextureAtlas;
+    std::vector<const SceneGeometry*> Objects;
     std::vector<MetalInstances::Record> Instances;
     std::vector<MetalInstances::Node> InstanceNodes;
 };

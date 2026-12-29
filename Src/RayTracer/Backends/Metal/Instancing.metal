@@ -228,7 +228,11 @@ bool IntersectInstances(SceneGeometryBuffers scene, EncodedRay ray, bool anyHit,
                                            range.NodeCount,
                                            range.TriangleCount,
                                            scene.Object.Acceleration,
-                                           scene.Object.SceneTime, scene.Object.Surface};
+                                           scene.Object.SceneTime, scene.Object.Surface
+#if defined(ARVO_METAL_RT)
+                                           , scene.Object.Native ? scene.Object.Native + instance.ObjectIndex : nullptr
+#endif
+            };
             HitData candidate{};
             uint candidateDistance = distanceBits;
             bool valid = true;

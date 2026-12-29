@@ -4,6 +4,7 @@
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
 #include "RayTracer/Backends/CPU/VolumeLighting.h"
 #include "RayTracer/Backends/CPU/InteriorAbsorption.h"
+#include "RectLightIntersection.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,7 +22,7 @@ MediumOptions InteriorMedium(const Material& material)
     medium.Anisotropy = material.SubsurfaceAnisotropy;
     const Float3 albedo = material.Albedo * material.SubsurfaceAlbedoScale;
     medium.Scattering = albedo / material.SubsurfaceMeanFreePath;
-    medium.Absorption = (Float3(1, 1, 1) - albedo) / material.SubsurfaceMeanFreePath;
+    medium.Absorption = (Float3(1, 1, 1) - albedo) / material.SubsurfaceMeanFreePath + material.InteriorAbsorption;
     return medium;
 }
 }
@@ -46,7 +47,9 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
     Float3 radiance;
     Float3 throughput(1.0f, 1.0f, 1.0f);
     bool includeRegisteredEmission = true;
-    uint32_t interiorMaterial = InvalidRayPrimitiveIndex;
+    InteriorLayers layers;
+    uint32_t parentLayer = 0;
+    uint32_t interiorMaterial = samples.CameraInterior;
     for (uint32_t bounce = 0; bounce <= settings.MaxReflectionBounces; ++bounce)
     {
         if (cancellation && cancellation())
@@ -56,8 +59,10 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         // One shutter observation is retained by every continuation and light
         // connection; resampling time at a bounce would join different scenes.
         const bool found = accelerator.IntersectAtTime(ray, hit, tests, samples.SceneTime);
+        float segmentEnd = found ? hit.Distance : ray.MaxDistance;
+        const RectAreaLight* rectangle = IntersectRectLights(scene, ray, segmentEnd);
         statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
-        if (bounce == 0 && found && !hit.FrontFace &&
+        if (interiorMaterial == ~0u && found && !hit.FrontFace &&
             HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
             interiorMaterial = hit.MaterialIndex;
         if (interiorMaterial != InvalidRayPrimitiveIndex)
@@ -71,12 +76,12 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
             {
                 flight = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
                     interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction,
-                    found ? hit.Distance : ray.MaxDistance, Sample2D(samples, domain ^ FreeFlightScramble).X);
+                    segmentEnd, Sample2D(samples, domain ^ FreeFlightScramble).X);
                 throughput = Multiply(throughput, flight.Weight);
             }
             else
             {
-                flight.Distance = found ? hit.Distance : ray.MaxDistance;
+                flight.Distance = segmentEnd;
             }
             throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, flight.Distance));
             if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
@@ -97,6 +102,16 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
                 continue;
             }
         }
+        if (rectangle)
+        {
+            if (includeRegisteredEmission)
+            {
+                const Float3 color = rectangle->Color;
+                const float scale = rectangle->Intensity / (rectangle->Size.X * rectangle->Size.Y);
+                radiance = radiance + Multiply(throughput, color * scale);
+            }
+            break;
+        }
         if (!found)
         {
             if (includeRegisteredEmission || !scene.Environment.Image.IsValid())
@@ -113,6 +128,10 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         const Float3 position = ray.Origin + ray.Direction * hit.Distance;
         if (material.Model != MaterialModel::Legacy)
         {
+            const uint32_t exterior = material.Model == MaterialModel::Dielectric && !hit.FrontFace ?
+                CameraParent(layers, parentLayer, samples.CameraParents) : interiorMaterial;
+            const Float3 exteriorAbsorption = exterior == ~0u ? Float3{} :
+                scene.Materials[exterior].InteriorAbsorption;
             const SurfaceBsdf bsdf(scene, material, hit, -ray.Direction, surface);
             const Float3 emission =
                 includeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
@@ -122,8 +141,7 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
                                                                               cancellation, samples, bounce,
                                                                               nullptr, interiorMaterial == InvalidRayPrimitiveIndex
                                                                               ? 0 : scene.Materials[interiorMaterial].SubsurfaceMeanFreePath,
-                                                                              interiorMaterial == InvalidRayPrimitiveIndex
-                                                                                  ? Float3() : scene.Materials[interiorMaterial].InteriorAbsorption));
+                                                                              exteriorAbsorption));
             if (material.Model == MaterialModel::Diffuse || bounce == settings.MaxReflectionBounces)
                 break;
             // One visible-normal/Fresnel event continues each glossy or ideal ray.
@@ -141,8 +159,11 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
             ray.Direction = continuation.Direction;
             ray.MinDistance = RayEpsilon;
             ray.MaxDistance = MaximumRayDistance;
-            if (HasMaterialInterior(material) && (continuation.Event & ScatteringTransmission) != 0)
-                interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex;
+            if ((continuation.Event & ScatteringTransmission) != 0)
+            {
+                CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                    hit.FrontFace, hit.MaterialIndex, samples.CameraParents);
+            }
             // The independent physical direct estimator owns registered emitter
             // connections, including discrete events. Keep only unregistered hits.
             includeRegisteredEmission = false;

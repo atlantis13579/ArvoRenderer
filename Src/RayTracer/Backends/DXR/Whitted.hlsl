@@ -93,7 +93,7 @@ Payload CastRay(float3 origin, float3 direction, float minimumDistance, float ma
     ray.Direction = direction;
     ray.TMin = minimumDistance;
     ray.TMax = maximumDistance;
-    TraceRay(SceneAcceleration, RAY_FLAG_FORCE_NON_OPAQUE, 0xff, 0, 1, 0, ray, payload);
+    TraceRay(SceneAcceleration, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
     return payload;
 }
 #endif
@@ -114,6 +114,8 @@ float Random01(uint seed)
 }
 
 #include "Sequence.hlsl"
+#include "InteriorLayers.hlsl"
+#include "RectLightIntersection.hlsl"
 #include "Adaptive.hlsl"
 #include "ThinLens.hlsl"
 
@@ -204,12 +206,13 @@ float3 SampleDiffuse(uint textureIndex, float2 texCoord, uint hasTexCoord)
 #include "Conductor.hlsl"
 #include "Dielectric.hlsl"
 #include "SurfaceScattering.hlsl"
+#include "LightingVisibility.hlsli"
 #include "EnvironmentLighting.hlsl"
 
 struct WhittedBranch
 {
     float3 Origin, Direction, Weight;
-    uint Depth, IncludeRegisteredEmission, InteriorMaterial;
+    uint Depth, IncludeRegisteredEmission, InteriorMaterial, ParentLayer;
 };
 struct WhittedEvents
 {
@@ -247,7 +250,7 @@ float WhittedVisibility(SurfaceBsdf surface, float3 position, float3 direction,
         direction = segment / distance;
     }
     IncrementLocalCounter(shadowRays);
-    const Payload blocker = CastRay(origin, direction, RayEpsilon, maximum);
+    const Payload blocker = CastShadowRay(origin, direction, RayEpsilon, maximum);
 #ifdef ARVO_INTERACTIVE_PREVIEW
     // Straight shadow transmission approximates refracted light paths; opaque
     // blockers still occlude through transparent shells.
@@ -281,11 +284,10 @@ float WhittedVisibility(SurfaceBsdf surface, float3 position, float3 direction,
 float3 WhittedBeam(SurfaceBsdf surface, float3 currentAbsorption, float3 direction, float distance)
 {
     float3 absorption = currentAbsorption;
-    if (any(surface.Material.InteriorAbsorption.xyz > 0))
+    if (surface.Material.Model == MaterialDielectric &&
+        ((dot(surface.GeometricNormal, direction) < 0) == surface.FrontFace))
     {
-        const bool transmitted = dot(direction, surface.GeometricNormal) < 0;
-        const bool inside = any(currentAbsorption > 0) != transmitted;
-        absorption = inside ? surface.Material.InteriorAbsorption.xyz : 0.0.xxx;
+        absorption = surface.Material.InteriorAbsorption.xyz;
     }
     return exp(-distance * absorption);
 }
@@ -505,7 +507,7 @@ void AccumulateFiniteLight(
         if (maximumDistance > RayEpsilon)
         {
             IncrementLocalCounter(shadowRays);
-            Payload shadow = CastRay(
+            Payload shadow = CastShadowRay(
                 shadowOrigin,
                 shadowOffset / shadowDistance,
                 RayEpsilon,
@@ -536,7 +538,7 @@ void AccumulateFiniteLight(
 [shader("raygeneration")]
 void RayGen()
 {
-    uint2 pixel = DispatchRaysIndex().xy;
+    const uint2 pixel = BatchOrigin + DispatchRaysIndex().xy;
     if (pixel.x >= Width || pixel.y >= Height)
         return;
 
@@ -589,8 +591,10 @@ void RayGen()
 #ifdef ARVO_INTERACTIVE_PREVIEW
         // Four optical boundaries and one primary rough footprint need at most
         // seven pending paths. A small stack also bounds driver continuation IR.
+        InteriorLayers layers = (InteriorLayers)0;
         WhittedBranch pending[8];
 #else
+        InteriorLayers layers = (InteriorLayers)0;
         WhittedBranch pending[WhittedBranchCapacity];
 #endif
         WhittedBranch root = (WhittedBranch)0;
@@ -598,7 +602,12 @@ void RayGen()
         root.Direction = direction;
         root.Weight = 1.0.xxx;
         root.IncludeRegisteredEmission = 1u;
+#ifdef ARVO_INTERACTIVE_PREVIEW
         root.InteriorMaterial = ~0u;
+#else
+        root.InteriorMaterial = CameraInterior;
+#endif
+        root.ParentLayer = 0;
         pending[0] = root;
         uint pendingCount = 1;
 #ifdef ARVO_INTERACTIVE_PREVIEW
@@ -619,26 +628,30 @@ void RayGen()
             float3 throughput = branch.Weight;
             const uint bounce = branch.Depth;
             uint interiorMaterial = branch.InteriorMaterial;
-            if (PrimitiveCount == 0)
+            Payload payload = MissPayload(MaximumRayDistance);
+            if (PrimitiveCount != 0)
             {
-                if (branch.IncludeRegisteredEmission != 0u || !HasEnvironmentMap())
-                {
-                    radiance += throughput * Background(direction);
-                }
-                continue;
+                payload = CastRay(origin, direction, RayEpsilon, MaximumRayDistance);
             }
-            Payload payload = CastRay(
-                origin,
-                direction,
-                RayEpsilon,
-                MaximumRayDistance);
             const bool found = (payload.Flags & SurfaceHitFlag) != 0;
-            if (bounce == 0 && found && (payload.Flags & SurfaceFrontFaceFlag) == 0 &&
+            float segmentEnd = found ? asfloat(payload.DistanceBits) : MaximumRayDistance;
+            const uint rectangle = IntersectRectLights(origin, direction, RayEpsilon, segmentEnd);
+            if (interiorMaterial == ~0u && found && (payload.Flags & SurfaceFrontFaceFlag) == 0 &&
                 any(Materials[payload.MaterialIndex].InteriorAbsorption.xyz > 0))
                 interiorMaterial = payload.MaterialIndex;
             const float3 absorption = interiorMaterial == ~0u ? 0.0.xxx :
                 Materials[interiorMaterial].InteriorAbsorption.xyz;
-            throughput *= exp(-absorption * (found ? asfloat(payload.DistanceBits) : MaximumRayDistance));
+            throughput *= exp(-absorption * segmentEnd);
+            if (rectangle != ~0u)
+            {
+                if (branch.IncludeRegisteredEmission != 0u)
+                {
+                    const LightData source = Lights[rectangle];
+                    const float scale = source.Intensity / (source.Width * source.Height);
+                    radiance += throughput * source.Color * scale;
+                }
+                continue;
+            }
             if (!found)
             {
                 if (branch.IncludeRegisteredEmission != 0u || !HasEnvironmentMap())
@@ -672,6 +685,10 @@ void RayGen()
             float3 viewDirection = NormalizeSafe(-direction, payload.Normal);
             if (material.Model != MaterialLegacy)
             {
+                const uint exterior = material.Model == MaterialDielectric && (payload.Flags & SurfaceFrontFaceFlag) == 0 ?
+                    CameraParent(layers, branch.ParentLayer) : interiorMaterial;
+                const float3 exteriorAbsorption = exterior == ~0u ? 0.0f.xxx :
+                    Materials[exterior].InteriorAbsorption.xyz;
                 SurfaceBsdf scattering = MakeSurfaceBsdf(material, payload, viewDirection, surface);
 #ifdef ARVO_INTERACTIVE_PREVIEW
                 const SurfaceBsdf original = scattering;
@@ -684,10 +701,10 @@ void RayGen()
                     ? material.Emission.xyz : 0.0.xxx;
 #ifdef ARVO_INTERACTIVE_PREVIEW
                 radiance += throughput * (emission + PreviewLighting(original, scattering, events, payload,
-                    position, viewDirection, shadowRays, samples, bounce, absorption));
+                    position, viewDirection, shadowRays, samples, bounce, exteriorAbsorption));
 #else
                 radiance += throughput * (emission + WhittedPhysicalLighting(scattering, events, position,
-                    shadowRays, samples, bounce, absorption));
+                    shadowRays, samples, bounce, exteriorAbsorption));
 #endif
                 if (bounce == MaxReflectionBounces)
                     continue;
@@ -717,11 +734,13 @@ void RayGen()
                     continuation.Depth = bounce + 1;
                     // Direct connections already accounted for registered emitters.
                     continuation.IncludeRegisteredEmission = 0u;
-                    continuation.InteriorMaterial =
-                        (event.Event & ScatteringTransmission) != 0u &&
-                        any(material.InteriorAbsorption.xyz > 0) ?
-                        ((payload.Flags & SurfaceFrontFaceFlag) != 0 ? payload.MaterialIndex : ~0u) :
-                        interiorMaterial;
+                    continuation.InteriorMaterial = interiorMaterial;
+                    continuation.ParentLayer = branch.ParentLayer;
+                    if ((event.Event & ScatteringTransmission) != 0)
+                    {
+                        CrossCameraInterior(layers, continuation.InteriorMaterial, continuation.ParentLayer,
+                                            bounce, (payload.Flags & SurfaceFrontFaceFlag) != 0, payload.MaterialIndex);
+                    }
 #ifdef ARVO_INTERACTIVE_PREVIEW
                     const bool roughTransmission = (event.Event & ScatteringTransmission) != 0 &&
                         original.Material.Optical.x > 0 && bounce == 0 &&
@@ -768,7 +787,7 @@ void RayGen()
                             dot(payload.Normal, directionToLight) >= 0.0
                                 ? payload.Normal
                                 : -payload.Normal;
-                        Payload shadow = CastRay(
+                        Payload shadow = CastShadowRay(
                             position + shadowNormal * RayEpsilon,
                             directionToLight,
                             RayEpsilon,
@@ -867,6 +886,7 @@ void RayGen()
             continuation.Depth = bounce + 1;
             continuation.IncludeRegisteredEmission = 1u;
             continuation.InteriorMaterial = interiorMaterial;
+            continuation.ParentLayer = branch.ParentLayer;
             pending[pendingCount++] = continuation;
             IncrementLocalCounter(reflectionRays);
         }

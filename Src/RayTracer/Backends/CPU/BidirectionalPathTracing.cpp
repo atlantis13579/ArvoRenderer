@@ -2,6 +2,7 @@
 #include "RayTracer/Backends/CPU/BidirectionalPathTracing.h"
 #include "RayTracer/Backends/CPU/BidirectionalMis.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
+#include "RayTracer/Backends/CPU/RectLightIntersection.h"
 #include <algorithm>
 #include <cmath>
 
@@ -117,35 +118,7 @@ PathDensity ConvertToVertex(const Scene& scene, PathDensity pdf, const BdptVerte
 
 uint32_t FindEmitter(const PreparedEmissionScene& emitters, uint32_t primitive, bool environment = false)
 {
-    for (uint32_t i = 0; i < emitters.Sources.size(); ++i)
-    {
-        const Arvo::RayTracing::PackedEmitter& source = emitters.Sources[i];
-        if (environment ? source.Kind == EmitterKind::Environment
-                        : (primitive != InvalidRayPrimitiveIndex && source.Primitive == primitive))
-            return i;
-    }
-    return InvalidEmitterIndex;
-}
-bool IntersectRectangle(const PackedEmitter& source, const Ray& ray, float& distance)
-{
-    if (source.Kind != EmitterKind::Rectangle)
-        return false;
-    const float denominator = Dot(source.Direction, ray.Direction);
-    if (denominator == 0)
-        return false;
-    const float t = Dot(source.Direction, source.Origin - ray.Origin) / denominator;
-    if (!(t > ray.MinDistance && t < ray.MaxDistance && t <= distance))
-        return false;
-    const Float3 helper =
-        std::abs(source.Direction.Y) < BasisParallelThreshold ? Float3(0, 1, 0) : Float3(1, 0, 0);
-    const Float3 tangent = Normalize(Cross(helper, source.Direction)),
-                 bitangent = Cross(source.Direction, tangent);
-    const Float3 relative = ray.Origin + ray.Direction * t - source.Origin;
-    if (std::abs(Dot(relative, tangent)) > source.Width / 2 ||
-        std::abs(Dot(relative, bitangent)) > source.Height / 2)
-        return false;
-    distance = t;
-    return true;
+    return LookupEmitter(emitters.Sources, environment, primitive);
 }
 Float3 EmitterValue(const EnvironmentDistribution* environment, const PackedEmitter& source, Float3 outgoing)
 {
@@ -195,16 +168,18 @@ void Walk(const Scene& scene, const SceneAccelerator& accelerator, Ray ray, Floa
         SurfaceHit hit;
         uint64_t tests = 0;
         const bool found = accelerator.Intersect(ray, hit, tests);
-        statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         BdptVertex& vertex = path.Vertices[path.Count];
         vertex.ToPrevious = -ray.Direction;
         vertex.Throughput = throughput;
         uint32_t rectangle = InvalidEmitterIndex;
-        float rectangleDistance = found ? hit.Distance + RayEpsilon : ray.MaxDistance;
+        const bool emitterProxy = found && hit.MaterialIndex < scene.Materials.size() &&
+            scene.Materials[hit.MaterialIndex].SampledEmitter;
+        float rectangleDistance = found ? hit.Distance + (emitterProxy ? RayEpsilon : 0) : ray.MaxDistance;
         if (emitters)
-            for (uint32_t i = 0; i < emitters->Sources.size(); ++i)
-                if (IntersectRectangle(emitters->Sources[i], ray, rectangleDistance))
-                    rectangle = i;
+        {
+            rectangle = ClosestRectangle(*emitters, ray, rectangleDistance, tests);
+        }
+        statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         if (path.Count == 1 && found && !hit.FrontFace &&
             scene.Materials[hit.MaterialIndex].SubsurfaceMeanFreePath > 0)
             interiorMaterial = hit.MaterialIndex;
@@ -593,26 +568,6 @@ float ConnectionMis(const Scene& scene, const PreparedEmissionScene& emitters, c
     strategies[count].Enabled = 0; // The camera is explicitly sampled, never intersected.
     return BidirectionalMisWeights(pdf.data(), count, strategies.data(), heuristic).Values[s];
 }
-bool OccludedScene(const SceneAccelerator& accelerator, const PreparedEmissionScene& emitters, const Ray& ray,
-                   AtomicStatistics& statistics)
-{
-    uint64_t tests = 0;
-    bool blocked = accelerator.Occluded(ray, tests);
-    if (!blocked)
-        for (const Arvo::RayTracing::PackedEmitter& source : emitters.Sources)
-            if (source.Kind == EmitterKind::Rectangle)
-            {
-                ++tests;
-                float distance = ray.MaxDistance;
-                if (IntersectRectangle(source, ray, distance))
-                {
-                    blocked = true;
-                    break;
-                }
-            }
-    statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
-    return blocked;
-}
 bool VisibleConnection(const SceneAccelerator& accelerator, const PreparedEmissionScene& emitters,
                        Float3 origin, Float3 target, AtomicStatistics& statistics)
 {
@@ -803,6 +758,7 @@ BdptConnection EvaluateBidirectionalEmitterHit(const Scene& scene, const Prepare
     return result;
 }
 bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accelerator,
+                       const PreparedEmissionScene& emitters,
                               const CameraFrame& camera, const RenderSettings& settings, LinearFilm& film,
                               AtomicStatistics& statistics, const CancellationProbe& cancellation,
                               const BdptDispatcher& dispatch, std::string& error)
@@ -820,7 +776,6 @@ bool RenderBidirectionalFrame(const Scene& scene, const SceneAccelerator& accele
         error = "BDPT requires full physical visibility for every connection strategy.";
         return false;
     }
-    const PreparedEmissionScene emitters = PrepareEmitters(scene);
     for (const Arvo::RayTracing::PackedEmitter& source : emitters.Sources)
         if (!(source.Flags & EmitterCastsShadows))
         {

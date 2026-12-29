@@ -58,7 +58,7 @@ float3 LegacyEnvironmentLighting(float3 position, float3 normal, float3 view, fl
             if (ShadowStrength > 0)
             {
                 IncrementLocalCounter(shadowRays);
-                const Payload blocker = CastRay(position + normal * RayEpsilon, direction, RayEpsilon, MaximumRayDistance);
+                const Payload blocker = CastShadowRay(position + normal * RayEpsilon, direction, RayEpsilon, MaximumRayDistance);
                 if ((blocker.Flags & SurfaceHitFlag) != 0u)
                 {
                     visible -= saturate(ShadowStrength);

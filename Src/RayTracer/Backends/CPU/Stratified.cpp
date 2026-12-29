@@ -4,33 +4,33 @@
 
 namespace Arvo::RayTracing::Cpu
 {
-namespace
-{
-uint32_t GreatestCommonDivisor(uint32_t a, uint32_t b)
-{
-    while (b)
-    {
-        const uint32_t remainder = a % b;
-        a = b;
-        b = remainder;
-    }
-    return a;
-}
-}
-
-// Jitter one point in each equal-area cell. Ragged rows have height columns/N,
-// so prime sample counts also cover the entire square without unequal weights.
-// Independent affine permutations associate the 2D strata across path domains.
-// See PBRT 4e, "Stratified Sampler" (padding low-dimensional sample domains).
+// A keyed permutation on the next power of two keeps the two axes of
+// different sample domains from sharing the same low-bit strata. Cycle
+// walking preserves the bijection for ragged grids and prime counts.
 Float2 StratifiedSample(const SampleContext& context, uint32_t dimension)
 {
     constexpr float OneMinusEpsilon = 1.0f - 1.0f / 16777216.0f;
     const uint32_t count = context.SampleCount;
     const uint32_t key = Hash(context.PixelSeed ^ dimension);
-    uint32_t multiplier = key % count;
-    while (GreatestCommonDivisor(multiplier, count) != 1u)
-        multiplier = (multiplier + 1u) % count;
-    const uint32_t stratum = (context.SampleIndex * multiplier + Hash(key) % count) % count;
+    uint32_t mask = count - 1u;
+    mask |= mask >> 1u;
+    mask |= mask >> 2u;
+    mask |= mask >> 4u;
+    mask |= mask >> 8u;
+    mask |= mask >> 16u;
+    uint32_t stratum = context.SampleIndex;
+    do
+    {
+        stratum = (stratum + key) & mask;
+        stratum ^= stratum >> 8u;
+        stratum = ((stratum ^ (stratum >> 4u)) * 0x85ebca6bu) & mask;
+        stratum ^= stratum >> 2u;
+        stratum = ((stratum ^ (key >> 16u)) * 0xc2b2ae35u) & mask;
+        stratum ^= stratum >> 1u;
+        stratum = (stratum * 0x9e3779b9u + (key >> 8u)) & mask;
+        stratum ^= stratum >> 5u;
+        stratum ^= stratum >> 3u;
+    } while (stratum >= count);
     const uint32_t rows = static_cast<uint32_t>(std::sqrt(static_cast<float>(count)));
     const uint32_t columns = count / rows, wideRows = count % rows;
     const uint32_t wideCells = wideRows * (columns + 1u);

@@ -19,7 +19,7 @@ struct QueryHit
 };
 static_assert(sizeof(QueryRay) == 32 && sizeof(QueryHit) == 64, "CUDA query ABI mismatch.");
 
-extern "C" __global__ void QueryRaysKernel(
+ARVO_KERNEL void QueryRaysKernel(
     const PackedAccelerationNode* nodes,
     const PackedPrimitiveRef* primitiveRefs,
     const PackedTriangle* triangles,
@@ -30,7 +30,7 @@ extern "C" __global__ void QueryRaysKernel(
 {
     constexpr unsigned int HitFlag = 1u, TexCoordFlag = 2u, FrontFaceFlag = 4u;
     const FrameConstants constants = *constantsPointer;
-    const unsigned int localIndex = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int localIndex = TransportLane();
     if (localIndex >= constants.PixelCount)
         return;
     const unsigned int index = constants.PixelBegin + localIndex;
@@ -54,3 +54,5 @@ extern "C" __global__ void QueryRaysKernel(
         | (hit.FrontFace ? FrontFaceFlag : 0u) : 0u;
     hits[index] = output;
 }
+
+ARVO_RAYGEN(QueryRaysKernel)

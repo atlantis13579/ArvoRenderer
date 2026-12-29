@@ -1,4 +1,5 @@
 #pragma once
+#include "Renderer/EmitterData.h"
 #include "RayTracer/Backends/CPU/CameraEndpoint.h"
 #include "RayTracer/Backends/CPU/EmitterEndpoint.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
@@ -98,7 +99,8 @@ BdptConnection EvaluateBidirectionalEmitterHit(const Scene&, const PreparedEmiss
 using BdptDispatcher = std::function<void(uint32_t, const std::function<void(uint32_t)>&)>;
 // Full-image light samples are also generated for cropped output. Deterministic
 // bounded batches keep cross-pixel splats separate until a complete sample pass.
-bool RenderBidirectionalFrame(const Scene&, const SceneAccelerator&, const CameraFrame&,
+bool RenderBidirectionalFrame(const Scene&, const SceneAccelerator&,
+                       const PreparedEmissionScene&, const CameraFrame&,
                               const RenderSettings&, LinearFilm&, AtomicStatistics&, const CancellationProbe&,
                               const BdptDispatcher&, std::string& error);
 } // namespace Arvo::RayTracing::Cpu

@@ -37,3 +37,12 @@ __device__ float2 Sample2D(SampleContext context, unsigned int dimension)
     default: return make_float2(0.0f, 0.0f); // Invalid settings are rejected on the host.
     }
 }
+
+__device__ float2 CameraRasterSample(SampleContext samples)
+{
+    if (samples.SampleCount == 1 && samples.Sequence == IndependentSequence && samples.SamplingSeed == 0)
+    {
+        return make_float2(0.5f, 0.5f);
+    }
+    return Sample2D(samples, 0u);
+}

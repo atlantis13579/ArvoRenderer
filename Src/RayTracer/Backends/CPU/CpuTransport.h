@@ -165,6 +165,8 @@ struct CameraFrame
     float HalfHeight = 1.0f;
     CameraLens Lens;
     MotionData::Exposure Motion;
+    uint32_t CameraInterior = InvalidRayPrimitiveIndex;
+    const uint32_t* CameraParents = nullptr;
 };
 
 using Detail::SampleDiffuseTexture;
@@ -182,6 +184,8 @@ struct SampleContext
     const PreparedSpectralFrame* SpectralFrame = nullptr;
     float SceneTime = 0;
     const EnvironmentDistribution* Environment = nullptr;
+    uint32_t CameraInterior = InvalidRayPrimitiveIndex;
+    const uint32_t* CameraParents = nullptr;
 };
 
 uint32_t Hash(uint32_t value);

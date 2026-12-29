@@ -10,8 +10,8 @@ namespace Arvo::RayTracing::Cpu
 // Cook, Carpenter and Catmull, "The Reyes Image Rendering Architecture" (1987).
 // This renderer borrows dicing, then traces the displaced triangles with its
 // selected integrator; it does not replace transport with Reyes visibility.
-// A connected component uses one power-of-two grid level. This deliberately
-// trades some over-tessellation for matching edges without transition patches.
+// Grid levels are local to each patch. Shared edges use the finer side's
+// positions when the host assembles transitions between adjacent grids.
 // The full-film projection estimates density; limits are reported in the plan.
 // https://graphics.pixar.com/library/Reyes/
 namespace

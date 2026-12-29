@@ -19,7 +19,7 @@ kernel void ArvoQueryRays(
     device QueryHit *hits [[buffer(6)]],
     device const PackedMaterial* materials [[buffer(7)]],
     device const PackedTextureDescriptor* textures [[buffer(10)]],
-    device const uint* textureTexels [[buffer(11)]], device const InstanceRecord *instances [[buffer(13)]],
+    device const uint* textureTexels [[buffer(11)]], ARVO_RT_ARGUMENT device const InstanceRecord *instances [[buffer(13)]],
     device const InstanceNode *instanceNodes [[buffer(14)]], device atomic_uint *instanceError [[buffer(15)]],
     uint gridIndex [[thread_position_in_grid]])
 {
@@ -29,7 +29,7 @@ kernel void ArvoQueryRays(
     const uint index = constants.PixelBegin + gridIndex;
     const SceneGeometryBuffers geometry = {{nodes, primitiveRefs, triangles, spheres, constants.NodeCount,
                                             constants.TriangleCount, constants.Acceleration, 0,
-            {materials, textures, textureTexels, constants.MaterialCount, constants.TextureCount}},
+            {materials, textures, textureTexels, constants.MaterialCount, constants.TextureCount} ARVO_RT_GEOMETRY},
                                            instances,
                                            instanceNodes,
                                            instanceError,

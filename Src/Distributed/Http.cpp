@@ -431,10 +431,20 @@ Message Read(Socket socket, std::size_t maximumBody, const std::atomic<bool>* ca
 }
 
 void Reply(Socket socket, int status, const Bytes& body, const std::string& type,
-           const CancellationProbe& cancelled)
+           const CancellationProbe& cancelled, const std::map<std::string, std::string>& metadata)
 {
-    const std::string header = "HTTP/1.1 " + std::to_string(status) + " Arvo\r\nContent-Length: " +
-        std::to_string(body.size()) + "\r\nContent-Type: " + type + "\r\nConnection: close\r\n\r\n";
+    std::string header = "HTTP/1.1 " + std::to_string(status) + " Arvo\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\nContent-Type: " + type + "\r\n";
+    for (const std::pair<const std::string, std::string>& field : metadata)
+    {
+        if (field.first.find_first_of("\r\n:") != std::string::npos ||
+            field.second.find_first_of("\r\n") != std::string::npos)
+        {
+            throw std::runtime_error("Invalid response metadata");
+        }
+        header += "X-Arvo-" + field.first + ": " + field.second + "\r\n";
+    }
+    header += "Connection: close\r\n\r\n";
     Send(socket, header.data(), header.size(), cancelled);
     Send(socket, body.data(), body.size(), cancelled);
 }
@@ -473,6 +483,7 @@ Response RequestData(const std::string& endpoint, const std::string& method,
     if (version != "HTTP/1.1" && version != "HTTP/1.0")
         throw std::runtime_error("Invalid HTTP response");
     result.Body = std::move(message.Body);
+    result.Headers = std::move(message.Headers);
     return result;
 }
 } // namespace

@@ -5,6 +5,7 @@
 #include "RayTracer/Backends/CPU/SpectralTransport.h"
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
 #include "RayTracer/Backends/CPU/InteriorAbsorption.h"
+#include "RectLightIntersection.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +23,7 @@ MediumOptions InteriorMedium(const Material& material)
     medium.Anisotropy = material.SubsurfaceAnisotropy;
     const Float3 albedo = material.Albedo * material.SubsurfaceAlbedoScale;
     medium.Scattering = albedo / material.SubsurfaceMeanFreePath;
-    medium.Absorption = (Float3(1, 1, 1) - albedo) / material.SubsurfaceMeanFreePath;
+    medium.Absorption = (Float3(1, 1, 1) - albedo) / material.SubsurfaceMeanFreePath + material.InteriorAbsorption;
     return medium;
 }
 }
@@ -39,22 +40,27 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
 {
     const SpectralPath spectral(samples, settings.Transport.ImportanceSampling);
     const MediumOptions exteriorMedium = spectral.Enabled() ? spectral.Medium() : settings.Medium;
-    uint32_t interiorMaterial = InvalidRayPrimitiveIndex;
+    InteriorLayers layers;
+    uint32_t parentLayer = 0;
+    uint32_t interiorMaterial = samples.CameraInterior;
     Float3 radiance;
     Float3 throughput(1.0f, 1.0f, 1.0f);
     bool includeRegisteredEmission = true;
     float etaScale = 1.0f;
-    for (uint32_t bounce = 0; bounce <= settings.MaxReflectionBounces; ++bounce)
+    // The final BSDF sample may see the procedural sky. It cannot start another scattering event.
+    const bool proceduralSky = !scene.Environment.Image.IsValid();
+    for (uint32_t bounce = 0; bounce <= settings.MaxReflectionBounces + 1u; ++bounce)
     {
         if (cancellation && cancellation())
             break;
         SurfaceHit hit;
         uint64_t primitiveTests = 0;
         const bool found = accelerator.IntersectAtTime(ray, hit, primitiveTests, samples.SceneTime);
+        float segmentEnd = found ? hit.Distance : ray.MaxDistance;
+        const RectAreaLight* rectangle = IntersectRectLights(scene, ray, segmentEnd);
         statistics.PrimitiveTests.fetch_add(primitiveTests, std::memory_order_relaxed);
-        // A primary back face also identifies a camera starting inside a solid.
-        // Scene validation guarantees closed, outward, nonoverlapping interiors.
-        if (bounce == 0 && found && !hit.FrontFace && HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
+        // A back face also identifies a ray starting inside an enclosing solid.
+        if (interiorMaterial == ~0u && found && !hit.FrontFace && HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
             interiorMaterial = hit.MaterialIndex;
         Material interior;
         MediumOptions medium = exteriorMedium;
@@ -78,21 +84,28 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
             {
                 const Arvo::RayTracing::Cpu::SubsurfaceFlight event = SampleSubsurfaceFlight(interior.SubsurfaceMeanFreePath,
                     interior.Albedo * interior.SubsurfaceAlbedoScale, ray.Direction,
-                    found ? hit.Distance : ray.MaxDistance, flightVariates.X);
+                    segmentEnd, flightVariates.X);
                 flight = {event.Weight, event.Distance, event.Scattered};
             }
             else
-                flight = SampleMedium(medium, segment, found ? hit.Distance : ray.MaxDistance, flightVariates);
+                flight = SampleMedium(medium, segment, segmentEnd, flightVariates);
             throughput = Multiply(throughput, flight.Weight);
-            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, flight.Distance));
+            // The fog interval can end before the solid boundary.
+            const float solidDistance = flight.Scattered ? flight.Distance : segmentEnd;
+            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, solidDistance));
             if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
                 break;
             if (flight.Scattered)
             {
+                if (bounce > settings.MaxReflectionBounces)
+                {
+                    break;
+                }
                 const Float3 position = ray.Origin + ray.Direction * flight.Distance;
                 radiance = radiance + Multiply(throughput, VolumeDirectLighting(scene, accelerator, position,
-                    ray.Direction, settings, statistics, cancellation, samples, bounce, &spectral, &medium));
-                if (bounce == settings.MaxReflectionBounces)
+                    ray.Direction, settings, statistics, cancellation, samples, bounce, &spectral, &medium,
+                    interior.SubsurfaceMeanFreePath > 0 ? Float3{} : interior.InteriorAbsorption));
+                if (bounce == settings.MaxReflectionBounces && !proceduralSky)
                     break;
                 Float3 direction;
                 if (interior.SubsurfaceMeanFreePath > 0)
@@ -108,7 +121,7 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
                         Sample2D(samples, domain ^ PhaseScramble), settings.Transport.ImportanceSampling, pdf);
                     throughput = throughput * (MediumPhase(Dot(ray.Direction, direction), medium.Anisotropy) / pdf);
                 }
-                if (settings.Transport.RussianRoulette && bounce + 1 >= settings.Transport.RouletteStartDepth)
+                if (bounce < settings.MaxReflectionBounces && settings.Transport.RussianRoulette && bounce + 1 >= settings.Transport.RouletteStartDepth)
                 {
                     const float survival = RouletteProbability(throughput * etaScale);
                     if (Sample2D(samples, domain ^ RouletteScramble).X >= survival)
@@ -124,11 +137,25 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
         else if (interiorMaterial != InvalidRayPrimitiveIndex)
         {
             throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption,
-                found ? hit.Distance : ray.MaxDistance));
+                segmentEnd));
+        }
+        if (bounce > settings.MaxReflectionBounces && (found || rectangle != nullptr))
+        {
+            break;
+        }
+        if (rectangle)
+        {
+            if (includeRegisteredEmission)
+            {
+                const Float3 color = spectral.RectColor(scene, *rectangle);
+                const float scale = rectangle->Intensity / (rectangle->Size.X * rectangle->Size.Y);
+                radiance = radiance + Multiply(throughput, color * scale);
+            }
+            break;
         }
         if (!found)
         {
-            if (includeRegisteredEmission || !scene.Environment.Image.IsValid())
+            if (includeRegisteredEmission || proceduralSky)
             {
                 radiance = radiance + Multiply(throughput, spectral.Environment(scene, ray));
             }
@@ -141,13 +168,17 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
         const Float3 position = ray.Origin + ray.Direction * hit.Distance;
         if (material.Model != MaterialModel::Legacy)
         {
+            const uint32_t exterior = material.Model == MaterialModel::Dielectric && !hit.FrontFace ?
+                CameraParent(layers, parentLayer, samples.CameraParents) : interiorMaterial;
+            const Float3 exteriorAbsorption = exterior == interiorMaterial ? interior.InteriorAbsorption :
+                (exterior == ~0u ? Float3{} : spectral.EvaluateMaterial(scene.Materials[exterior], exterior).InteriorAbsorption);
             const SurfaceBsdf bsdf(scene, material, hit, -ray.Direction, surface);
             const Float3 emission = includeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
             radiance = radiance + Multiply(throughput, emission
                 + PhysicalDirectLighting(scene, accelerator, position, bsdf, settings,
                     statistics, cancellation, samples, bounce, &spectral, interior.SubsurfaceMeanFreePath,
-                    interior.InteriorAbsorption));
-            if (bounce == settings.MaxReflectionBounces)
+                    exteriorAbsorption));
+            if (bounce == settings.MaxReflectionBounces && !proceduralSky)
                 break;
             const uint32_t dimension = (bounce + 1u) * BounceSeedMultiplier;
             const SurfaceSample sample = bsdf.Sample(Sample2D(samples, dimension),
@@ -158,7 +189,7 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
             if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
                 break;
             etaScale *= sample.RelativeIndex * sample.RelativeIndex;
-            if (settings.Transport.RussianRoulette && bounce + 1u >= settings.Transport.RouletteStartDepth)
+            if (bounce < settings.MaxReflectionBounces && settings.Transport.RussianRoulette && bounce + 1u >= settings.Transport.RouletteStartDepth)
             {
                 // PBRT v4, "A Better Path Tracer": remove the radiance eta^2
                 // factor only for roulette decisions.
@@ -172,8 +203,11 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
             ray.Direction = sample.Direction;
             ray.MinDistance = RayEpsilon;
             ray.MaxDistance = MaximumRayDistance;
-            if (HasMaterialInterior(material) && (sample.Event & ScatteringTransmission) != 0)
-                interiorMaterial = hit.FrontFace ? hit.MaterialIndex : InvalidRayPrimitiveIndex;
+            if ((sample.Event & ScatteringTransmission) != 0)
+            {
+                CrossCameraInterior(layers, interiorMaterial, parentLayer, bounce,
+                                    hit.FrontFace, hit.MaterialIndex, samples.CameraParents);
+            }
             // PhysicalDirectLighting includes discrete BSDF-to-emitter samples.
             includeRegisteredEmission = false;
             statistics.ReflectionRays.fetch_add(1, std::memory_order_relaxed);
@@ -185,12 +219,16 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
         const Float3 emission = includeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
         radiance = radiance + Multiply(throughput,
             emission + (direct - material.Emission) * (1.0f - reflectivity));
-        if (bounce == settings.MaxReflectionBounces)
+        if (bounce == settings.MaxReflectionBounces && !proceduralSky)
             break;
 
         const uint32_t dimension = (bounce + 1u) * BounceSeedMultiplier;
         const bool mirrorSelected = Sample2D(samples, dimension ^ LobeSelectionScramble).X < reflectivity;
         includeRegisteredEmission = mirrorSelected;
+        if (bounce == settings.MaxReflectionBounces && includeRegisteredEmission)
+        {
+            break;
+        }
         Float3 outgoing;
         if (mirrorSelected)
         {
@@ -205,7 +243,7 @@ Float3 PathTracing(const Scene& scene, const SceneAccelerator& accelerator, Ray 
             if (!settings.Transport.ImportanceSampling)
                 throughput = throughput * (2.0f * std::max(0.0f, Dot(hit.Normal, outgoing)));
         }
-        if (settings.Transport.RussianRoulette && bounce + 1u >= settings.Transport.RouletteStartDepth)
+        if (bounce < settings.MaxReflectionBounces && settings.Transport.RussianRoulette && bounce + 1u >= settings.Transport.RouletteStartDepth)
         {
             const float survival = RouletteProbability(throughput * etaScale);
             if (Sample2D(samples, dimension ^ RouletteScramble).X >= survival)

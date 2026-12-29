@@ -377,14 +377,7 @@ float3 VcmSurfaceColor(HitData hit)
 }
 uint VcmFindSource(uint primitive, bool environment)
 {
-    for (uint i = 0; i < EmitterCount; ++i)
-    {
-        PackedEmitter source = Emitters[i];
-        if (environment ? source.Kind == PackedEmitterEnvironment
-                        : primitive != InvalidPrimitiveIndex && source.Primitive == primitive)
-            return i;
-    }
-    return InvalidPrimitiveIndex;
+    return LookupEmitter(Emitters, EmitterCount, environment, primitive);
 }
 VcmPathVertex VcmIntersect(RayData ray, inout VcmStatistics statistics)
 {
@@ -399,8 +392,11 @@ VcmPathVertex VcmIntersect(RayData ray, inout VcmStatistics statistics)
         VcmMeanFreePath(hit.MaterialIndex) > 0)
         vertex.Reserved0 = hit.MaterialIndex;
     // Analytic area sources replace their raster geometry proxies at equal depth.
-    float nearest = found ? hit.Distance + RayEpsilon : ray.MaximumDistance;
-    for (uint i = 0; i < EmitterCount; ++i)
+    const bool proxy = found && hit.MaterialIndex < MaterialCount && Materials[hit.MaterialIndex].SampledEmitter != 0u;
+    float nearest = found ? hit.Distance + (proxy ? RayEpsilon : 0) : ray.MaximumDistance;
+    for (uint i = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterRectangle),
+         rectangleEnd = EmitterGroupBegin(Emitters, EmitterCount, PackedEmitterEnvironment);
+         i < rectangleEnd; ++i)
     {
         const PackedEmitter source = Emitters[i];
         if (source.Kind != PackedEmitterRectangle || !(source.Width > 0 && source.Height > 0))
@@ -411,7 +407,7 @@ VcmPathVertex VcmIntersect(RayData ray, inout VcmStatistics statistics)
         if (denominator == 0)
             continue;
         const float distance = dot(source.Origin - ray.Origin, normal) / denominator;
-        if (!(distance > ray.MinimumDistance && distance < ray.MaximumDistance && distance <= nearest))
+        if (!(distance > ray.MinimumDistance && distance < ray.MaximumDistance && distance < nearest))
             continue;
         const LightEmissionFrame frame = EmissionFrame(normal);
         const float3 position = ray.Origin + distance * ray.Direction, relative = position - source.Origin;
@@ -1155,7 +1151,8 @@ VcmContribution VcmCouple(VcmPath light, VcmPath camera, VcmCouplingQuery query,
         const double logarithm = VcmLog2Positive(mis) - measure.Log2Value -
                                  VcmLog2Positive(options.MergingSamples);
         const double kernel = logarithm <= 0 ? VcmRelativeExp2(logarithm) : 1 / VcmRelativeExp2(-logarithm);
-        const double shadingArea = volume ? 1 : abs(dot(eye.Normal, photon.ToPrevious)) / projected;
+        // Divide collision density by extinction before merging two volume vertices.
+        const double shadingArea = volume ? VcmMeanFreePath(eye.Material) : abs(dot(eye.Normal, photon.ToPrevious)) / projected;
         return VcmResolve(result, value, kernel * shadingArea, mis);
     }
     if ((s == 1 && (t == 1 || options.NextEventEstimation == 0)) ||

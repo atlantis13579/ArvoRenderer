@@ -9,6 +9,13 @@ def compilation_unit(path, root, active=()):
     if not path.is_relative_to(root.resolve()) or path in active:
         raise ValueError('Metal include must be local and acyclic: ' + str(path))
     source = path.read_text(encoding='utf-8')
+    # A flattened runtime source has no file identity. Preserve once-only
+    # semantics even when the first include is in an inactive #if branch.
+    once = re.compile(r'^[ \t]*#pragma[ \t]+once[ \t]*$', re.MULTILINE)
+    if once.search(source):
+        relative = path.relative_to(root.resolve()).as_posix()
+        guard = 'ARVO_EMBED_ONCE_' + re.sub(r'[^a-zA-Z0-9]', '_', relative)
+        source = f'#ifndef {guard}\n#define {guard}\n' + once.sub('', source) + '\n#endif\n'
     # Metal's runtime compiler receives a string and has no source-directory
     # include search path. Expand native leaf files exactly as a preprocessor;
     # never read or translate another backend's source.
