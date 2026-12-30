@@ -21,6 +21,7 @@ inline bool IsSurfaceEmitter(const PackedEmitter& source)
 // Weight includes inverse source PMF exactly once. Endpoint position/direction
 // PDFs remain conditional (delta masses in samples); keep SelectionProbability
 // separately for path-space MIS. Use an independent source-selection variate.
+Float2 EmitterTexCoord(const PackedEmitter& source, Float2 variates);
 Float3 EmitterTextureScale(const Scene&, const PackedEmitter&, Float2 variates);
 Float3 EmitterHitValue(const Scene&, const PackedEmitter&, Float2 uv, bool hasTexCoord);
 float EmitterOpacity(const Scene& appearance, const PackedEmitter& source, Float2 variates);

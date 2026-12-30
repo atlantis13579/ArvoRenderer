@@ -49,17 +49,30 @@ float TemporalPeak(float3 v)
 {
     return max(v.x, max(v.y, v.z));
 }
-bool TemporalCompatible(TemporalGuide a, TemporalGuide b, float expectedDepth, constant TemporalControls& c)
+bool TemporalCompatible(TemporalGuide a, TemporalGuide b, float expectedDepth,
+                        constant TemporalControls& c, bool checkAxialDepth)
 {
     if (a.Flags & TemporalSky)
+    {
         return (b.Flags & TemporalSky) != 0;
-    if (!(b.Flags & TemporalSurface) || a.Flags != b.Flags || a.Primitive != b.Primitive ||
+    }
+    if (!(b.Flags & TemporalSurface) || a.Flags != b.Flags ||
         a.Material != b.Material || dot(float3(a.Normal), float3(b.Normal)) < c.NormalCosine)
+    {
         return false;
+    }
     const float tolerance = c.AbsoluteDepth + c.RelativeDepth * max(expectedDepth, b.Depth);
     const float3 offset = float3(b.Position) - float3(a.Position);
     const float plane = max(abs(dot(offset, float3(a.Normal))), abs(dot(offset, float3(b.Normal))));
-    return isfinite(plane) && plane <= tolerance && abs(expectedDepth - b.Depth) <= tolerance;
+    if (!isfinite(plane) || plane > tolerance)
+    {
+        return false;
+    }
+    if (checkAxialDepth && abs(expectedDepth - b.Depth) > tolerance)
+    {
+        return false;
+    }
+    return true;
 }
 uint TemporalDisplay(float3 color, uint gamma)
 {
@@ -127,8 +140,10 @@ kernel void ArvoTemporalDenoise(device const TemporalPixel* current [[buffer(0)]
                         continue;
                     const uint source = uint(y) * c.Width + uint(x),
                                tap = uint(dy * TemporalBilinearSide + dx);
-                    if (!TemporalCompatible(center, oldGuides[source], depth, c))
+                    if (!TemporalCompatible(center, oldGuides[source], depth, c, true))
+                    {
                         continue;
+                    }
                     weights[tap] = weight;
                     sources[tap] = source;
                     total += weight;
@@ -153,8 +168,10 @@ kernel void ArvoTemporalDenoise(device const TemporalPixel* current [[buffer(0)]
                         if (x < 0 || y < 0 || x >= int(c.Width) || y >= int(c.Height))
                             continue;
                         const uint neighbor = uint(y) * c.Width + uint(x);
-                        if (!TemporalCompatible(center, guides[neighbor], center.Depth, c))
+                        if (!TemporalCompatible(center, guides[neighbor], center.Depth, c, false))
+                        {
                             continue;
+                        }
                         const float3 value = float3(current[neighbor].Color);
                         minimum = min(minimum, value);
                         maximum = max(maximum, value);

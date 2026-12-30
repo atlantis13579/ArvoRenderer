@@ -746,18 +746,22 @@ ColorOutput {{FRAGMENT_ENTRY}}(
             diffuseLight +
         max(MaterialSpecularColor.rgb, 0.0f) * specularLight +
         max(MaterialEmissiveColor.rgb, 0.0f);
+    const RasterMedium medium = CurrentRasterMedium();
+    const float cameraDistance = length(input.WorldPosition - CameraLightCount.xyz);
     if (material.Model != RasterLegacy)
+    {
         color = specularLight + max(MaterialEmissiveColor.rgb, 0) +
                 RasterEnvironmentLighting(material, normal, viewDirection,
                     max(PhysicalEnvironmentTop.rgb, 0), max(PhysicalEnvironmentBottom.rgb, 0),
-                    CurrentRasterMedium(), input.WorldPosition,
+                    medium, input.WorldPosition,
                     RasterSubsurfaceEnabled() || transmitting);
+    }
     if (RasterSubsurfaceEnabled())
+    {
         color += RasterSubsurfaceEnvironment(material, normal, viewDirection,
             max(PhysicalEnvironmentTop.rgb, 0), max(PhysicalEnvironmentBottom.rgb, 0),
-            CurrentRasterMedium(), input.WorldPosition, PhysicalSubsurface.x, PhysicalSubsurface.y, PhysicalSubsurface.z);
-    color = RasterIntegrateMedium(CurrentRasterMedium(), CameraLightCount.xyz, -viewDirection,
-        length(input.WorldPosition - CameraLightCount.xyz), color, lightCount);
+            medium, input.WorldPosition, PhysicalSubsurface.x, PhysicalSubsurface.y, PhysicalSubsurface.z);
+    }
     if (transmitting)
     {
         const float cosine = saturate(dot(normal, viewDirection));
@@ -783,14 +787,29 @@ ColorOutput {{FRAGMENT_ENTRY}}(
             uv = straightUv;
         }
         const float footprint = material.Slope * distance * height /
-            max(length(input.WorldPosition - CameraLightCount.xyz), 0.001f);
+            max(cameraDistance, 0.001f);
         const float level = clamp(log2(max(1.0f, footprint)), 0.0f, float(levels - 1));
         const float2 margin = min(0.5f, exp2(level) * 0.5f / extent);
         const float3 background = RefractionBackground.SampleLevel(SurfaceSampler,
             clamp(uv, margin, 1 - margin), level).rgb;
-        return SurfaceOutput((PrepareDisplayLinear(color) + beam * background) * alpha,
+        // RefractionBackground already contains participating-medium extinction and
+        // in-scattering along [0, d_bg]. Remove the foreground in-scattering from
+        // the transmitted background so foreground fog is applied only once, and
+        // apply hue-preserving display mapping after combining both lobes.
+        const float3 foregroundTransmittance = RasterMediumTransmission(
+            medium, CameraLightCount.xyz, -viewDirection, cameraDistance);
+        const float3 foregroundInscatter = RasterIntegrateMedium(
+            medium, CameraLightCount.xyz, -viewDirection, cameraDistance,
+            float3(0.0f, 0.0f, 0.0f), lightCount);
+        const float3 behindGlass = max(background - foregroundInscatter, 0.0f);
+        const float3 combined = foregroundInscatter +
+            foregroundTransmittance * color +
+            beam * behindGlass;
+        return SurfaceOutput(PrepareDisplayLinear(combined) * alpha,
             alpha, (1 - alpha).xxx);
     }
+    color = RasterIntegrateMedium(medium, CameraLightCount.xyz, -viewDirection,
+        cameraDistance, color, lightCount);
     return SurfaceOutput(PrepareDisplayLinear(color), alpha, (1 - alpha).xxx);
 }
 

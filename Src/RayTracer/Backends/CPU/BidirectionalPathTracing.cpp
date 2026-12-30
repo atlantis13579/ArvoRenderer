@@ -56,9 +56,25 @@ Float3 Offset(const BdptVertex& vertex, Float3 direction)
 SurfaceHit Facing(const BdptVertex& vertex, Float3 view)
 {
     SurfaceHit hit = vertex.Hit;
-    if (Dot(hit.Normal, view) < 0)
-        hit.Normal = -hit.Normal;
     hit.FrontFace = Dot(hit.GeometricNormal, view) > 0;
+    const Float3 outwardGeometric = hit.FrontFace ? hit.GeometricNormal : -hit.GeometricNormal;
+    if (Dot(hit.Normal, outwardGeometric) < 0.0f)
+    {
+        hit.Normal = -hit.Normal;
+    }
+    const Float3 unitView = Normalize(view);
+    const float viewCosine = Dot(hit.Normal, unitView);
+    if (viewCosine <= 0.0f)
+    {
+        const Float3 bent = hit.Normal - unitView * (viewCosine - 1.0e-4f);
+        hit.Normal = LengthSquared(bent) > MinimumDirectionLengthSquared
+            ? Normalize(bent)
+            : outwardGeometric;
+        if (Dot(hit.Normal, outwardGeometric) <= 0.0f)
+        {
+            hit.Normal = outwardGeometric;
+        }
+    }
     return hit;
 }
 PathDensity DirectionDensity(float value, uint32_t event)
@@ -68,12 +84,28 @@ PathDensity DirectionDensity(float value, uint32_t event)
 uint32_t SegmentInterior(const Scene& scene, const BdptVertex& source, const BdptVertex& target)
 {
     // Validated SSS solids are closed, outward facing and separated from other
-    // geometry. The boundary side and adjacent volume vertices identify the
-    // unique material traversed by a straight path-space edge.
+    // geometry. The boundary side and adjacent volume/endpoint vertices identify
+    // the unique material traversed by a straight path-space edge.
     if (source.Type == BdptVertexType::Volume)
+    {
         return source.Hit.MaterialIndex;
+    }
     if (target.Type == BdptVertexType::Volume)
+    {
         return target.Hit.MaterialIndex;
+    }
+    if ((source.Type == BdptVertexType::Camera || source.Type == BdptVertexType::Emitter) &&
+        source.Hit.MaterialIndex < scene.Materials.size() &&
+        scene.Materials[source.Hit.MaterialIndex].SubsurfaceMeanFreePath > 0)
+    {
+        return source.Hit.MaterialIndex;
+    }
+    if ((target.Type == BdptVertexType::Camera || target.Type == BdptVertexType::Emitter) &&
+        target.Hit.MaterialIndex < scene.Materials.size() &&
+        scene.Materials[target.Hit.MaterialIndex].SubsurfaceMeanFreePath > 0)
+    {
+        return target.Hit.MaterialIndex;
+    }
     const Float3 displacement = target.Position - source.Position;
     if (source.Type == BdptVertexType::Surface &&
         scene.Materials[source.Hit.MaterialIndex].SubsurfaceMeanFreePath > 0 &&
@@ -399,6 +431,7 @@ BdptSubpath GenerateCameraSubpath(const Scene& scene, const SceneAccelerator& ac
     root.Type = BdptVertexType::Camera;
     root.Position = path.Camera.Origin;
     root.Hit.GeometricNormal = camera.Forward;
+    root.Hit.MaterialIndex = camera.CameraInterior;
     root.Throughput = Float3(1, 1, 1) * path.Camera.Weight;
     root.ArrivingDensity =
         MakePathDensity(path.Camera.PositionPdf,
@@ -438,6 +471,9 @@ BdptSubpath GenerateLightSubpath(const Scene& scene, const SceneAccelerator& acc
     root.Hit.GeometricNormal = emission.Normal;
     root.EmitterIndex = path.Light.EmitterIndex;
     root.Hit.PrimitiveIndex = path.Light.Primitive;
+    root.Hit.MaterialIndex = path.Light.EmitterIndex < emitters.EmitterEnclosingMaterial.size()
+        ? emitters.EmitterEnclosingMaterial[path.Light.EmitterIndex]
+        : InvalidRayPrimitiveIndex;
     if (emission.Flags & EmissionInfinite)
     {
         root.ArrivingDensity = MakePathDensity(emission.DirectionPdf, emission.Flags & EmissionDeltaDirection

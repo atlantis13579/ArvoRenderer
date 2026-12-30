@@ -1,28 +1,70 @@
-"""Embed native MSL compilation units, resolving only same-backend includes."""
+"""Embed native MSL compilation units with #line directives, resolving local includes safely."""
 import argparse
 from pathlib import Path
 import re
 
 
-def compilation_unit(path, root, active=()):
+def is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def compilation_unit(path: Path, root: Path, active=()):
     path = path.resolve()
-    if not path.is_relative_to(root.resolve()) or path in active:
+    root_resolved = root.resolve()
+    if not is_within(path, root_resolved) or path in active:
         raise ValueError('Metal include must be local and acyclic: ' + str(path))
-    source = path.read_text(encoding='utf-8')
-    # A flattened runtime source has no file identity. Preserve once-only
-    # semantics even when the first include is in an inactive #if branch.
-    once = re.compile(r'^[ \t]*#pragma[ \t]+once[ \t]*$', re.MULTILINE)
-    if once.search(source):
-        relative = path.relative_to(root.resolve()).as_posix()
-        guard = 'ARVO_EMBED_ONCE_' + re.sub(r'[^a-zA-Z0-9]', '_', relative)
-        source = f'#ifndef {guard}\n#define {guard}\n' + once.sub('', source) + '\n#endif\n'
-    # Metal's runtime compiler receives a string and has no source-directory
-    # include search path. Expand native leaf files exactly as a preprocessor;
-    # never read or translate another backend's source.
-    def include(match):
-        dependency = path.parent / match.group(1)
-        return compilation_unit(dependency, root, (*active, path))
-    return re.sub(r'^\s*#include "([^"]+)"\s*$', include, source, flags=re.MULTILINE)
+    relative = path.relative_to(root_resolved).as_posix()
+    lines = path.read_text(encoding='utf-8').splitlines()
+    once_pattern = re.compile(r'^[ \t]*#pragma[ \t]+once[ \t]*$')
+    include_pattern = re.compile(r'^[ \t]*#include[ \t]+"([^"]+)"[ \t]*(?://.*)?$')
+    has_once = any(once_pattern.match(line) for line in lines)
+    guard = 'ARVO_EMBED_ONCE_' + re.sub(r'[^a-zA-Z0-9]', '_', relative)
+
+    output = []
+    if has_once:
+        output.append(f'#ifndef {guard}')
+        output.append(f'#define {guard}')
+    output.append(f'#line 1 "{relative}"')
+
+    in_block_comment = False
+    for line_no, line in enumerate(lines, start=1):
+        stripped = line
+        if in_block_comment:
+            end_idx = stripped.find('*/')
+            if end_idx < 0:
+                output.append(line)
+                continue
+            in_block_comment = False
+            stripped = stripped[end_idx + 2:]
+        while '/*' in stripped:
+            start_idx = stripped.find('/*')
+            end_idx = stripped.find('*/', start_idx + 2)
+            if end_idx < 0:
+                in_block_comment = True
+                stripped = stripped[:start_idx]
+                break
+            stripped = stripped[:start_idx] + ' ' + stripped[end_idx + 2:]
+
+        if once_pattern.match(stripped):
+            output.append('')
+            continue
+
+        match = include_pattern.match(stripped)
+        if match is not None:
+            dependency = path.parent / match.group(1)
+            output.append(compilation_unit(dependency, root_resolved, (*active, path)))
+            output.append(f'#line {line_no + 1} "{relative}"')
+            continue
+
+        output.append(line)
+
+    if has_once:
+        output.append('#endif')
+    return '\n'.join(output)
 
 
 def main():

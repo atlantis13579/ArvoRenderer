@@ -4,10 +4,12 @@
 #include "Renderer/EnvironmentData.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -246,15 +248,66 @@ void EnsureSection(MeshAsset& mesh, const std::string& materialName)
         {materialName, static_cast<std::uint32_t>(mesh.Indices.size()), 0});
 }
 
+struct VertexKey
+{
+    std::array<std::uint32_t, 12> Words{};
+
+    bool operator==(const VertexKey& other) const noexcept
+    {
+        return Words == other.Words;
+    }
+};
+
+struct VertexKeyHasher
+{
+    std::size_t operator()(const VertexKey& key) const noexcept
+    {
+        std::size_t hash = 1469598103934665603ull;
+        for (const std::uint32_t word : key.Words)
+        {
+            hash = (hash ^ static_cast<std::size_t>(word)) * 1099511628211ull;
+        }
+        return hash;
+    }
+};
+
+[[nodiscard]] VertexKey MakeVertexKey(const Vertex& vertex) noexcept
+{
+    const float components[12] = {
+        vertex.Position.X,
+        vertex.Position.Y,
+        vertex.Position.Z,
+        vertex.Normal.X,
+        vertex.Normal.Y,
+        vertex.Normal.Z,
+        vertex.TexCoord.X,
+        vertex.TexCoord.Y,
+        vertex.VertexColor.R,
+        vertex.VertexColor.G,
+        vertex.VertexColor.B,
+        vertex.VertexColor.A};
+    VertexKey key;
+    for (std::size_t index = 0; index < 12U; ++index)
+    {
+        const float canonical = components[index] == 0.0f ? 0.0f : components[index];
+        std::memcpy(&key.Words[index], &canonical, sizeof(std::uint32_t));
+    }
+    return key;
+}
+
+using VertexDeduplicationMap = std::unordered_map<VertexKey, std::uint32_t, VertexKeyHasher>;
+
 void AppendTriangle(
     MeshAsset& mesh,
+    VertexDeduplicationMap& vertexLookup,
     const FaceCorner& corner0,
     const FaceCorner& corner1,
     const FaceCorner& corner2,
     const std::vector<Float3>& positions,
     const std::vector<Float2>& texCoords,
     const std::vector<Float3>& normals,
-    const std::string& materialName)
+    const std::string& materialName,
+    std::size_t line)
 {
     EnsureSection(mesh, materialName);
     const Float3 flatNormal = Normalize(Cross(
@@ -267,8 +320,23 @@ void AppendTriangle(
         vertex.Position = positions[corner.Position];
         vertex.TexCoord = corner.HasTexCoord ? texCoords[corner.TexCoord] : Float2{};
         vertex.Normal = corner.HasNormal ? normals[corner.Normal] : flatNormal;
-        mesh.Indices.push_back(static_cast<std::uint32_t>(mesh.Vertices.size()));
-        mesh.Vertices.push_back(vertex);
+        const VertexKey key = MakeVertexKey(vertex);
+        const auto existing = vertexLookup.find(key);
+        if (existing != vertexLookup.end())
+        {
+            mesh.Indices.push_back(existing->second);
+        }
+        else
+        {
+            if (mesh.Vertices.size() >= std::numeric_limits<std::uint32_t>::max())
+            {
+                throw ResourceParseError(line, "OBJ mesh vertex count exceeds 32-bit index limit");
+            }
+            const std::uint32_t newIndex = static_cast<std::uint32_t>(mesh.Vertices.size());
+            mesh.Vertices.push_back(vertex);
+            vertexLookup.emplace(key, newIndex);
+            mesh.Indices.push_back(newIndex);
+        }
     }
     mesh.Sections.back().IndexCount += 3;
 }
@@ -278,10 +346,399 @@ void AppendTriangle(
     return {value.X, value.Y, value.Z, alpha};
 }
 
-[[nodiscard]] std::string LastWord(std::string_view arguments)
+[[nodiscard]] std::string StripOptionalQuotes(std::string_view value)
 {
-    const std::vector<std::string_view> words = Words(arguments);
-    return words.empty() ? std::string() : std::string(words.back());
+    value = Trim(value);
+    if (value.size() >= 2U &&
+        ((value.front() == '"' && value.back() == '"') ||
+         (value.front() == '\'' && value.back() == '\'')))
+    {
+        value = Trim(value.substr(1U, value.size() - 2U));
+    }
+    return std::string(value);
+}
+
+[[nodiscard]] bool EndsWithMtlExtension(std::string_view token) noexcept
+{
+    if (!token.empty() && (token.back() == '"' || token.back() == '\''))
+    {
+        token.remove_suffix(1U);
+    }
+    if (token.size() < 4U)
+    {
+        return false;
+    }
+    const std::string_view suffix = token.substr(token.size() - 4U);
+    return suffix[0] == '.' &&
+        std::tolower(static_cast<unsigned char>(suffix[1])) == 'm' &&
+        std::tolower(static_cast<unsigned char>(suffix[2])) == 't' &&
+        std::tolower(static_cast<unsigned char>(suffix[3])) == 'l';
+}
+
+[[nodiscard]] std::vector<std::string> ParseMaterialLibraryList(std::string_view arguments)
+{
+    std::vector<std::string> libraries;
+    arguments = Trim(arguments);
+    if (arguments.empty())
+    {
+        return libraries;
+    }
+
+    // Preserve spaces inside library paths (e.g. "mtllib My Material.mtl") while still
+    // splitting multi-library statements ("mtllib base.mtl detail.mtl") at .mtl boundaries.
+    std::size_t segmentStart = 0U;
+    std::size_t cursor = 0U;
+    while (cursor < arguments.size())
+    {
+        const std::size_t tokenStart = arguments.find_first_not_of(" \t", cursor);
+        if (tokenStart == std::string_view::npos)
+        {
+            break;
+        }
+        const std::size_t tokenEnd = arguments.find_first_of(" \t", tokenStart);
+        const std::size_t actualEnd = tokenEnd == std::string_view::npos ? arguments.size() : tokenEnd;
+        const std::string_view token = arguments.substr(tokenStart, actualEnd - tokenStart);
+        if (tokenEnd != std::string_view::npos && EndsWithMtlExtension(token))
+        {
+            const std::size_t nextNonSpace = arguments.find_first_not_of(" \t", actualEnd);
+            if (nextNonSpace != std::string_view::npos)
+            {
+                const std::string path = StripOptionalQuotes(
+                    arguments.substr(segmentStart, actualEnd - segmentStart));
+                if (!path.empty())
+                {
+                    libraries.push_back(path);
+                }
+                segmentStart = nextNonSpace;
+            }
+        }
+        cursor = actualEnd;
+    }
+
+    if (segmentStart < arguments.size())
+    {
+        const std::string trailing = StripOptionalQuotes(arguments.substr(segmentStart));
+        if (!trailing.empty())
+        {
+            libraries.push_back(trailing);
+        }
+    }
+    return libraries;
+}
+
+[[nodiscard]] bool TryParseFiniteFloat(std::string_view token, float& outValue)
+{
+    if (token.empty())
+    {
+        return false;
+    }
+    const std::string owned(token);
+    char* end = nullptr;
+    const float parsed = std::strtof(owned.c_str(), &end);
+    if (end == owned.c_str() || end == nullptr || *end != '\0' || !std::isfinite(parsed))
+    {
+        return false;
+    }
+    outValue = parsed;
+    return true;
+}
+
+struct MtlTextureOptions
+{
+    std::string Path;
+    float BumpMultiplier = 1.0f;
+    bool HasBumpMultiplier = false;
+};
+
+[[nodiscard]] MtlTextureOptions ParseMtlTextureStatement(
+    std::string_view arguments,
+    std::size_t line,
+    bool strictDisplacementBm = false)
+{
+    MtlTextureOptions result;
+    std::string_view remaining = Trim(arguments);
+    while (!remaining.empty() && remaining.front() == '-')
+    {
+        const std::size_t flagEnd = remaining.find_first_of(" \t");
+        const std::string_view flag = remaining.substr(
+            0U,
+            flagEnd == std::string_view::npos ? remaining.size() : flagEnd);
+        remaining = flagEnd == std::string_view::npos
+            ? std::string_view{}
+            : Trim(remaining.substr(flagEnd));
+
+        auto consumeToken = [&remaining]() -> std::string_view
+        {
+            if (remaining.empty())
+            {
+                return {};
+            }
+            const std::size_t end = remaining.find_first_of(" \t");
+            const std::string_view token = remaining.substr(
+                0U,
+                end == std::string_view::npos ? remaining.size() : end);
+            remaining = end == std::string_view::npos
+                ? std::string_view{}
+                : Trim(remaining.substr(end));
+            return token;
+        };
+
+        if (flag == "-bm")
+        {
+            const std::string_view scaleToken = consumeToken();
+            if (scaleToken.empty() || remaining.empty())
+            {
+                if (strictDisplacementBm)
+                {
+                    throw ResourceParseError(line, "Displacement -bm requires scale and texture path");
+                }
+                throw ResourceParseError(line, "Texture -bm option requires scale and texture path");
+            }
+            result.BumpMultiplier = ParseFloat(scaleToken, line);
+            result.HasBumpMultiplier = true;
+        }
+        else if (flag == "-mm")
+        {
+            (void)consumeToken();
+            (void)consumeToken();
+        }
+        else if (flag == "-o" || flag == "-s" || flag == "-t")
+        {
+            (void)consumeToken();
+            for (int extra = 0; extra < 2; ++extra)
+            {
+                if (remaining.empty())
+                {
+                    break;
+                }
+                const std::size_t nextEnd = remaining.find_first_of(" \t");
+                if (nextEnd == std::string_view::npos)
+                {
+                    // Never consume the final remaining token; it is the texture filename.
+                    break;
+                }
+                float unused = 0.0f;
+                if (!TryParseFiniteFloat(remaining.substr(0U, nextEnd), unused))
+                {
+                    break;
+                }
+                remaining = Trim(remaining.substr(nextEnd));
+            }
+        }
+        else if (flag == "-boost" || flag == "-texres" || flag == "-clamp" ||
+                 flag == "-imfchan" || flag == "-type" || flag == "-blendu" ||
+                 flag == "-blendv" || flag == "-cc")
+        {
+            (void)consumeToken();
+        }
+        else
+        {
+            // An unrecognized leading hyphen with no known flag may be a relative filename.
+            break;
+        }
+    }
+    result.Path = StripOptionalQuotes(remaining);
+    return result;
+}
+
+[[nodiscard]] bool IsGrayscaleBumpImage(const ImageAsset& image) noexcept
+{
+    if (!image.IsValid())
+    {
+        return false;
+    }
+    for (std::size_t offset = 0U; offset + 3U < image.PixelsRGBA8.size(); offset += 4U)
+    {
+        const int r = static_cast<int>(image.PixelsRGBA8[offset]);
+        const int g = static_cast<int>(image.PixelsRGBA8[offset + 1U]);
+        const int b = static_cast<int>(image.PixelsRGBA8[offset + 2U]);
+        if (std::abs(r - g) > 2 || std::abs(r - b) > 2 || std::abs(g - b) > 2)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::shared_ptr<const ImageAsset> ConvertHeightToNormalMap(
+    const ImageAsset& heightImage,
+    float bumpMultiplier)
+{
+    std::shared_ptr<ImageAsset> normalMap = std::make_shared<ImageAsset>();
+    normalMap->Width = heightImage.Width;
+    normalMap->Height = heightImage.Height;
+    normalMap->PixelsRGBA8.resize(
+        static_cast<std::size_t>(heightImage.Width) * heightImage.Height * 4U);
+
+    const std::uint32_t width = heightImage.Width;
+    const std::uint32_t height = heightImage.Height;
+    const float strength = 4.0f * (std::isfinite(bumpMultiplier) ? bumpMultiplier : 1.0f);
+    auto sampleHeight = [&heightImage, width](std::uint32_t x, std::uint32_t y) -> float
+    {
+        const std::size_t pixelOffset = (static_cast<std::size_t>(y) * width + x) * 4U;
+        if (!heightImage.PixelsRGBA32F.empty())
+        {
+            return heightImage.PixelsRGBA32F[pixelOffset];
+        }
+        return static_cast<float>(heightImage.PixelsRGBA8[pixelOffset]) / 255.0f;
+    };
+
+    for (std::uint32_t y = 0U; y < height; ++y)
+    {
+        const std::uint32_t yPrev = y == 0U ? height - 1U : y - 1U;
+        const std::uint32_t yNext = y + 1U == height ? 0U : y + 1U;
+        for (std::uint32_t x = 0U; x < width; ++x)
+        {
+            const std::uint32_t xPrev = x == 0U ? width - 1U : x - 1U;
+            const std::uint32_t xNext = x + 1U == width ? 0U : x + 1U;
+            const float dhdx = (sampleHeight(xNext, y) - sampleHeight(xPrev, y)) * 0.5f * strength;
+            const float dhdy = (sampleHeight(x, yNext) - sampleHeight(x, yPrev)) * 0.5f * strength;
+            const Float3 normal = Normalize({-dhdx, -dhdy, 1.0f});
+            const std::size_t target = (static_cast<std::size_t>(y) * width + x) * 4U;
+            normalMap->PixelsRGBA8[target] = static_cast<std::uint8_t>(
+                std::clamp(std::lround((normal.X * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+            normalMap->PixelsRGBA8[target + 1U] = static_cast<std::uint8_t>(
+                std::clamp(std::lround((normal.Y * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+            normalMap->PixelsRGBA8[target + 2U] = static_cast<std::uint8_t>(
+                std::clamp(std::lround((normal.Z * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+            normalMap->PixelsRGBA8[target + 3U] = 255U;
+        }
+    }
+    return normalMap;
+}
+
+struct ParsedMtlMaterial
+{
+    Material Value;
+    bool NormalFromBump = false;
+    float BumpMultiplier = 1.0f;
+};
+
+[[nodiscard]] std::vector<ParsedMtlMaterial> ParseMtlInternal(std::string_view source)
+{
+    std::vector<ParsedMtlMaterial> materials;
+    ParsedMtlMaterial* currentEntry = nullptr;
+    Material* current = nullptr;
+    bool authoredEmission = false;
+    std::istringstream stream{std::string(source)};
+    std::string ownedLine;
+    std::size_t lineNumber = 0;
+    while (std::getline(stream, ownedLine))
+    {
+        ++lineNumber;
+        const std::pair<std::string_view, std::string_view> split = SplitCommand(ownedLine);
+        const std::string_view command = split.first;
+        const std::string_view arguments = split.second;
+        if (command.empty())
+        {
+            continue;
+        }
+        if (command == "newmtl")
+        {
+            if (arguments.empty())
+            {
+                throw ResourceParseError(lineNumber, "A material must have a name");
+            }
+            materials.push_back({});
+            currentEntry = &materials.back();
+            current = &currentEntry->Value;
+            authoredEmission = false;
+            current->Name = std::string(arguments);
+            continue;
+        }
+        if (current == nullptr)
+        {
+            continue;
+        }
+
+        if (command == "Ka")
+        {
+            current->Ambient = ToColor(ParseFloat3(arguments, lineNumber));
+        }
+        else if (command == "Kd")
+        {
+            current->Diffuse = ToColor(ParseFloat3(arguments, lineNumber), current->Opacity);
+        }
+        else if (command == "Ks")
+        {
+            current->Specular = ToColor(ParseFloat3(arguments, lineNumber));
+        }
+        else if (command == "Ke")
+        {
+            current->Emissive = ToColor(ParseFloat3(arguments, lineNumber));
+            authoredEmission = true;
+        }
+        else if (command == "Ns")
+        {
+            current->Shininess = ParseScalar(arguments, lineNumber);
+        }
+        else if (command == "d")
+        {
+            current->Opacity = ParseScalar(arguments, lineNumber);
+            current->Diffuse.A = current->Opacity;
+        }
+        else if (command == "Tr")
+        {
+            current->Opacity = 1.0f - ParseScalar(arguments, lineNumber);
+            current->Diffuse.A = current->Opacity;
+        }
+        else if (command == "map_Kd")
+        {
+            current->DiffuseTexture = ParseMtlTextureStatement(arguments, lineNumber).Path;
+        }
+        else if (command == "map_Bump" || command == "bump" || command == "map_Disp")
+        {
+            const MtlTextureOptions parsed = ParseMtlTextureStatement(arguments, lineNumber);
+            current->NormalTexture = parsed.Path;
+            currentEntry->NormalFromBump = true;
+            currentEntry->BumpMultiplier = parsed.HasBumpMultiplier ? parsed.BumpMultiplier : 1.0f;
+        }
+        else if (command == "norm" || command == "map_Kn")
+        {
+            const MtlTextureOptions parsed = ParseMtlTextureStatement(arguments, lineNumber);
+            current->NormalTexture = parsed.Path;
+            currentEntry->NormalFromBump = false;
+            currentEntry->BumpMultiplier = parsed.HasBumpMultiplier ? parsed.BumpMultiplier : 1.0f;
+        }
+        else if (command == "disp")
+        {
+            if (Trim(arguments).empty())
+            {
+                throw ResourceParseError(lineNumber, "Displacement requires a texture path");
+            }
+            const MtlTextureOptions parsed = ParseMtlTextureStatement(arguments, lineNumber, true);
+            if (parsed.Path.empty())
+            {
+                throw ResourceParseError(lineNumber, "Displacement requires a texture path");
+            }
+            if (parsed.HasBumpMultiplier)
+            {
+                current->DisplacementScale = parsed.BumpMultiplier;
+            }
+            current->DisplacementTexture = parsed.Path;
+            if (std::abs(current->DisplacementScale) > 1.0f)
+            {
+                throw ResourceParseError(lineNumber, "Displacement scale must be in [-1,1]");
+            }
+        }
+        else if (command == "map_Ke")
+        {
+            current->EmissionTexture = ParseMtlTextureStatement(arguments, lineNumber).Path;
+            if (!authoredEmission)
+            {
+                current->Emissive = Color{1.0f, 1.0f, 1.0f, 1.0f};
+            }
+        }
+        else if (command == "map_Pr")
+        {
+            current->RoughnessTexture = ParseMtlTextureStatement(arguments, lineNumber).Path;
+        }
+        else if (command == "map_d")
+        {
+            current->OpacityTexture = ParseMtlTextureStatement(arguments, lineNumber).Path;
+        }
+    }
+    return materials;
 }
 
 [[nodiscard]] std::vector<std::uint8_t> ReadBinaryFile(
@@ -500,7 +957,11 @@ void AppendTriangle(
     image->Height = static_cast<std::uint32_t>(CGImageGetHeight(sourceImage));
     image->PixelsRGBA8.resize(
         static_cast<std::size_t>(image->Width) * image->Height * 4U);
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!colorSpace)
+    {
+        colorSpace = CGColorSpaceCreateDeviceRGB();
+    }
     CGContextRef context = CGBitmapContextCreate(
         image->PixelsRGBA8.data(),
         image->Width,
@@ -519,13 +980,31 @@ void AppendTriangle(
             sourceImage);
     }
     if (context)
+    {
         CGContextRelease(context);
+    }
     if (colorSpace)
+    {
         CGColorSpaceRelease(colorSpace);
+    }
     CGImageRelease(sourceImage);
     if (!context || !image->IsValid())
     {
         throw std::runtime_error("Failed to convert image resource: " + path.string());
+    }
+    // Un-premultiply straight alpha so macOS textures match Windows RGBA8 decoding.
+    for (std::size_t offset = 0U; offset + 3U < image->PixelsRGBA8.size(); offset += 4U)
+    {
+        const int alpha = static_cast<int>(image->PixelsRGBA8[offset + 3U]);
+        if (alpha > 0 && alpha < 255)
+        {
+            for (std::size_t channel = 0U; channel < 3U; ++channel)
+            {
+                const int premultiplied = static_cast<int>(image->PixelsRGBA8[offset + channel]);
+                const int straight = std::min(255, (premultiplied * 255 + alpha / 2) / alpha);
+                image->PixelsRGBA8[offset + channel] = static_cast<std::uint8_t>(straight);
+            }
+        }
     }
     return image;
 }
@@ -547,6 +1026,7 @@ ObjDocument ResourceParser::ParseObj(std::string_view source)
     std::vector<Float3> normals;
     document.Meshes.push_back({"Default"});
     MeshAsset* currentMesh = &document.Meshes.back();
+    VertexDeduplicationMap currentVertexLookup;
     std::string currentMaterial;
 
     std::istringstream stream{std::string(source)};
@@ -586,6 +1066,7 @@ ObjDocument ResourceParser::ParseObj(std::string_view source)
             {
                 document.Meshes.push_back({name});
                 currentMesh = &document.Meshes.back();
+                currentVertexLookup.clear();
             }
         }
         else if (command == "usemtl")
@@ -594,9 +1075,9 @@ ObjDocument ResourceParser::ParseObj(std::string_view source)
         }
         else if (command == "mtllib")
         {
-            for (const std::string_view library : Words(arguments))
+            for (std::string& library : ParseMaterialLibraryList(arguments))
             {
-                document.MaterialLibraries.emplace_back(library);
+                document.MaterialLibraries.push_back(std::move(library));
             }
         }
         else if (command == "f")
@@ -623,13 +1104,15 @@ ObjDocument ResourceParser::ParseObj(std::string_view source)
             {
                 AppendTriangle(
                     *currentMesh,
+                    currentVertexLookup,
                     corners[0],
                     corners[index],
                     corners[index + 1],
                     positions,
                     texCoords,
                     normals,
-                    currentMaterial);
+                    currentMaterial,
+                    lineNumber);
             }
         }
         else if (command != "s" && command != "l" && command != "p")
@@ -650,119 +1133,12 @@ ObjDocument ResourceParser::ParseObj(std::string_view source)
 
 std::vector<Material> ResourceParser::ParseMtl(std::string_view source)
 {
+    std::vector<ParsedMtlMaterial> parsed = ParseMtlInternal(source);
     std::vector<Material> materials;
-    Material* current = nullptr;
-    bool authoredEmission = false;
-    std::istringstream stream{std::string(source)};
-    std::string ownedLine;
-    std::size_t lineNumber = 0;
-    while (std::getline(stream, ownedLine))
+    materials.reserve(parsed.size());
+    for (ParsedMtlMaterial& entry : parsed)
     {
-        ++lineNumber;
-        const std::pair<std::string_view, std::string_view> split = SplitCommand(ownedLine);
-        const std::string_view command = split.first;
-        const std::string_view arguments = split.second;
-        if (command.empty())
-        {
-            continue;
-        }
-        if (command == "newmtl")
-        {
-            if (arguments.empty())
-            {
-                throw ResourceParseError(lineNumber, "A material must have a name");
-            }
-            materials.push_back({});
-            current = &materials.back();
-            authoredEmission = false;
-            current->Name = std::string(arguments);
-            continue;
-        }
-        if (current == nullptr)
-        {
-            continue;
-        }
-
-        if (command == "Ka")
-        {
-            current->Ambient = ToColor(ParseFloat3(arguments, lineNumber));
-        }
-        else if (command == "Kd")
-        {
-            current->Diffuse = ToColor(ParseFloat3(arguments, lineNumber), current->Opacity);
-        }
-        else if (command == "Ks")
-        {
-            current->Specular = ToColor(ParseFloat3(arguments, lineNumber));
-        }
-        else if (command == "Ke")
-        {
-            current->Emissive = ToColor(ParseFloat3(arguments, lineNumber));
-            authoredEmission = true;
-        }
-        else if (command == "Ns")
-        {
-            current->Shininess = ParseScalar(arguments, lineNumber);
-        }
-        else if (command == "d")
-        {
-            current->Opacity = ParseScalar(arguments, lineNumber);
-            current->Diffuse.A = current->Opacity;
-        }
-        else if (command == "Tr")
-        {
-            current->Opacity = 1.0f - ParseScalar(arguments, lineNumber);
-            current->Diffuse.A = current->Opacity;
-        }
-        else if (command == "map_Kd")
-        {
-            current->DiffuseTexture = LastWord(arguments);
-        }
-        else if (command == "map_Bump" || command == "bump" ||
-                 command == "norm" || command == "map_Disp")
-        {
-            current->NormalTexture = LastWord(arguments);
-        }
-        else if (command == "disp")
-        {
-            const std::vector<std::string_view> words = Words(arguments);
-            if (words.empty())
-            {
-                throw ResourceParseError(lineNumber, "Displacement requires a texture path");
-            }
-            for (std::size_t index = 0; index < words.size(); ++index)
-            {
-                if (words[index] == "-bm")
-                {
-                    if (index + 2 >= words.size())
-                    {
-                        throw ResourceParseError(lineNumber, "Displacement -bm requires scale and texture path");
-                    }
-                    current->DisplacementScale = ParseFloat(words[++index], lineNumber);
-                }
-            }
-            current->DisplacementTexture = std::string(words.back());
-            if (std::abs(current->DisplacementScale) > 1)
-            {
-                throw ResourceParseError(lineNumber, "Displacement scale must be in [-1,1]");
-            }
-        }
-        else if (command == "map_Ke")
-        {
-            current->EmissionTexture = LastWord(arguments);
-            if (!authoredEmission)
-            {
-                current->Emissive = Color{1, 1, 1, 1};
-            }
-        }
-        else if (command == "map_Pr")
-        {
-            current->RoughnessTexture = LastWord(arguments);
-        }
-        else if (command == "map_d")
-        {
-            current->OpacityTexture = LastWord(arguments);
-        }
+        materials.push_back(std::move(entry.Value));
     }
     return materials;
 }
@@ -856,10 +1232,11 @@ LoadedModel FileResourceLoader::LoadObj(const std::filesystem::path& path)
     std::unordered_map<std::string, std::shared_ptr<const ImageAsset>> imageCache;
     for (const std::string& library : model.Geometry.MaterialLibraries)
     {
-        const std::filesystem::path libraryPath = path.parent_path() / std::filesystem::path(library);
-        std::vector<Material> loadedMaterials = ResourceParser::ParseMtl(ReadTextFile(libraryPath));
-        for (Material& material : loadedMaterials)
+        const std::filesystem::path libraryPath = path.parent_path() / std::filesystem::u8path(library);
+        std::vector<ParsedMtlMaterial> loadedMaterials = ParseMtlInternal(ReadTextFile(libraryPath));
+        for (ParsedMtlMaterial& entry : loadedMaterials)
         {
+            Material& material = entry.Value;
             struct ResolveTextureCallable
             {
                 const std::filesystem::path& libraryPath;
@@ -871,13 +1248,17 @@ LoadedModel FileResourceLoader::LoadObj(const std::filesystem::path& path)
                     bool decode) const
                 {
                     if (textureName.empty())
+                    {
                         return;
+                    }
                     const std::filesystem::path resolved =
-                        (libraryPath.parent_path() / std::filesystem::path(textureName))
+                        (libraryPath.parent_path() / std::filesystem::u8path(textureName))
                             .lexically_normal();
                     textureName = resolved.string();
                     if (!decode)
+                    {
                         return;
+                    }
                     const auto found = imageCache.find(textureName);
                     if (found != imageCache.end())
                     {
@@ -894,6 +1275,23 @@ LoadedModel FileResourceLoader::LoadObj(const std::filesystem::path& path)
             resolveTexture(material.RoughnessTexture, material.RoughnessImage, true);
             resolveTexture(material.EmissionTexture, material.EmissionImage, true);
             resolveTexture(material.NormalTexture, material.NormalImage, true);
+            if (entry.NormalFromBump && material.NormalImage && IsGrayscaleBumpImage(*material.NormalImage))
+            {
+                const std::string bumpCacheKey =
+                    "bump:" + std::to_string(entry.BumpMultiplier) + ":" + material.NormalTexture;
+                const auto cachedBump = imageCache.find(bumpCacheKey);
+                if (cachedBump != imageCache.end())
+                {
+                    material.NormalImage = cachedBump->second;
+                }
+                else
+                {
+                    std::shared_ptr<const ImageAsset> converted =
+                        ConvertHeightToNormalMap(*material.NormalImage, entry.BumpMultiplier);
+                    imageCache.emplace(bumpCacheKey, converted);
+                    material.NormalImage = std::move(converted);
+                }
+            }
             resolveTexture(material.DisplacementTexture, material.DisplacementImage, true);
 
             const auto existing = materialIndices.find(material.Name);

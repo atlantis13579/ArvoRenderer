@@ -549,8 +549,30 @@ namespace Arvo::Renderer
 			return Fail("Renderer is not initialized");
 		}
 		UpdateAutomaticViewProjections();
-		m_RHI->SetDepthCaptureRequired(std::any_of(m_Meshes.begin(), m_Meshes.end(),
-			[](const std::pair<const std::string, MeshResource>& entry) { return entry.second.Mesh.Visible && entry.second.Outline.Enabled; }));
+		const bool needsOutlines = std::any_of(
+			m_Meshes.begin(),
+			m_Meshes.end(),
+			[](const std::pair<const std::string, MeshResource>& entry)
+			{
+				const MeshData& mesh = entry.second.Mesh;
+				const OutlineSettings& outline = entry.second.Outline;
+				if (!mesh.Visible || !outline.Enabled ||
+					mesh.Vertices.empty() || mesh.Indices.size() < 3)
+				{
+					return false;
+				}
+				if (!std::isfinite(outline.Thickness) || !std::isfinite(outline.Color.W))
+				{
+					return false;
+				}
+				const int radius = static_cast<int>(std::lround(std::clamp(
+					outline.Thickness,
+					0.0f,
+					255.0f)));
+				const float opacity = std::clamp(outline.Color.W, 0.0f, 1.0f);
+				return radius > 0 && opacity > 0.0f;
+			});
+		m_RHI->SetDepthCaptureRequired(needsOutlines);
 		if (!m_RHI->BeginFrame())
 		{
 			m_LastError = m_RHI->GetLastError();
@@ -573,7 +595,10 @@ namespace Arvo::Renderer
 				return AbortCurrentFrame();
 			}
 			m_LastFrameCapture = m_RHI->GetLastFrameCapture();
-			ApplyOutlines(m_LastFrameCapture);
+			if (needsOutlines)
+			{
+				ApplyOutlines(m_LastFrameCapture);
+			}
 		}
 		catch (...)
 		{
@@ -1132,6 +1157,30 @@ namespace Arvo::Renderer
 		if (!capture.HasColorOutput() ||
 			capture.Width == 0 ||
 			capture.Height == 0)
+		{
+			return;
+		}
+		const bool anyOutline = std::any_of(
+			m_Meshes.begin(),
+			m_Meshes.end(),
+			[](const std::pair<const std::string, MeshResource>& entry)
+			{
+				const MeshData& mesh = entry.second.Mesh;
+				const OutlineSettings& outline = entry.second.Outline;
+				if (!mesh.Visible || !outline.Enabled ||
+					mesh.Vertices.empty() || mesh.Indices.size() < 3 ||
+					!std::isfinite(outline.Thickness) || !std::isfinite(outline.Color.W))
+				{
+					return false;
+				}
+				const int radius = static_cast<int>(std::lround(std::clamp(
+					outline.Thickness,
+					0.0f,
+					255.0f)));
+				const float opacity = std::clamp(outline.Color.W, 0.0f, 1.0f);
+				return radius > 0 && opacity > 0.0f;
+			});
+		if (!anyOutline)
 		{
 			return;
 		}

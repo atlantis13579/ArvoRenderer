@@ -36,7 +36,7 @@ uint DenoisingProductionCount(DenoisingPilot p, DenoisingAllocation c)
     double disagreement = firstFiltered - secondFiltered;
     double systematic = max(0.0, (firstFiltered - first) * (secondFiltered - second));
     double prediction = double(p.FirstCount) * (disagreement * disagreement / 2 + systematic);
-    double credited = max(rawVariance * double(c.MinimumVarianceFraction), min(rawVariance, prediction));
+    double credited = max(rawVariance * double(c.MinimumVarianceFraction), prediction);
     double allowed = double(c.AbsoluteError) + double(c.RelativeError) * (first + second) / 2;
     double needed = credited / (allowed * allowed);
     if (needed != needed)

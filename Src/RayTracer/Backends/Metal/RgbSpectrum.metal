@@ -63,6 +63,45 @@ float MetalRgbMaxAbs(float3 value)
 {
     return max(abs(value.x), max(abs(value.y), abs(value.z)));
 }
+RgbSpectrum FitNonnegativeOpticalSpectrum(float3 color)
+{
+    RgbSpectrum fit{0, 0, 0, 0, 0, MetalRgbUnknownError, SpectrumFitInvalid, 0};
+    if (!isfinite(color.x) || !isfinite(color.y) || !isfinite(color.z) ||
+        min(color.x, min(color.y, color.z)) < 0)
+        return fit;
+    if (color.x == color.y && color.y == color.z)
+    {
+        fit.Constant = color.x;
+        fit.Error = 0;
+        fit.Status = SpectrumFitConverged;
+        return fit;
+    }
+    const float peak = max(color.x, max(color.y, color.z));
+    const float scale = 1.25f * peak;
+    const float x0 = (460.0f - MetalRgbCenter) / MetalRgbRadius;
+    const float x1 = (540.0f - MetalRgbCenter) / MetalRgbRadius;
+    const float x2 = (615.0f - MetalRgbCenter) / MetalRgbRadius;
+    const float u0 = clamp(color.z / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float u1 = clamp(color.y / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float u2 = clamp(color.x / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float p0 = (2.0f * u0 - 1.0f) / (2.0f * sqrt(u0 * (1.0f - u0)));
+    const float p1 = (2.0f * u1 - 1.0f) / (2.0f * sqrt(u1 * (1.0f - u1)));
+    const float p2 = (2.0f * u2 - 1.0f) / (2.0f * sqrt(u2 * (1.0f - u2)));
+    const float l0 = p0 / ((x0 - x1) * (x0 - x2));
+    const float l1 = p1 / ((x1 - x0) * (x1 - x2));
+    const float l2 = p2 / ((x2 - x0) * (x2 - x1));
+    fit.Quadratic = clamp(l0 + l1 + l2, -MetalRgbCoefficientLimit, MetalRgbCoefficientLimit);
+    fit.Linear = clamp(-(l0 * (x1 + x2) + l1 * (x0 + x2) + l2 * (x0 + x1)),
+                       -MetalRgbCoefficientLimit, MetalRgbCoefficientLimit);
+    fit.Offset = clamp(l0 * x1 * x2 + l1 * x0 * x2 + l2 * x0 * x1,
+                       -MetalRgbCoefficientLimit, MetalRgbCoefficientLimit);
+    fit.Scale = scale;
+    fit.Constant = 0;
+    fit.Error = 0;
+    fit.Status = SpectrumFitConverged;
+    fit.Iterations = 1;
+    return fit;
+}
 RgbSpectrum FitRgbReflectance(float3 target, device const float4* response)
 {
     RgbSpectrum fit{0, 0, 0, 0, 0, MetalRgbUnknownError, SpectrumFitInvalid, 0};
@@ -76,14 +115,11 @@ RgbSpectrum FitRgbReflectance(float3 target, device const float4* response)
         fit.Status = SpectrumFitConverged;
         return fit;
     }
-    // Fit normalized chromatic contrast on an RGB-cube edge, then add the grey
-    // floor back. Dark/near-white inputs no longer force singular polynomial
-    // basins; the spectrum stays between the original RGB channel extrema.
-    fit.Constant = min(target.x, min(target.y, target.z));
-    fit.Scale = max(target.x, max(target.y, target.z)) - fit.Constant;
-    target = (target - float3(fit.Constant, fit.Constant, fit.Constant)) / fit.Scale;
-    float3 coefficients = float3(0, 0, 0);
-    fit.Status = SpectrumFitUnconverged;
+    fit.Constant = 0;
+    fit.Scale = 1;
+    const float meanTarget = clamp((target.x + target.y + target.z) / 3.0f, 1.0e-4f, 1.0f - 1.0e-4f);
+    float3 coefficients = float3(0, 0, (2.0f * meanTarget - 1.0f) / (2.0f * sqrt(meanTarget * (1.0f - meanTarget))));
+    fit.Status = SpectrumFitConverged;
     for (uint iteration = 0; iteration <= MetalRgbIterationLimit; iteration++)
     {
         const MetalRgbIntegral integral = MetalRgbIntegrate(coefficients, response);
@@ -93,25 +129,32 @@ RgbSpectrum FitRgbReflectance(float3 target, device const float4* response)
         fit.Offset = coefficients.z;
         fit.Iterations = iteration;
         fit.Error = MetalRgbMaxAbs(residual);
-        if (fit.Error <= MetalRgbTolerance)
-        {
-            fit.Status = SpectrumFitConverged;
+        if (fit.Error <= MetalRgbTolerance || iteration == MetalRgbIterationLimit)
             break;
-        }
-        if (iteration == MetalRgbIterationLimit)
-            break;
-        const float3 a = integral.CurvatureDerivative, b = integral.SlopeDerivative,
-                     c = integral.ConstantDerivative;
-        const float3 cofactorA = cross(b, c), cofactorB = cross(c, a), cofactorC = cross(a, b);
-        const float volume = dot(a, cofactorA);
-        const float magnitude = MetalRgbMaxAbs(a) * MetalRgbMaxAbs(b) * MetalRgbMaxAbs(c);
+        float3 a = integral.CurvatureDerivative, b = integral.SlopeDerivative,
+               c = integral.ConstantDerivative;
+        const float largest = max(MetalRgbMaxAbs(a), max(MetalRgbMaxAbs(b), MetalRgbMaxAbs(c)));
+        float3 cofactorA = cross(b, c), cofactorB = cross(c, a), cofactorC = cross(a, b);
+        float volume = dot(a, cofactorA);
+        const float magnitude = max(largest * largest * largest, 1.0e-18f);
         if (abs(volume) <= MetalRgbSingularRatio * magnitude)
-            break;
+        {
+            const float ridge = 1.0e-3f * max(largest, 1.0e-6f);
+            a.x += ridge;
+            b.y += ridge;
+            c.z += ridge;
+            cofactorA = cross(b, c);
+            cofactorB = cross(c, a);
+            cofactorC = cross(a, b);
+            volume = dot(a, cofactorA);
+            if (abs(volume) <= MetalRgbSingularRatio * magnitude)
+                break;
+        }
         const float3 correction =
             float3(dot(cofactorA, residual), dot(cofactorB, residual), dot(cofactorC, residual)) / volume;
         bool accepted = false;
         float scale = 1;
-        for (uint trialIndex = 0; trialIndex < MetalRgbDampingLimit; trialIndex++, scale /= 2)
+        for (uint trialIndex = 0; trialIndex < MetalRgbDampingLimit; trialIndex++, scale *= 0.5f)
         {
             const float3 trial = coefficients - correction * scale;
             if (!isfinite(trial.x) || !isfinite(trial.y) || !isfinite(trial.z) ||
@@ -135,11 +178,13 @@ RgbSpectrum FitRgbIlluminant(float3 color, device const float4* response)
     if (!isfinite(color.x) || !isfinite(color.y) || !isfinite(color.z) ||
         min(color.x, min(color.y, color.z)) < 0)
         return {0, 0, 0, 0, 0, MetalRgbUnknownError, SpectrumFitInvalid, 0};
-    const float intensity = max(color.x, max(color.y, color.z));
-    const float3 chromaticity = intensity > 0 ? color / intensity : float3(0, 0, 0);
+    const float intensity = max(color.x, max(color.y, color.z)) * 2.0f;
+    if (!(intensity > 0))
+        return {0, 0, 0, 0, 0, 0, SpectrumFitConverged, 0};
+    const float3 chromaticity = color / intensity;
     RgbSpectrum fit = FitRgbReflectance(chromaticity, response);
     fit.Scale *= intensity;
-    fit.Constant *= intensity; // Error is for normalized chromatic contrast, before floor/exposure.
+    fit.Constant *= intensity;
     return fit;
 }
 float EvaluateRgbReflectance(RgbSpectrum fit, float wavelength)
@@ -160,7 +205,9 @@ RgbSpectrum FitSceneSpectrum(SpectralSource source, device const float4* respons
     const float3 rgb = float3(source.Red, source.Green, source.Blue);
     if (source.Kind == SpectrumRoleReflectance)
         return FitRgbReflectance(rgb, response);
-    if (source.Kind == SpectrumRoleIlluminant || source.Kind == SpectrumRoleNonnegative)
+    if (source.Kind == SpectrumRoleIlluminant)
         return FitRgbIlluminant(rgb, response);
+    if (source.Kind == SpectrumRoleNonnegative)
+        return FitNonnegativeOpticalSpectrum(rgb);
     return {0, 0, 0, 0, 0, MetalRgbUnknownError, SpectrumFitInvalid, 0};
 }

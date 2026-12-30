@@ -3,6 +3,12 @@
 #include "Renderer/RayTracingBackendCommon.h"
 #include "Renderer/EnvironmentData.h"
 
+namespace Arvo::RayTracing
+{
+struct PreparedEmissionScene;
+struct PackedEmitter;
+} // namespace Arvo::RayTracing
+
 namespace Arvo::RayTracing::Cpu
 {
 using Detail::CancellationProbe;
@@ -29,6 +35,17 @@ inline float LengthSquared(const Float3& value) { return Dot(value, value); }
 inline Float3 Reflect(const Float3& direction, const Float3& normal)
 {
     return direction - normal * (2.0f * Dot(direction, normal));
+}
+
+// Duff et al. (2017), "Building an Orthonormal Basis, Revisited", JCGT 6(1).
+// Continuous across the sphere without polar helper-axis discontinuities.
+inline void BuildOrthonormalBasis(const Float3& normal, Float3& tangent, Float3& bitangent)
+{
+    const float sign = std::copysign(1.0f, normal.Z);
+    const float a = -1.0f / (sign + normal.Z);
+    const float b = normal.X * normal.Y * a;
+    tangent = {1.0f + sign * normal.X * normal.X * a, sign * b, -sign * normal.X};
+    bitangent = {b, sign + normal.Y * normal.Y * a, -normal.Y};
 }
 
 struct SurfaceHit
@@ -184,6 +201,7 @@ struct SampleContext
     const PreparedSpectralFrame* SpectralFrame = nullptr;
     float SceneTime = 0;
     const EnvironmentDistribution* Environment = nullptr;
+    const PreparedEmissionScene* Emitters = nullptr;
     uint32_t CameraInterior = InvalidRayPrimitiveIndex;
     const uint32_t* CameraParents = nullptr;
 };

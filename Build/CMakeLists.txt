@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+
 if(APPLE)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 17)
@@ -16,6 +17,7 @@ if(APPLE)
 else()
     set(ARVO_METAL_SOURCE "${ARVO_SRC}/RayTracer/MetalRayTracingRHIStub.cpp")
 endif()
+
 foreach(config Debug Release RelWithDebInfo MinSizeRel)
     string(TOUPPER "${config}" upper)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${upper} "${ARVO_ROOT}/Binaries/${config}")
@@ -24,6 +26,7 @@ foreach(config Debug Release RelWithDebInfo MinSizeRel)
     set(CMAKE_PDB_OUTPUT_DIRECTORY_${upper} "${ARVO_ROOT}/Intermediate/Symbols/${config}")
     set(CMAKE_COMPILE_PDB_OUTPUT_DIRECTORY_${upper} "${ARVO_ROOT}/Intermediate/Symbols/${config}")
 endforeach()
+
 function(arvo_target target)
     target_include_directories(${target} PUBLIC "${ARVO_SRC}")
     if(MSVC)
@@ -33,7 +36,9 @@ function(arvo_target target)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endfunction()
+
 option(ARVO_OPTIX "Enable OptiX hardware traversal when the SDK and driver are available" ON)
+set(ARVO_OPTIX_ENABLED FALSE)
 find_program(ARVO_NVCC NAMES nvcc HINTS "$ENV{CUDA_PATH}/bin")
 if(ARVO_NVCC)
     get_filename_component(ARVO_CUDA_BIN "${ARVO_NVCC}" DIRECTORY)
@@ -51,11 +56,7 @@ if(ARVO_NVCC)
             endif()
         endif()
         if(ARVO_OPTIX_INCLUDE AND ARVO_CUDA_INCLUDE)
-            add_library(ArvoOptix STATIC "${ARVO_SRC}/Core/OptixPipeline.cpp")
-            arvo_target(ArvoOptix)
-            target_include_directories(ArvoOptix SYSTEM PUBLIC "${ARVO_OPTIX_INCLUDE}" "${ARVO_CUDA_INCLUDE}")
-            target_compile_definitions(ArvoOptix PUBLIC ARVO_OPTIX)
-            target_link_libraries(ArvoOptix PUBLIC ${CMAKE_DL_LIBS})
+            set(ARVO_OPTIX_ENABLED TRUE)
             file(GLOB_RECURSE optix_headers CONFIGURE_DEPENDS "${ARVO_OPTIX_INCLUDE}/optix*.h")
             message(STATUS "OptiX enabled: ${ARVO_OPTIX_INCLUDE}")
         else()
@@ -64,52 +65,33 @@ if(ARVO_NVCC)
     endif()
 endif()
 
-# Offline compute only: this target never links the renderer or graphics APIs.
-add_library(ArvoLightmapCore STATIC "${ARVO_SRC}/Lightmap/Baker.cpp" "${ARVO_SRC}/Lightmap/CudaCompute.cpp")
-arvo_target(ArvoLightmapCore)
-target_compile_definitions(ArvoLightmapCore PUBLIC ARVO_RENDERER_STATIC ARVO_RAYTRACER_STATIC)
-target_link_libraries(ArvoLightmapCore PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
-option(ARVO_LIGHTMAP_CUDA "Compile the default offline CUDA lightmap backend" ON)
-if(ARVO_LIGHTMAP_CUDA)
-    if(ARVO_NVCC)
-        find_package(Python3 REQUIRED COMPONENTS Interpreter)
-        if(NOT ARVO_CUDA_INCLUDE)
-            message(FATAL_ERROR "CUDA headers not found for ArvoLightmap")
-        endif()
-        if(TARGET ArvoOptix)
-            target_link_libraries(ArvoLightmapCore PRIVATE ArvoOptix)
-            set(lightmap_optix --optix-include "${ARVO_OPTIX_INCLUDE}")
-        endif()
-        set(ARVO_LIGHTMAP_PTX "${CMAKE_CURRENT_BINARY_DIR}/LightmapCuda/LightmapPtx.h")
-        add_custom_command(OUTPUT "${ARVO_LIGHTMAP_PTX}"
-            COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileLightmap.py"
-                --nvcc "${ARVO_NVCC}" --host-compiler "${CMAKE_CXX_COMPILER}"
-                --root "${ARVO_ROOT}" --output "${ARVO_LIGHTMAP_PTX}" ${lightmap_optix}
-            DEPENDS "${ARVO_ROOT}/Build/CompileLightmap.py" "${ARVO_SRC}/Lightmap/Kernel.cu"
-                "${ARVO_SRC}/Lightmap/Transport.h" "${ARVO_SRC}/Lightmap/Exchange.h" ${optix_headers}
-            COMMENT "Compiling offline CUDA lightmap transport" VERBATIM)
-        target_sources(ArvoLightmapCore PRIVATE "${ARVO_LIGHTMAP_PTX}")
-        target_include_directories(ArvoLightmapCore PRIVATE "${ARVO_CUDA_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}/LightmapCuda")
-        target_compile_definitions(ArvoLightmapCore PRIVATE ARVO_LIGHTMAP_CUDA)
-    else()
-        message(WARNING "CUDA Toolkit not found: default lightmap backend will report unavailable; --backend cpu remains available.")
-    endif()
-endif()
+# Embed the DX11 algorithm verbatim; offline backends never consume this source.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11PhysicalShading.hlsl")
+file(READ "${ARVO_SRC}/Renderer/DX11PhysicalShading.hlsl" ARVO_DX11_PHYSICAL_SOURCE)
+configure_file("${ARVO_SRC}/Renderer/DX11PhysicalSource.h.in"
+    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11PhysicalSource.h" @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11HomogeneousMedium.hlsl")
+file(READ "${ARVO_SRC}/Renderer/DX11HomogeneousMedium.hlsl" ARVO_DX11_MEDIUM_SOURCE)
+configure_file("${ARVO_SRC}/Renderer/DX11MediumSource.h.in"
+    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11MediumSource.h" @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl")
+file(READ "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl" ARVO_DX11_SUBSURFACE_SOURCE)
+configure_file("${ARVO_SRC}/Renderer/DX11SubsurfaceSource.h.in"
+    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11SubsurfaceSource.h" @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11MicropolygonDicing.hlsl")
+file(READ "${ARVO_SRC}/Renderer/DX11MicropolygonDicing.hlsl" ARVO_DX11_MICROPOLYGON_SOURCE)
+configure_file("${ARVO_SRC}/Renderer/DX11MicropolygonSource.h.in"
+    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11MicropolygonSource.h" @ONLY)
 
-add_library(ArvoMaths STATIC "${ARVO_SRC}/Maths/StaticAABBTree.cpp" "${ARVO_SRC}/Maths/TriMesh.cpp")
-arvo_target(ArvoMaths)
-add_library(ArvoRenderer STATIC
-    "${ARVO_SRC}/RayTracer/Backends/DXR/EmitterData.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/SpectralScene.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/SpectralBindings.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/PointBasedGlobalIllumination.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/EmissionCatalog.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/InstancingBuilder.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/MotionPreparation.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/HardwareBvh.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/SpatialBvhBuilder.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/BihBuilder.cpp"
-    "${ARVO_SRC}/RayTracer/Backends/DXR/KdTreeBuilder.cpp"
+set(ARVO_MATHS_SOURCES
+    "${ARVO_SRC}/Maths/StaticAABBTree.cpp"
+    "${ARVO_SRC}/Maths/TriMesh.cpp")
+
+set(ARVO_LIGHTMAP_SOURCES
+    "${ARVO_SRC}/Lightmap/Baker.cpp"
+    "${ARVO_SRC}/Lightmap/CudaCompute.cpp")
+
+set(ARVO_RENDERER_SOURCES
     "${ARVO_SRC}/Renderer/RenderTechniques.cpp"
     "${ARVO_SRC}/Renderer/Reconstruction.cpp"
     "${ARVO_SRC}/Renderer/AdaptiveReconstruction.cpp"
@@ -127,66 +109,34 @@ add_library(ArvoRenderer STATIC
     "${ARVO_SRC}/Renderer/SubsurfaceValidation.cpp"
     "${ARVO_SRC}/Renderer/MicropolygonPreparation.cpp"
     "${ARVO_SRC}/Renderer/DX11MicropolygonDicing.cpp"
-    "${ARVO_SRC}/Renderer/DX11RHI.cpp" "${ARVO_SRC}/Renderer/MetalRHI.cpp"
-    "${ARVO_SRC}/Renderer/DxrRayTracingRHI.cpp" "${ARVO_SRC}/Renderer/RayTracing.cpp"
-    "${ARVO_SRC}/Renderer/RayTracingBackendCommon.cpp" "${ARVO_SRC}/Renderer/RealtimeShader.cpp"
+    "${ARVO_SRC}/Renderer/DX11RHI.cpp"
+    "${ARVO_SRC}/Renderer/DX11Shading.cpp"
+    "${ARVO_SRC}/Renderer/MetalRHI.cpp"
+    "${ARVO_SRC}/Renderer/DxrRayTracingRHI.cpp"
+    "${ARVO_SRC}/Renderer/RayTracing.cpp"
+    "${ARVO_SRC}/Renderer/RayTracingBackendCommon.cpp"
+    "${ARVO_SRC}/Renderer/RealtimeShader.cpp"
     "${ARVO_SRC}/Renderer/EnvironmentData.cpp"
     "${ARVO_SRC}/Renderer/EmitterDistribution.cpp"
-    "${ARVO_SRC}/Renderer/Renderer.cpp" "${ARVO_SRC}/Renderer/RHIBackends.cpp"
+    "${ARVO_SRC}/Renderer/Renderer.cpp"
+    "${ARVO_SRC}/Renderer/RHIBackends.cpp"
     "${ARVO_SRC}/Renderer/RHIThread.cpp")
-# Embed the DX11 algorithm verbatim; offline backends never consume this source.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11PhysicalShading.hlsl")
-file(READ "${ARVO_SRC}/Renderer/DX11PhysicalShading.hlsl" ARVO_DX11_PHYSICAL_SOURCE)
-configure_file("${ARVO_SRC}/Renderer/DX11PhysicalSource.h.in"
-    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11PhysicalSource.h" @ONLY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11HomogeneousMedium.hlsl")
-file(READ "${ARVO_SRC}/Renderer/DX11HomogeneousMedium.hlsl" ARVO_DX11_MEDIUM_SOURCE)
-configure_file("${ARVO_SRC}/Renderer/DX11MediumSource.h.in"
-    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11MediumSource.h" @ONLY)
-target_sources(ArvoRenderer PRIVATE "${ARVO_SRC}/Renderer/DX11Shading.cpp")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl")
-file(READ "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl" ARVO_DX11_SUBSURFACE_SOURCE)
-configure_file("${ARVO_SRC}/Renderer/DX11SubsurfaceSource.h.in"
-    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11SubsurfaceSource.h" @ONLY)
-target_include_directories(ArvoRenderer PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/DX11")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARVO_SRC}/Renderer/DX11MicropolygonDicing.hlsl")
-file(READ "${ARVO_SRC}/Renderer/DX11MicropolygonDicing.hlsl" ARVO_DX11_MICROPOLYGON_SOURCE)
-configure_file("${ARVO_SRC}/Renderer/DX11MicropolygonSource.h.in"
-    "${ARVO_ROOT}/Intermediate/Shaders/DX11/DX11MicropolygonSource.h" @ONLY)
-arvo_target(ArvoRenderer)
-target_compile_definitions(ArvoRenderer PUBLIC ARVO_RENDERER_STATIC)
-target_link_libraries(ArvoRenderer PUBLIC Threads::Threads)
-if(WIN32)
-    target_link_libraries(ArvoRenderer PUBLIC d3d11 d3d12 dxgi d3dcompiler)
-    # This build-only module compiles the backend's own HLSL without adding
-    # another application executable or a runtime dependency for the editor.
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_library(ArvoShaderCompiler MODULE "${ARVO_ROOT}/Build/CompileDX11.cpp"
-        "${ARVO_SRC}/Renderer/DX11Shading.cpp" "${ARVO_SRC}/Renderer/RealtimeShader.cpp")
-    arvo_target(ArvoShaderCompiler)
-    target_compile_definitions(ArvoShaderCompiler PRIVATE ARVO_RENDERER_STATIC ARVO_RAYTRACER_STATIC)
-    target_include_directories(ArvoShaderCompiler PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/DX11")
-    target_link_libraries(ArvoShaderCompiler PRIVATE d3dcompiler)
-    set_target_properties(ArvoShaderCompiler PROPERTIES FOLDER "Build tools")
-    foreach(config Debug Release RelWithDebInfo MinSizeRel)
-        string(TOUPPER "${config}" upper)
-        foreach(kind RUNTIME LIBRARY ARCHIVE PDB COMPILE_PDB)
-            set_target_properties(ArvoShaderCompiler PROPERTIES
-                ${kind}_OUTPUT_DIRECTORY_${upper} "${ARVO_ROOT}/Intermediate/Tools/${config}")
-        endforeach()
-    endforeach()
-    set(ARVO_DX11_BYTECODE_DIR "${ARVO_ROOT}/Intermediate/Shaders/DX11/$<CONFIG>")
-    set(ARVO_DX11_BYTECODE "${ARVO_DX11_BYTECODE_DIR}/DX11ShaderBytecode.h")
-    add_custom_command(OUTPUT "${ARVO_DX11_BYTECODE}"
-        COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileDX11.py"
-            "$<TARGET_FILE:ArvoShaderCompiler>" "${ARVO_DX11_BYTECODE}" "$<CONFIG:Debug>"
-        DEPENDS ArvoShaderCompiler "${ARVO_ROOT}/Build/CompileDX11.py"
-        COMMENT "Compiling independent DX11 preview shaders"
-        VERBATIM)
-    target_sources(ArvoRenderer PRIVATE "${ARVO_DX11_BYTECODE}")
-    target_include_directories(ArvoRenderer PRIVATE "${ARVO_DX11_BYTECODE_DIR}")
-endif()
-add_library(ArvoIntegrator STATIC
+
+set(ARVO_RAYTRACER_SOURCES
+    "${ARVO_SRC}/RayTracer/HostBuilders/HostBuilders.cpp"
+    "${ARVO_SRC}/RayTracer/HostBuilders/HostAcceleration.cpp"
+    "${ARVO_SRC}/RayTracer/HostBuilders/HostInstancingPointGi.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/EmitterData.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/SpectralScene.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/SpectralBindings.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/PointBasedGlobalIllumination.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/EmissionCatalog.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/InstancingBuilder.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/MotionPreparation.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/HardwareBvh.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/SpatialBvhBuilder.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/BihBuilder.cpp"
+    "${ARVO_SRC}/RayTracer/Backends/DXR/KdTreeBuilder.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/MicropolygonDicing.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/ShutterSampling.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/CameraMotion.cpp"
@@ -296,12 +246,126 @@ add_library(ArvoIntegrator STATIC
     "${ARVO_SRC}/RayTracer/Backends/CPU/Statistics.cpp"
     "${ARVO_SRC}/RayTracer/Backends/CPU/Surface.cpp"
     "${ARVO_SRC}/RayTracer/ComputeShaderRayTracingRHI.cpp"
-    "${ARVO_SRC}/RayTracer/CpuRayTracingRHI.cpp" "${ARVO_SRC}/RayTracer/CudaRayTracingRHI.cpp"
-    "${ARVO_METAL_SOURCE}" "${ARVO_SRC}/RayTracer/RayTracer.cpp" "${ARVO_SRC}/RayTracer/TracingCore.cpp")
-arvo_target(ArvoIntegrator)
-target_compile_definitions(ArvoIntegrator PUBLIC ARVO_RAYTRACER_STATIC)
-target_link_libraries(ArvoIntegrator PUBLIC ArvoRenderer Threads::Threads)
+    "${ARVO_SRC}/RayTracer/CpuRayTracingRHI.cpp"
+    "${ARVO_SRC}/RayTracer/CudaRayTracingRHI.cpp"
+    "${ARVO_METAL_SOURCE}"
+    "${ARVO_SRC}/RayTracer/RayTracer.cpp"
+    "${ARVO_SRC}/RayTracer/TracingCore.cpp")
+
+set(ARVO_SCENE_SOURCES
+    "${ARVO_SRC}/Editor/Demos.cpp"
+    "${ARVO_SRC}/Editor/DragonDemo.cpp"
+    "${ARVO_SRC}/Editor/Editor.cpp"
+    "${ARVO_SRC}/Editor/ObjectMotion.cpp"
+    "${ARVO_SRC}/Editor/ModuleAdapters.cpp"
+    "${ARVO_SRC}/Editor/DxrPreview.cpp"
+    "${ARVO_SRC}/Editor/RenderAdapter.cpp"
+    "${ARVO_SRC}/Editor/PreviewProgressImage.cpp"
+    "${ARVO_SRC}/Editor/Resources.cpp"
+    "${ARVO_SRC}/Editor/Ply.cpp"
+    "${ARVO_SRC}/Editor/Displacement.cpp"
+    "${ARVO_SRC}/Editor/HdrImage.cpp")
+
+set(ARVO_DISTRIBUTED_SOURCES
+    "${ARVO_SRC}/Distributed/LocalWorkers.cpp"
+    "${ARVO_SRC}/Distributed/OfflineRenderer.cpp"
+    "${ARVO_SRC}/Distributed/InstanceMotion.cpp"
+    "${ARVO_SRC}/Distributed/MicropolygonTransfer.cpp"
+    "${ARVO_SRC}/Distributed/Distributed.cpp"
+    "${ARVO_SRC}/Distributed/FilmTransfer.cpp"
+    "${ARVO_SRC}/Distributed/TemporalTransfer.cpp"
+    "${ARVO_SRC}/Distributed/Http.cpp"
+    "${ARVO_SRC}/Distributed/Png.cpp"
+    "${ARVO_SRC}/Distributed/Exr.cpp"
+    "${ARVO_SRC}/Distributed/Worker.cpp")
+
+# Single shared engine DLL/dylib holding all transport backends, unified host builders,
+# lightmap core, scene adapters, distributed runtime, and LZ4-compressed shader blobs.
+add_library(ArvoEngine SHARED
+    ${ARVO_MATHS_SOURCES}
+    ${ARVO_LIGHTMAP_SOURCES}
+    ${ARVO_RENDERER_SOURCES}
+    ${ARVO_RAYTRACER_SOURCES}
+    ${ARVO_SCENE_SOURCES}
+    ${ARVO_DISTRIBUTED_SOURCES})
+arvo_target(ArvoEngine)
+set_target_properties(ArvoEngine PROPERTIES
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "@loader_path")
+target_compile_definitions(ArvoEngine PUBLIC
+    ARVO_RENDERER_STATIC
+    ARVO_RAYTRACER_STATIC
+    ARVO_CONTENT_ROOT="${ARVO_ROOT}/Contents"
+    ARVO_BINARY_ROOT="${ARVO_ROOT}/Binaries")
+target_include_directories(ArvoEngine PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/DX11")
+target_link_libraries(ArvoEngine PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+
+if(ARVO_OPTIX_ENABLED)
+    target_sources(ArvoEngine PRIVATE "${ARVO_SRC}/Core/OptixPipeline.cpp")
+    target_include_directories(ArvoEngine SYSTEM PRIVATE "${ARVO_OPTIX_INCLUDE}" "${ARVO_CUDA_INCLUDE}")
+    target_compile_definitions(ArvoEngine PRIVATE ARVO_OPTIX)
+endif()
+
+option(ARVO_LIGHTMAP_CUDA "Compile the default offline CUDA lightmap backend" ON)
+if(ARVO_LIGHTMAP_CUDA)
+    if(ARVO_NVCC)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        if(NOT ARVO_CUDA_INCLUDE)
+            message(FATAL_ERROR "CUDA headers not found for ArvoLightmap")
+        endif()
+        set(lightmap_optix)
+        if(ARVO_OPTIX_ENABLED)
+            set(lightmap_optix --optix-include "${ARVO_OPTIX_INCLUDE}")
+        endif()
+        set(ARVO_LIGHTMAP_PTX "${CMAKE_CURRENT_BINARY_DIR}/LightmapCuda/LightmapPtx.h")
+        add_custom_command(OUTPUT "${ARVO_LIGHTMAP_PTX}"
+            COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/CompileLightmap.py"
+                --nvcc "${ARVO_NVCC}" --host-compiler "${CMAKE_CXX_COMPILER}"
+                --root "${ARVO_ROOT}" --output "${ARVO_LIGHTMAP_PTX}" ${lightmap_optix}
+            DEPENDS "${ARVO_ROOT}/Build/CompileLightmap.py" "${ARVO_SRC}/Lightmap/Kernel.cu"
+                "${ARVO_SRC}/Lightmap/Transport.h" "${ARVO_SRC}/Lightmap/Exchange.h" ${optix_headers}
+            COMMENT "Compiling offline CUDA lightmap transport" VERBATIM)
+        target_sources(ArvoEngine PRIVATE "${ARVO_LIGHTMAP_PTX}")
+        target_include_directories(ArvoEngine PRIVATE "${ARVO_CUDA_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}/LightmapCuda")
+        target_compile_definitions(ArvoEngine PRIVATE ARVO_LIGHTMAP_CUDA)
+    else()
+        message(WARNING "CUDA Toolkit not found: default lightmap backend will report unavailable; --backend cpu remains available.")
+    endif()
+endif()
+
 if(WIN32)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    target_link_libraries(ArvoEngine PUBLIC d3d11 d3d12 dxgi d3dcompiler ole32 windowscodecs ws2_32)
+
+    # Build-time shader compiler executable placed under Intermediate/Tools.
+    add_executable(ArvoShaderCompiler
+        "${ARVO_ROOT}/Build/CompileDX11.cpp"
+        "${ARVO_SRC}/Renderer/DX11Shading.cpp"
+        "${ARVO_SRC}/Renderer/RealtimeShader.cpp")
+    arvo_target(ArvoShaderCompiler)
+    target_compile_definitions(ArvoShaderCompiler PRIVATE ARVO_RENDERER_STATIC ARVO_RAYTRACER_STATIC)
+    target_include_directories(ArvoShaderCompiler PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/DX11")
+    target_link_libraries(ArvoShaderCompiler PRIVATE d3dcompiler)
+    set_target_properties(ArvoShaderCompiler PROPERTIES FOLDER "Build tools")
+    foreach(config Debug Release RelWithDebInfo MinSizeRel)
+        string(TOUPPER "${config}" upper)
+        foreach(kind RUNTIME LIBRARY ARCHIVE PDB COMPILE_PDB)
+            set_target_properties(ArvoShaderCompiler PROPERTIES
+                ${kind}_OUTPUT_DIRECTORY_${upper} "${ARVO_ROOT}/Intermediate/Tools/${config}")
+        endforeach()
+    endforeach()
+
+    set(ARVO_DX11_BYTECODE_DIR "${ARVO_ROOT}/Intermediate/Shaders/DX11/$<CONFIG>")
+    set(ARVO_DX11_BYTECODE "${ARVO_DX11_BYTECODE_DIR}/DX11ShaderBytecode.h")
+    add_custom_command(OUTPUT "${ARVO_DX11_BYTECODE}"
+        COMMAND "$<TARGET_FILE:ArvoShaderCompiler>" "${ARVO_DX11_BYTECODE}" "$<CONFIG:Debug>"
+        DEPENDS ArvoShaderCompiler
+        COMMENT "Compiling independent DX11 preview shaders"
+        VERBATIM)
+    target_sources(ArvoEngine PRIVATE "${ARVO_DX11_BYTECODE}")
+    target_include_directories(ArvoEngine PRIVATE "${ARVO_DX11_BYTECODE_DIR}")
+
     find_program(ARVO_DXC NAMES dxc HINTS
         "$ENV{WindowsSdkDir}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
         "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
@@ -313,6 +377,7 @@ if(WIN32)
     else()
         set(ARVO_SHADER_MACHINE x64)
     endif()
+
     function(arvo_shader_bytecode target backend name)
         set(src "${ARVO_SRC}/RayTracer/Backends/${backend}")
         set(out "${ARVO_ROOT}/Intermediate/Shaders/${backend}")
@@ -320,10 +385,9 @@ if(WIN32)
         if(backend STREQUAL "CUDA")
             file(GLOB sources CONFIGURE_DEPENDS "${src}/*.cu" "${src}/*.h" "${src}/*.cuh")
             set(compiler --nvcc "${ARVO_NVCC}" --host-compiler "${CMAKE_CXX_COMPILER}")
-            if(TARGET ArvoOptix)
+            if(ARVO_OPTIX_ENABLED)
                 list(APPEND compiler --optix-include "${ARVO_OPTIX_INCLUDE}")
                 list(APPEND sources ${optix_headers})
-                target_link_libraries(${target} PRIVATE ArvoOptix)
             endif()
         else()
             file(GLOB sources CONFIGURE_DEPENDS "${src}/*.hlsl" "${src}/*.h" "${src}/*.hlsli")
@@ -341,21 +405,21 @@ if(WIN32)
         target_include_directories(${target} PRIVATE "${out}")
     endfunction()
 
-    arvo_shader_bytecode(ArvoIntegrator Compute ComputeShaderBytecode)
-    arvo_shader_bytecode(ArvoRenderer DXR DxrShaderBytecode "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl")
+    arvo_shader_bytecode(ArvoEngine Compute ComputeShaderBytecode)
+    arvo_shader_bytecode(ArvoEngine DXR DxrShaderBytecode "${ARVO_SRC}/Renderer/DX11SubsurfaceScattering.hlsl")
     if(ARVO_NVCC)
-        arvo_shader_bytecode(ArvoIntegrator CUDA CudaShaderBytecode)
-        target_compile_definitions(ArvoIntegrator PRIVATE ARVO_CUDA_KERNELS)
+        arvo_shader_bytecode(ArvoEngine CUDA CudaShaderBytecode)
+        target_compile_definitions(ArvoEngine PRIVATE ARVO_CUDA_KERNELS)
     else()
         message(STATUS "CUDA Toolkit not found: CUDA backend will report unavailable")
     endif()
 endif()
+
 if(APPLE)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     find_program(ARVO_XCRUN NAMES xcrun REQUIRED)
     set(ARVO_METAL_SHADERS "${ARVO_SRC}/RayTracer/Backends/Metal")
     file(GLOB ARVO_METAL_SOURCES CONFIGURE_DEPENDS "${ARVO_METAL_SHADERS}/*.metal" "${ARVO_METAL_SHADERS}/*.h")
-    # Compile native MSL before embedding it for runtime pipeline creation.
     set(ARVO_METAL_AIR_FILES)
     foreach(program Whitted PathTracing DistributedRayTracing BidirectionalPathTracing Film SpectralPrepare)
         set(air "${ARVO_ROOT}/Intermediate/Shaders/Metal/${program}.air")
@@ -364,7 +428,7 @@ if(APPLE)
             COMMAND "${ARVO_XCRUN}" -sdk macosx metal -fno-fast-math -c
                 "${ARVO_METAL_SHADERS}/${program}.metal" -o "${air}"
             DEPENDS ${ARVO_METAL_SOURCES}
-            COMMENT "Checking native Metal ${program}"
+            COMMENT "Compiling native Metal ${program}"
             VERBATIM)
         list(APPEND ARVO_METAL_AIR_FILES "${air}")
     endforeach()
@@ -375,11 +439,10 @@ if(APPLE)
             COMMAND "${ARVO_XCRUN}" -sdk macosx metal -std=macos-metal2.3 -fno-fast-math -c
                 "${ARVO_METAL_SHADERS}/${program}.metal" -o "${air}"
             DEPENDS ${ARVO_METAL_SOURCES}
-            COMMENT "Checking native Metal ${program}"
+            COMMENT "Compiling native Metal ${program}"
             VERBATIM)
         list(APPEND ARVO_METAL_AIR_FILES "${air}")
     endforeach()
-    # Apple family 9 hardware uses Metal 3 argument buffers and intersection queries.
     execute_process(COMMAND "${ARVO_XCRUN}" -sdk macosx --show-sdk-version
                     OUTPUT_VARIABLE ARVO_MACOS_SDK OUTPUT_STRIP_TRAILING_WHITESPACE)
     if(ARVO_MACOS_SDK VERSION_GREATER_EQUAL 14)
@@ -392,70 +455,63 @@ if(APPLE)
                 COMMAND "${ARVO_XCRUN}" -sdk macosx metal -std=metal3.0 -DARVO_METAL_RT -fno-fast-math -c
                     "${ARVO_METAL_SHADERS}/${program}.metal" -o "${air}"
                 DEPENDS ${ARVO_METAL_SOURCES}
-                COMMENT "Checking native Metal RT ${program}" VERBATIM)
+                COMMENT "Compiling native Metal RT ${program}" VERBATIM)
             list(APPEND ARVO_METAL_AIR_FILES "${air}")
         endforeach()
     endif()
-    add_custom_target(ArvoMetalShaders DEPENDS ${ARVO_METAL_AIR_FILES})
-    add_dependencies(ArvoIntegrator ArvoMetalShaders)
+    set(ARVO_METAL_LIBRARY "${ARVO_ROOT}/Intermediate/Shaders/Metal/ArvoShaders.metallib")
+    add_custom_command(OUTPUT "${ARVO_METAL_LIBRARY}"
+        COMMAND "${ARVO_XCRUN}" -sdk macosx metallib ${ARVO_METAL_AIR_FILES} -o "${ARVO_METAL_LIBRARY}"
+        DEPENDS ${ARVO_METAL_AIR_FILES}
+        COMMENT "Linking native Metal shader library"
+        VERBATIM)
+    add_custom_target(ArvoMetalShaders DEPENDS "${ARVO_METAL_LIBRARY}")
+    add_dependencies(ArvoEngine ArvoMetalShaders)
     set(ARVO_METAL_HEADER "${ARVO_ROOT}/Intermediate/Shaders/Metal/MetalShaderSources.h")
     add_custom_command(OUTPUT "${ARVO_METAL_HEADER}"
         COMMAND "${Python3_EXECUTABLE}" "${ARVO_ROOT}/Build/EmbedMetalSources.py"
             --root "${ARVO_ROOT}" --output "${ARVO_METAL_HEADER}"
-        DEPENDS "${ARVO_ROOT}/Build/EmbedMetalSources.py"
-            ${ARVO_METAL_SOURCES}
+        DEPENDS "${ARVO_ROOT}/Build/EmbedMetalSources.py" ${ARVO_METAL_SOURCES}
         COMMENT "Embedding independent native Metal integrators"
         VERBATIM)
-    target_sources(ArvoIntegrator PRIVATE "${ARVO_METAL_HEADER}")
-    target_include_directories(ArvoIntegrator PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/Metal")
-    target_link_libraries(ArvoIntegrator PUBLIC "-framework Foundation" "-framework Metal")
+    target_sources(ArvoEngine PRIVATE "${ARVO_METAL_HEADER}")
+    target_include_directories(ArvoEngine PRIVATE "${ARVO_ROOT}/Intermediate/Shaders/Metal")
+    target_link_libraries(ArvoEngine PUBLIC
+        "-framework Foundation" "-framework Metal" "-framework CoreGraphics" "-framework ImageIO")
 endif()
-add_library(ArvoScene STATIC
-    "${ARVO_SRC}/Editor/Demos.cpp" "${ARVO_SRC}/Editor/DragonDemo.cpp" "${ARVO_SRC}/Editor/Editor.cpp"
-    "${ARVO_SRC}/Editor/ObjectMotion.cpp"
-    "${ARVO_SRC}/Editor/ModuleAdapters.cpp" "${ARVO_SRC}/Editor/DxrPreview.cpp" "${ARVO_SRC}/Editor/RenderAdapter.cpp"
-    "${ARVO_SRC}/Editor/PreviewProgressImage.cpp"
-    "${ARVO_SRC}/Editor/Resources.cpp" "${ARVO_SRC}/Editor/Ply.cpp"
-    "${ARVO_SRC}/Editor/Displacement.cpp" "${ARVO_SRC}/Editor/HdrImage.cpp")
-arvo_target(ArvoScene)
-target_link_libraries(ArvoScene PUBLIC ArvoMaths ArvoRenderer ArvoIntegrator)
-target_compile_definitions(ArvoScene PUBLIC ARVO_CONTENT_ROOT="${ARVO_ROOT}/Contents" ARVO_BINARY_ROOT="${ARVO_ROOT}/Binaries")
-if(WIN32)
-    target_link_libraries(ArvoScene PUBLIC ole32 windowscodecs)
-elseif(APPLE)
-    target_link_libraries(ArvoScene PUBLIC "-framework CoreGraphics" "-framework ImageIO")
-endif()
-add_library(ArvoDistributed STATIC
-    "${ARVO_SRC}/Distributed/LocalWorkers.cpp"
-    "${ARVO_SRC}/Distributed/OfflineRenderer.cpp"
-    "${ARVO_SRC}/Distributed/InstanceMotion.cpp"
-    "${ARVO_SRC}/Distributed/MicropolygonTransfer.cpp"
-    "${ARVO_SRC}/Distributed/Distributed.cpp" "${ARVO_SRC}/Distributed/FilmTransfer.cpp"
-    "${ARVO_SRC}/Distributed/TemporalTransfer.cpp" "${ARVO_SRC}/Distributed/Http.cpp"
-    "${ARVO_SRC}/Distributed/Png.cpp" "${ARVO_SRC}/Distributed/Exr.cpp" "${ARVO_SRC}/Distributed/Worker.cpp")
-arvo_target(ArvoDistributed)
-target_link_libraries(ArvoDistributed PUBLIC ArvoScene ${CMAKE_DL_LIBS})
-if(WIN32)
-    target_link_libraries(ArvoDistributed PUBLIC ws2_32)
-endif()
+
 add_executable(ArvoWorker "${ARVO_SRC}/Server/WorkerMain.cpp")
 arvo_target(ArvoWorker)
-target_link_libraries(ArvoWorker PRIVATE ArvoDistributed)
-set(ARVO_EDITOR_SOURCES "${ARVO_SRC}/Editor/Main.cpp" "${ARVO_SRC}/Lightmap/Command.cpp" "${ARVO_SRC}/Editor/EditorPresenter.cpp"
-    "${ARVO_SRC}/Editor/RenderPanel.cpp" "${ARVO_SRC}/Editor/ObjectMotionPanel.cpp" "${ARVO_SRC}/Editor/Imgui.cpp")
+set_target_properties(ArvoWorker PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "@loader_path")
+target_link_libraries(ArvoWorker PRIVATE ArvoEngine)
+
+set(ARVO_EDITOR_SOURCES
+    "${ARVO_SRC}/Editor/Main.cpp"
+    "${ARVO_SRC}/Lightmap/Command.cpp"
+    "${ARVO_SRC}/Editor/EditorPresenter.cpp"
+    "${ARVO_SRC}/Editor/RenderPanel.cpp"
+    "${ARVO_SRC}/Editor/ObjectMotionPanel.cpp"
+    "${ARVO_SRC}/Editor/Imgui.cpp")
 add_executable(ArvoEditor ${ARVO_EDITOR_SOURCES})
+set_target_properties(ArvoEditor PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "@loader_path")
 if(WIN32)
     set_target_properties(ArvoEditor PROPERTIES WIN32_EXECUTABLE TRUE)
     target_sources(ArvoEditor PRIVATE
-        "${ARVO_SRC}/Editor/EditorPresenterDX11.cpp" "${ARVO_SRC}/Editor/ImguiRenderDX11.cpp")
+        "${ARVO_SRC}/Editor/EditorPresenterDX11.cpp"
+        "${ARVO_SRC}/Editor/ImguiRenderDX11.cpp")
     target_link_libraries(ArvoEditor PRIVATE d3d11 dxgi d3dcompiler gdi32 user32 shell32 comdlg32)
     target_compile_definitions(ArvoEditor PRIVATE _CRT_SECURE_NO_WARNINGS)
 elseif(APPLE)
     target_sources(ArvoEditor PRIVATE
-        "${ARVO_SRC}/Editor/EditorPresenterMetal.mm" "${ARVO_SRC}/Editor/MainMac.mm")
+        "${ARVO_SRC}/Editor/EditorPresenterMetal.mm"
+        "${ARVO_SRC}/Editor/MainMac.mm")
     target_link_libraries(ArvoEditor PRIVATE "-framework Cocoa" "-framework Metal" "-framework QuartzCore")
 endif()
 arvo_target(ArvoEditor)
-target_link_libraries(ArvoEditor PRIVATE ArvoDistributed ArvoLightmapCore)
+target_link_libraries(ArvoEditor PRIVATE ArvoEngine)
 add_dependencies(ArvoEditor ArvoWorker)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT ArvoEditor)

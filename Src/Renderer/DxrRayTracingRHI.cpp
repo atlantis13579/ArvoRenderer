@@ -1,5 +1,6 @@
 #include "Renderer/SubsurfaceValidation.h"
 #include "DxrRayTracingRHI.h"
+#include "Core/ShaderCompression.h"
 #include "Maths/ColorSpace.h"
 
 #include "Renderer/RayTracingBackendCommon.h"
@@ -76,7 +77,28 @@ namespace RayTracing
         constexpr std::uint32_t DirectionalLightType = 0;
         constexpr std::uint32_t PointLightType = 1;
         constexpr std::uint32_t RectAreaLightType = 2;
-        constexpr DWORD GpuWaitTimeoutMilliseconds = 5000;
+        constexpr DWORD GpuWaitTimeoutMilliseconds = 120000;
+        constexpr DWORD GpuWaitPollMilliseconds = 250;
+
+        bool DecodeDxilLibrary(
+            const void* bytecode,
+            std::size_t size,
+            std::vector<unsigned char>& decoded,
+            const char* label,
+            std::string& error)
+        {
+            try
+            {
+                decoded = Arvo::Core::DecodeEmbeddedBlob(
+                    static_cast<const unsigned char*>(bytecode), size);
+                return true;
+            }
+            catch (const std::exception& exception)
+            {
+                error = std::string(label) + " decompression failed: " + exception.what();
+                return false;
+            }
+        }
         constexpr UINT InstanceRecordsRootParameter = 16;
         constexpr UINT InstanceNodesRootParameter = 17;
         constexpr UINT InstanceErrorsRootParameter = 18;
@@ -1095,11 +1117,20 @@ namespace RayTracing
                 libraryExports.push_back({PathCallableNames[i], nullptr, D3D12_EXPORT_FLAG_NONE});
             }
             if (vcm)
+            {
                 for (UINT stage = DxrVcm::LightStage; stage <= DxrVcm::CommitStage; ++stage)
+                {
                     libraryExports.push_back({DxrVcm::StageEntryPoints[stage], nullptr, D3D12_EXPORT_FLAG_NONE});
+                }
+            }
+            std::vector<unsigned char> decodedDxil;
+            if (!DecodeDxilLibrary(shaderBytecode, shaderBytecodeSize, decodedDxil, "DXR library", error))
+            {
+                return false;
+            }
             D3D12_DXIL_LIBRARY_DESC libraryDescription{};
-            libraryDescription.DXILLibrary.pShaderBytecode = shaderBytecode;
-            libraryDescription.DXILLibrary.BytecodeLength = shaderBytecodeSize;
+            libraryDescription.DXILLibrary.pShaderBytecode = decodedDxil.data();
+            libraryDescription.DXILLibrary.BytecodeLength = decodedDxil.size();
             libraryDescription.NumExports = static_cast<UINT>(std::size(libraryExports));
             libraryDescription.pExports = libraryExports.data();
 
@@ -1429,6 +1460,8 @@ namespace RayTracing
             if (FAILED(result))
             {
                 error = HResultMessage("ID3D12CommandQueue::Signal", result);
+                Available = false;
+                AvailabilityError = error;
                 Device->RemoveDevice();
                 return false;
             }
@@ -1438,30 +1471,54 @@ namespace RayTracing
                 if (FAILED(result))
                 {
                     error = HResultMessage("ID3D12Fence::SetEventOnCompletion", result);
+                    Available = false;
+                    AvailabilityError = error;
                     Device->RemoveDevice();
                     return false;
                 }
-                const DWORD waitResult =
-                    WaitForSingleObject(FenceEvent.Handle, GpuWaitTimeoutMilliseconds);
-                if (waitResult != WAIT_OBJECT_0)
+                DWORD elapsedMilliseconds = 0;
+                for (;;)
                 {
+                    const DWORD slice = std::min(
+                        GpuWaitPollMilliseconds, GpuWaitTimeoutMilliseconds - elapsedMilliseconds);
+                    const DWORD waitResult = WaitForSingleObject(FenceEvent.Handle, slice);
+                    if (waitResult == WAIT_OBJECT_0)
+                    {
+                        break;
+                    }
                     const HRESULT removedReason = Device->GetDeviceRemovedReason();
-                    error = FAILED(removedReason)
-                        ? HResultMessage("DXR device removal", removedReason)
-                        : waitResult == WAIT_TIMEOUT
-                        ? "Waiting for the DXR command queue timed out."
-                        : "Waiting for the DXR command queue failed.";
-                    // A timeout does not end GPU access to temporary buffers.
-                    // Retire this logical device before unwinding them; this
-                    // does not restart the physical display adapter.
-                    Device->RemoveDevice();
-                    return false;
+                    if (FAILED(removedReason))
+                    {
+                        error = HResultMessage("DXR device removal", removedReason);
+                        Available = false;
+                        AvailabilityError = error;
+                        return false;
+                    }
+                    if (waitResult != WAIT_TIMEOUT)
+                    {
+                        error = "Waiting for the DXR command queue failed.";
+                        Available = false;
+                        AvailabilityError = error;
+                        Device->RemoveDevice();
+                        return false;
+                    }
+                    elapsedMilliseconds += slice;
+                    if (elapsedMilliseconds >= GpuWaitTimeoutMilliseconds)
+                    {
+                        error = "Waiting for the DXR command queue timed out.";
+                        Available = false;
+                        AvailabilityError = error;
+                        Device->RemoveDevice();
+                        return false;
+                    }
                 }
             }
             result = Device->GetDeviceRemovedReason();
             if (FAILED(result))
             {
                 error = HResultMessage("DXR device removal", result);
+                Available = false;
+                AvailabilityError = error;
                 return false;
             }
             return true;
@@ -2226,9 +2283,15 @@ namespace RayTracing
                 error = HResultMessage("Creating DXR dicing root", status);
                 return false;
             }
+            std::vector<unsigned char> decodedDxil;
+            if (!DecodeDxilLibrary(Detail::DxrMicropolygonDxil, sizeof(Detail::DxrMicropolygonDxil),
+                                   decodedDxil, "DXR dicing library", error))
+            {
+                return false;
+            }
             const D3D12_EXPORT_DESC entry{L"MicropolygonRayGeneration", nullptr, D3D12_EXPORT_FLAG_NONE};
             const D3D12_DXIL_LIBRARY_DESC library{
-                {Detail::DxrMicropolygonDxil, sizeof(Detail::DxrMicropolygonDxil)}, 1, &entry};
+                {decodedDxil.data(), decodedDxil.size()}, 1, &entry};
             const D3D12_RAYTRACING_SHADER_CONFIG shader{0, 0};
             const D3D12_GLOBAL_ROOT_SIGNATURE global{root.Get()};
             const D3D12_RAYTRACING_PIPELINE_CONFIG recursion{1};
@@ -2347,7 +2410,7 @@ namespace RayTracing
             commands->ResourceBarrier(1, &initial);
             if (cancelled() || !finish())
                 return false;
-            constexpr uint32_t BatchItems = 16384;
+            constexpr uint32_t BatchItems = 262144;
             const uint32_t population = controls.Dispatch.Y;
             for (controls.Dispatch.X = 0; controls.Dispatch.X < population; controls.Dispatch.X += BatchItems)
             {
@@ -2481,10 +2544,16 @@ namespace RayTracing
                 error = HResultMessage("Creating DXR spectral preparation root", status);
                 return false;
             }
+            std::vector<unsigned char> decodedDxil;
+            if (!DecodeDxilLibrary(Detail::DxrSpectralPrepareDxil, sizeof(Detail::DxrSpectralPrepareDxil),
+                                   decodedDxil, "DXR spectral library", error))
+            {
+                return false;
+            }
             const D3D12_EXPORT_DESC entries[]{{L"SpectralPrepareResponse", nullptr, D3D12_EXPORT_FLAG_NONE},
                                               {L"SpectralPreparePalette", nullptr, D3D12_EXPORT_FLAG_NONE}};
             const D3D12_DXIL_LIBRARY_DESC library{
-                {Detail::DxrSpectralPrepareDxil, sizeof(Detail::DxrSpectralPrepareDxil)},
+                {decodedDxil.data(), decodedDxil.size()},
                 UINT(std::size(entries)),
                 entries};
             const D3D12_RAYTRACING_SHADER_CONFIG shader{0, 0};
@@ -3045,14 +3114,7 @@ namespace RayTracing
                 statisticsReadback = PreviewTargets.StatisticsReadback;
                 zeroUpload = PreviewTargets.Zero;
                 PreviewTargets.Width = 0;
-                const D3D12_RESOURCE_BARRIER reset[] = {
-                    TransitionBarrier(outputBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    TransitionBarrier(statisticsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST)};
-                commandList->ResourceBarrier(static_cast<UINT>(std::size(reset)), reset);
+                // D3D12 decays default-heap buffers back to COMMON after ExecuteCommandLists.
             }
             const std::array<uint8_t, StatisticsSize> zeroData{};
             if (!reusePreviewTargets && (!CreateBuffer(
@@ -3101,12 +3163,14 @@ namespace RayTracing
             {
                 std::vector<FilmPixel> initial(static_cast<size_t>(pixelCount));
                 for (size_t index = 0; index < initial.size(); ++index)
+                {
                     initial[index].SampleCount = settings.ProductionBudgets->Counts[index];
+                }
                 if (!CreateUploadBuffer(initial.data(), size_t(filmSize), budgetUpload, renderResult.Error))
+                {
                     return renderResult;
-                D3D12_RESOURCE_BARRIER toCopy = TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                               D3D12_RESOURCE_STATE_COPY_DEST);
-                commandList->ResourceBarrier(1, &toCopy);
+                }
+                // filmBuffer starts in COMMON and promotes implicitly to COPY_DEST on CopyBufferRegion.
                 commandList->CopyBufferRegion(filmBuffer.Get(), 0, budgetUpload.Get(), 0, filmSize);
                 D3D12_RESOURCE_BARRIER toTrace = TransitionBarrier(filmBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3359,12 +3423,16 @@ namespace RayTracing
             else
             {
                 // A single camera invocation runs all pilot and production samples.
-                // Bound work per queue submission even for large offline tiles.
-                constexpr UINT PrimarySamplesPerBatch = 65536;
+                // Keep each tile at least 64x64 (32x32 for recursive Whitted) so high SPP
+                // never collapses below full warps or floods the command queue.
+                const bool whitted = settings.Integrator == Algorithm::RayTracing;
+                const UINT primarySamplesPerBatch = whitted ? 262144u : 1048576u;
+                const UINT minimumTileSide = whitted ? 32u : 64u;
                 constexpr UINT CameraBatchRoot = 23; // b1 in the shared root signature
-                const UINT samples = settings.SamplesPerPixel +
-                    (settings.Adaptive.Enabled && !settings.ProductionBudgets ? settings.Adaptive.PilotSamples : 0u);
-                const UINT side = std::max(1u, UINT(std::sqrt(PrimarySamplesPerBatch / samples)));
+                const UINT samples = std::max(1u, settings.SamplesPerPixel +
+                    (settings.Adaptive.Enabled && !settings.ProductionBudgets ? settings.Adaptive.PilotSamples : 0u));
+                const UINT side = std::max(minimumTileSide,
+                    static_cast<UINT>(std::sqrt(static_cast<double>(primarySamplesPerBatch) / static_cast<double>(samples))));
                 for (UINT y = 0; y < settings.Height; y += side)
                 {
                     for (UINT x = 0; x < settings.Width; x += side)
@@ -3390,22 +3458,38 @@ namespace RayTracing
                     }
                 }
             }
-            CopyInstanceError(commandList.Get(),instanceBuffers);
+            CopyInstanceError(commandList.Get(), instanceBuffers);
 
-            D3D12_RESOURCE_BARRIER dispatchBarriers[] = {
-                UavBarrier(outputBuffer.Get()),
-                UavBarrier(statisticsBuffer.Get()),
-                UavBarrier(filmBuffer.Get()),
-                TransitionBarrier(
-                    filmBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE),
-                TransitionBarrier(
-                    outputBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE),
-                TransitionBarrier(
-                    statisticsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE)};
-            commandList->ResourceBarrier(static_cast<UINT>(std::size(dispatchBarriers)), dispatchBarriers);
+            if (preview)
+            {
+                D3D12_RESOURCE_BARRIER previewBarriers[] = {
+                    UavBarrier(outputBuffer.Get()),
+                    UavBarrier(statisticsBuffer.Get()),
+                    TransitionBarrier(
+                        outputBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    TransitionBarrier(
+                        statisticsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                commandList->ResourceBarrier(static_cast<UINT>(std::size(previewBarriers)), previewBarriers);
+            }
+            else
+            {
+                D3D12_RESOURCE_BARRIER dispatchBarriers[] = {
+                    UavBarrier(outputBuffer.Get()),
+                    UavBarrier(statisticsBuffer.Get()),
+                    UavBarrier(filmBuffer.Get()),
+                    TransitionBarrier(
+                        filmBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    TransitionBarrier(
+                        outputBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    TransitionBarrier(
+                        statisticsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                commandList->ResourceBarrier(static_cast<UINT>(std::size(dispatchBarriers)), dispatchBarriers);
+            }
             commandList->CopyResource(outputReadback.Get(), outputBuffer.Get());
             if (!preview)
             {
@@ -3676,8 +3760,8 @@ namespace RayTracing
         mutable uint64_t FenceValue = 0;
         std::string AdapterName;
 #endif
-        bool Available = false;
-        std::string AvailabilityError;
+        mutable bool Available = false;
+        mutable std::string AvailabilityError;
         mutable uint64_t DispatchRaysSequence = 0;
         mutable Detail::PersistentRenderQueue RHIQueue;
     };

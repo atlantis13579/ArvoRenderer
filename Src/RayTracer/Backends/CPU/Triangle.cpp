@@ -67,13 +67,32 @@ bool IntersectTriangle(const Scene& scene, const Triangle &triangle, uint32_t pr
                 (edge2 * uv1.X - edge1 * uv2.X) / uvDeterminant);
         }
     }
-    if (Dot(normal, ray.Direction) > 0.0f)
+    const bool frontFace = Dot(geometricNormal, direction) < 0.0f;
+    const Float3 outwardGeometric = frontFace ? geometricNormal : -geometricNormal;
+    if (Dot(normal, outwardGeometric) < 0.0f)
+    {
         normal = -normal;
+    }
+    const Float3 viewDirection = Normalize(-ray.Direction);
+    const float viewCosine = Dot(normal, viewDirection);
+    if (viewCosine <= 0.0f)
+    {
+        const Float3 bent = normal - viewDirection * (viewCosine - 1.0e-4f);
+        if (LengthSquared(bent) > MinimumDirectionLengthSquared)
+        {
+            const Float3 candidate = Normalize(bent);
+            normal = Dot(candidate, outwardGeometric) > 0.0f ? candidate : outwardGeometric;
+        }
+        else
+        {
+            normal = outwardGeometric;
+        }
+    }
     hit.Distance = distance;
     hit.PrimitiveIndex = primitiveIndex;
     hit.Normal = normal;
     hit.GeometricNormal = geometricNormal;
-    hit.FrontFace = Dot(geometricNormal, direction) < 0.0f;
+    hit.FrontFace = frontFace;
     hit.Color =
         triangle.Color0 * barycentric0 + triangle.Color1 * barycentric1 + triangle.Color2 * barycentric2;
     hit.TexCoord = uv;

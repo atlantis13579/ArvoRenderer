@@ -93,6 +93,23 @@ fragment float4 ArvoEditorFragment(
 {
     return input.Color * texture.sample(textureSampler, input.TexCoord);
 }
+
+inline float3 LinearToSrgb(float3 linearRgb)
+{
+    float3 clamped = clamp(linearRgb, 0.0f, 1.0f);
+    float3 low = clamped * 12.92f;
+    float3 high = 1.055f * pow(clamped, 1.0f / 2.4f) - 0.055f;
+    return select(high, low, clamped <= 0.0031308f);
+}
+
+fragment float4 ArvoEditorViewportFragment(
+    UiOutput input [[stage_in]],
+    texture2d<float> texture [[texture(0)]],
+    sampler textureSampler [[sampler(0)]])
+{
+    float4 linearColor = input.Color * texture.sample(textureSampler, input.TexCoord);
+    return float4(LinearToSrgb(linearColor.rgb), linearColor.a);
+}
 )MSL";
 
 void ReleaseObject(id object)
@@ -173,10 +190,12 @@ struct EditorPresenterMetal::Impl
         }
         id<MTLFunction> vertex = [library newFunctionWithName:@"ArvoEditorVertex"];
         id<MTLFunction> fragment = [library newFunctionWithName:@"ArvoEditorFragment"];
-        if (vertex == nil || fragment == nil)
+        id<MTLFunction> viewportFragment = [library newFunctionWithName:@"ArvoEditorViewportFragment"];
+        if (vertex == nil || fragment == nil || viewportFragment == nil)
         {
             ReleaseObject(vertex);
             ReleaseObject(fragment);
+            ReleaseObject(viewportFragment);
             ReleaseObject(library);
             return Fail("Metal editor shader entry points are missing.");
         }
@@ -196,13 +215,15 @@ struct EditorPresenterMetal::Impl
         Pipeline = [Device newRenderPipelineStateWithDescriptor:descriptor error:&error];
         if (Pipeline != nil)
         {
-            // The viewport is a completed image; only UI primitives need alpha blending.
+            // The viewport samples an sRGB texture for linear bilinear filtering and re-encodes sRGB.
+            descriptor.fragmentFunction = viewportFragment;
             colorAttachment.blendingEnabled = NO;
             ViewportPipeline = [Device newRenderPipelineStateWithDescriptor:descriptor error:&error];
         }
         ReleaseObject(descriptor);
         ReleaseObject(vertex);
         ReleaseObject(fragment);
+        ReleaseObject(viewportFragment);
         ReleaseObject(library);
         if (Pipeline == nil || ViewportPipeline == nil)
         {
@@ -526,7 +547,7 @@ struct EditorPresenterMetal::Impl
             ViewportTexture = CreateTexture(
                 static_cast<int>(image.Width),
                 static_cast<int>(image.Height),
-                MTLPixelFormatRGBA8Unorm,
+                MTLPixelFormatRGBA8Unorm_sRGB,
                 image.PixelsRGBA8.data());
             ViewportWidth = image.Width;
             ViewportHeight = image.Height;

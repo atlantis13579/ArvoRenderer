@@ -314,8 +314,21 @@ bool DrawEditorFrame(WindowState& state)
 void RenderEditorWindow(WindowState& state)
 {
     if (state.Closing || IsIconic(static_cast<HWND>(state.NativeWindow)))
+    {
         return;
-    (void)DrawEditorFrame(state);
+    }
+    try
+    {
+        (void)DrawEditorFrame(state);
+    }
+    catch (const std::exception& error)
+    {
+        state.PresentationError = error.what();
+    }
+    catch (...)
+    {
+        state.PresentationError = "Unhandled error during editor frame rendering.";
+    }
 }
 
 void ResizeEditor(WindowState& state, int width, int height)
@@ -556,7 +569,10 @@ int RunWindow(HINSTANCE instance, int showCommand, Arvo::Editor::DemoId demo)
 {
     WindowState state;
     state.Editor = CreateEditor();
-    state.Panel.StartLocalWorkers();
+    if (Arvo::Distributed::LocalWorkers::IsExternalModeEnabled())
+    {
+        state.Panel.StartLocalWorkers();
+    }
     state.Editor->SelectDemo(demo);
 
     if (!RegisterEditorWindowClass(instance))

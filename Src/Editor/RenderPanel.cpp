@@ -189,8 +189,14 @@ RenderPanel::RenderPanel()
 {
     Backend_ = static_cast<int>(std::size(WorkerBackends));
     OutputDirectory_ = (Arvo::Core::ContentRoot().parent_path() / "Output").string();
-    if (const char *token = std::getenv("ARVO_WORKER_TOKEN"))
+    if (const char* token = std::getenv("ARVO_WORKER_TOKEN"))
+    {
         Token_ = token;
+    }
+    if (Distributed::LocalWorkers::IsExternalModeEnabled())
+    {
+        Servers_ = {"http://127.0.0.1:7831", "http://127.0.0.1:7832"};
+    }
 }
 RenderPanel::~RenderPanel() { Cancel(); }
 void RenderPanel::SetModelFilePicker(std::function<std::string()> picker)
@@ -380,16 +386,28 @@ void RenderPanel::Start(EditorCore& editor)
                 + RayTracing::BvhBuildKey(config.BvhPolicy) + "-" + RayTracing::GeometryModeKey(config.Geometry)
                 + "-" + std::to_string(stamp) + (OutputFormat_ == 1 ? ".exr" : ".png"));
         PreparationCancelled_ = std::make_shared<std::atomic<bool>>(false);
-        Preparation_ = std::async(std::launch::async,
-                                  [config = std::move(config), temporal = Temporal_, scene = editor.Scene(), cancelled = PreparationCancelled_,
-                                   workers = LocalWorkers_]() mutable
-                                  {
-                                      if (workers)
-                                          workers->EnsureReady(config.Servers, cancelled.get());
-                                      if (!cancelled->load())
-                                          config.ExpectedSceneHash = Distributed::Protocol::SceneHash(*BuildOfflineScene(scene, config.Geometry));
-                                      return PreparedRender{std::move(config), temporal};
-                                  });
+        Preparation_ = std::async(
+            std::launch::async,
+            [config = std::move(config), temporal = Temporal_, scene = editor.Scene(),
+             cancelled = PreparationCancelled_, workers = LocalWorkers_]() mutable
+            {
+                if (workers && !config.Servers.empty())
+                {
+                    workers->EnsureReady(config.Servers, cancelled.get());
+                }
+                if (!cancelled->load())
+                {
+                    std::shared_ptr<const RayTracing::Scene> offlineScene =
+                        BuildOfflineScene(scene, config.Geometry);
+                    if (!offlineScene)
+                    {
+                        throw std::runtime_error("Cannot prepare offline scene");
+                    }
+                    config.ExpectedSceneHash = Distributed::Protocol::SceneHash(*offlineScene);
+                    config.LocalScene = std::move(offlineScene);
+                }
+                return PreparedRender{std::move(config), temporal};
+            });
         Error_.clear();
     }
     catch (const std::exception &e)
@@ -776,11 +794,21 @@ void RenderPanel::Draw(EditorCore& editor, int height)
         }
         else
         {
-            editor.SelectDemo(demos.at(scene).Id);
+            try
+            {
+                editor.SelectDemo(demos.at(scene).Id);
+                Error_.clear();
+            }
+            catch (const std::exception& error)
+            {
+                Error_ = error.what();
+            }
         }
     }
     if (editor.SelectedDemo() == DemoId::ImportedModel)
+    {
         DrawMessage("Drag the model to orbit around its center");
+    }
     const std::vector<BackendDescriptor> backends = editor.Backends();
     std::vector<const char*> labels;
     int selected = 0;
@@ -794,7 +822,15 @@ void RenderPanel::Draw(EditorCore& editor, int height)
     }
     if (!labels.empty() && imguiCombo("Preview", &selected, labels.data(), static_cast<int>(labels.size())))
     {
-        editor.SelectBackend(backends[selected].Id);
+        try
+        {
+            editor.SelectBackend(backends[selected].Id);
+            Error_.clear();
+        }
+        catch (const std::exception& error)
+        {
+            Error_ = error.what();
+        }
     }
     if (!editor.HasPreviewInProgress() &&
         editor.StatusText().rfind("Frame completed with ", 0) != 0)
@@ -812,13 +848,20 @@ void RenderPanel::Draw(EditorCore& editor, int height)
                    !editor.IsDemoLoading()) &&
         !RayTracing::SupportsMotionBlur(static_cast<RayTracing::Algorithm>(Algorithm_)))
     {
-        if (editor.Scene().SceneCamera.Motion.Enabled)
+        try
         {
-            Arvo::RayTracing::MotionData::Exposure exposure = editor.Scene().SceneCamera.Motion;
-            exposure.Enabled = 0;
-            editor.SetCameraMotion(exposure);
+            if (editor.Scene().SceneCamera.Motion.Enabled)
+            {
+                Arvo::RayTracing::MotionData::Exposure exposure = editor.Scene().SceneCamera.Motion;
+                exposure.Enabled = 0;
+                editor.SetCameraMotion(exposure);
+            }
+            editor.DisableObjectMotion();
         }
-        editor.DisableObjectMotion();
+        catch (const std::exception& error)
+        {
+            Error_ = error.what();
+        }
     }
     const Arvo::RayTracing::Algorithm algorithm = static_cast<RayTracing::Algorithm>(Algorithm_);
     const bool spectralSupported = algorithm == RayTracing::Algorithm::PathTracing;
@@ -924,7 +967,17 @@ void RenderPanel::Draw(EditorCore& editor, int height)
     {
         imguiValue("Point GI: surface cache and subsurface walks");
         if (imguiButton("Use diffuse scene materials", !editor.IsDemoLoading()))
-            editor.SetSceneMaterialModel(RayTracing::MaterialModel::Diffuse);
+        {
+            try
+            {
+                editor.SetSceneMaterialModel(RayTracing::MaterialModel::Diffuse);
+                Error_.clear();
+            }
+            catch (const std::exception& error)
+            {
+                Error_ = error.what();
+            }
+        }
         constexpr float MinimumArea = 0.0001f, MaximumArea = 100, AreaStep = 0.01f;
         constexpr float MinimumBudget = 64, MaximumBudget = 1048576, BudgetStep = 64;
         constexpr float MaximumDirectSamples = 256, MaximumGatherSamples = 512, MaximumSeed = 65535;
@@ -1186,7 +1239,14 @@ void RenderPanel::Draw(EditorCore& editor, int height)
         imguiSlider("Color clip expansion", &temporalOptions.NeighborhoodExpansion, 0, 1, UnitStep);
         DrawMessage("Continuous fresh frames; history follows accepted images");
     }
-    editor.SetTemporalPreview(temporal, temporalOptions);
+    try
+    {
+        editor.SetTemporalPreview(temporal, temporalOptions);
+    }
+    catch (const std::exception& error)
+    {
+        Error_ = error.what();
+    }
     const bool offlineTemporalAvailable = !Medium_.Enabled && editor.Scene().SceneCamera.Lens.Radius == 0 &&
                                           !editor.Scene().SceneCamera.Motion.Enabled && !HasObjectMotion(editor.Scene()) &&
                                           Reconstruction_.Filter == RayTracing::ReconstructionFilter::None;
@@ -1231,22 +1291,45 @@ void RenderPanel::Draw(EditorCore& editor, int height)
         // Medium controls occur after reconstruction controls in this panel.
         // Keep a newly enabled medium from submitting a stale guide selection.
         if (Medium_.Enabled)
+        {
             Reconstruction_.GeometryGuidance = false;
-        if (fullVisibility && !editor.Settings().ShadowsEnabled)
-            editor.SetShadowsEnabled(true);
-        Arvo::RayTracing::AdaptiveOptions adaptive = Adaptive_;
-        if (fullVisibility)
-            adaptive.Enabled = false;
-        editor.SetPreviewIntegrator(algorithm, static_cast<std::uint32_t>(PreviewSamples_),
-                                    static_cast<std::uint32_t>(Bounces_), TransportFor(algorithm, Transport_),
-                                    markov ? RayTracing::SampleSequence::Independent
-                                           : static_cast<RayTracing::SampleSequence>(Sampling_),
-                                    adaptive, acceleration, bvhPolicy, geometry, Metropolis_, Photons_,
-                                    ProgressivePhotons_, Vcm_, PointGi_, Reconstruction_, SamplingSeed_, Medium_,
-                                    static_cast<RayTracing::RadiometryMode>(displayedRadiometry));
+        }
+        try
+        {
+            if (fullVisibility && !editor.Settings().ShadowsEnabled)
+            {
+                editor.SetShadowsEnabled(true);
+            }
+            Arvo::RayTracing::AdaptiveOptions adaptive = Adaptive_;
+            if (fullVisibility)
+            {
+                adaptive.Enabled = false;
+            }
+            editor.SetPreviewIntegrator(
+                algorithm, static_cast<std::uint32_t>(PreviewSamples_),
+                static_cast<std::uint32_t>(Bounces_), TransportFor(algorithm, Transport_),
+                markov ? RayTracing::SampleSequence::Independent
+                       : static_cast<RayTracing::SampleSequence>(Sampling_),
+                adaptive, acceleration, bvhPolicy, geometry, Metropolis_, Photons_,
+                ProgressivePhotons_, Vcm_, PointGi_, Reconstruction_, SamplingSeed_, Medium_,
+                static_cast<RayTracing::RadiometryMode>(displayedRadiometry));
+        }
+        catch (const std::exception& error)
+        {
+            Error_ = error.what();
+        }
     }
     if (imguiCheck("Shadows", fullVisibility || editor.Settings().ShadowsEnabled, !fullVisibility))
-        editor.SetShadowsEnabled(!editor.Settings().ShadowsEnabled);
+    {
+        try
+        {
+            editor.SetShadowsEnabled(!editor.Settings().ShadowsEnabled);
+        }
+        catch (const std::exception& error)
+        {
+            Error_ = error.what();
+        }
+    }
     imguiSeparatorLine();
     std::string materialError;
     std::vector<std::string> materialIssues;
@@ -1343,17 +1426,28 @@ void RenderPanel::Draw(EditorCore& editor, int height)
     const char* outputFormats[] = {"PNG", "OpenEXR (linear HDR + AOVs)"};
     imguiCombo("Output format", &OutputFormat_, outputFormats, 2, !running);
     imguiInputText("Access token (optional)", Token_, !running, true);
-    if (LocalWorkers_)
+    if (Servers_.empty())
+    {
+        imguiValue("Execution: In-process direct RHI");
+    }
+    else if (LocalWorkers_)
+    {
         DrawMessage(LocalWorkers_->Status());
+    }
     for (std::size_t i = 0; i < Servers_.size(); ++i)
     {
         const std::string label = "HTTP worker " + std::to_string(i + 1);
         imguiInputText(label.c_str(), Servers_[i], !running);
     }
     if (imguiButton("Add server", !running && Servers_.size() < 32))
+    {
+        StartLocalWorkers();
         Servers_.push_back("http://127.0.0.1:" + std::to_string(7831 + Servers_.size()));
-    if (imguiButton("Remove last server", !running && Servers_.size() > 1))
+    }
+    if (imguiButton("Remove last server", !running && !Servers_.empty()))
+    {
         Servers_.pop_back();
+    }
     imguiEndScrollArea();
 }
 }

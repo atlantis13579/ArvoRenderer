@@ -52,15 +52,32 @@ bool IntersectSphere(const Scene& scene, const Sphere &sphere, uint32_t primitiv
             const Float3 tangent{-geometricNormal.Z, 0, geometricNormal.X};
             normal = TextureNormal(scene, material, uv, normal, tangent, Cross(tangent, normal));
         }
-        if (Dot(normal, ray.Direction) > 0.0f)
+        const bool frontFace = delta < 0;
+        const Float3 outwardGeometric = frontFace ? geometricNormal : -geometricNormal;
+        if (Dot(normal, outwardGeometric) < 0.0f)
         {
             normal = -normal;
+        }
+        const Float3 viewDirection = Normalize(-ray.Direction);
+        const float viewCosine = Dot(normal, viewDirection);
+        if (viewCosine <= 0.0f)
+        {
+            const Float3 bent = normal - viewDirection * (viewCosine - 1.0e-4f);
+            if (LengthSquared(bent) > MinimumDirectionLengthSquared)
+            {
+                const Float3 candidate = Normalize(bent);
+                normal = Dot(candidate, outwardGeometric) > 0.0f ? candidate : outwardGeometric;
+            }
+            else
+            {
+                normal = outwardGeometric;
+            }
         }
         hit.Distance = distance;
         hit.PrimitiveIndex = primitiveIndex;
         hit.Normal = normal;
         hit.GeometricNormal = geometricNormal;
-        hit.FrontFace = delta < 0;
+        hit.FrontFace = frontFace;
         hit.Color = Float3(1.0f, 1.0f, 1.0f);
         hit.TexCoord = uv;
         hit.HasTexCoord = true;

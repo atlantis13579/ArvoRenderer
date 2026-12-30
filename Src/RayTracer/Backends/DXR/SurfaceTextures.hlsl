@@ -83,9 +83,15 @@ bool SurfaceCovered(uint materialIndex, float2 uv, float3 origin, float3 directi
     {
         return false;
     }
-    const float values[7] = {origin.x, origin.y, origin.z, direction.x, direction.y, direction.z, distance};
+    const float3 hitPoint = origin + direction * distance;
+    const float values[5] = {
+        floor(hitPoint.x * 65536.0f + 0.5f),
+        floor(hitPoint.y * 65536.0f + 0.5f),
+        floor(hitPoint.z * 65536.0f + 0.5f),
+        floor(uv.x * 1048576.0f + 0.5f),
+        floor(uv.y * 1048576.0f + 0.5f)};
     uint hash = 2166136261u;
-    for (uint component = 0; component < 7; ++component)
+    for (uint component = 0; component < 5; ++component)
     {
         const uint bits = values[component] == 0 ? 0u : asuint(values[component]);
         hash = (hash ^ bits) * 16777619u;

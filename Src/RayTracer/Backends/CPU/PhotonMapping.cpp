@@ -381,7 +381,7 @@ Float3 Direct(Float3 exteriorAbsorption, const Transport& transport, const Sampl
         Multiply(scattering.Value, (IsSurfaceEmitter(transport.Emitters.Sources[light.EmitterIndex]) ? emitted.Value : Emission(transport.Emitters.Environment.get(), transport.Emitters.Sources[light.EmitterIndex], -incoming))) *
         float(double(bsdf.Cosine(incoming)) * geometry / density);
     {
-        const float length = infinite ? MaximumRayDistance : std::sqrt(LengthSquared(emitted.Origin - point));
+        const float length = infinite ? 0.0f : std::sqrt(LengthSquared(emitted.Origin - point));
         const Float3 beam = subsurfaceBoundary && Dot(incoming, subsurfaceBoundary->GeometricNormal) < 0 ?
             InteriorBeam(transport.SceneData.Materials[subsurfaceBoundary->MaterialIndex], length) : InteriorTransmittance(exteriorAbsorption, length);
         value = Multiply(value, beam);
@@ -424,24 +424,27 @@ Float3 Gather(const Transport& transport, const PointKdTree& index, const std::v
         if (photon.Kind == PhotonClass::Indirect && !settings.Photons.Indirect)
             return;
         const Arvo::RayTracing::Cpu::SurfaceHit& hit = endpoint.Hit;
-        if (transport.SceneData.Materials[hit.MaterialIndex].SubsurfaceMeanFreePath > 0 &&
-            (hit.FrontFace ? Dot(photon.Incoming, hit.GeometricNormal) <= 0
-                           : Dot(photon.Incoming, hit.GeometricNormal) >= 0))
-            return;
         if (Dot(hit.GeometricNormal, photon.Normal) < MinimumNormalAlignment)
+        {
             return;
+        }
         const Float3 separation = photon.Position - endpoint.Position;
         const double normalDistance = std::abs(double(separation.X) * hit.GeometricNormal.X +
                                                double(separation.Y) * hit.GeometricNormal.Y +
                                                double(separation.Z) * hit.GeometricNormal.Z);
         if (normalDistance > MaximumNormalSeparation * radius)
+        {
             return;
+        }
         const double projected = std::abs(Dot(hit.GeometricNormal, photon.Incoming));
         if (!(projected > 0))
+        {
             return;
+        }
         const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering = bsdf.Evaluate(photon.Incoming, settings.Transport.ImportanceSampling);
+        const double adjointRatio = std::min(16.0, double(bsdf.Cosine(photon.Incoming)) / projected);
         const double weight =
-            normalization * (1 - distanceSquared / radiusSquared) * bsdf.Cosine(photon.Incoming) / projected;
+            normalization * (1 - distanceSquared / radiusSquared) * adjointRatio;
         red += double(photon.Flux.X) * scattering.Value.X * weight;
         green += double(photon.Flux.Y) * scattering.Value.Y * weight;
         blue += double(photon.Flux.Z) * scattering.Value.Z * weight;

@@ -5,10 +5,18 @@
 namespace Arvo::RayTracing::Detail { class PersistentExecutor; }
 namespace Arvo::RayTracing::Cpu
 {
+struct GeometryTriangleSpan
+{
+    const Triangle* Begin = nullptr;
+    const Triangle* End = nullptr;
+    uint32_t FirstTriangleIndex = 0;
+};
+
 struct PreparedSpectralScene
 {
     SpectralSceneData::Scene Inputs;
     std::vector<RgbSpectrum> Spectra;
+    std::vector<GeometryTriangleSpan> TriangleSpans;
     std::unordered_map<const Triangle*, uint32_t> TriangleIndices;
 };
 RenderStatus PrepareSpectralScene(const Scene&, const SpectralSceneData::Cancellation&,

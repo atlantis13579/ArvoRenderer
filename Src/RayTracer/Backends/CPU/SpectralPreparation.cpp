@@ -74,14 +74,26 @@ RenderStatus PrepareSpectralScene(const Scene& source, const SpectralSceneData::
 
             void operator()(const SceneGeometry& geometry) const
             {
-                for (const Arvo::RayTracing::Triangle& triangle : geometry.Triangles)
-                    candidate.TriangleIndices.emplace(&triangle, first++);
+                if (geometry.Triangles.empty())
+                {
+                    return;
+                }
+                const Triangle* begin = geometry.Triangles.data();
+                const Triangle* end = begin + geometry.Triangles.size();
+                candidate.TriangleSpans.push_back({begin, end, first});
+                first += static_cast<uint32_t>(geometry.Triangles.size());
             }
         };
         const IndexGeometryCallable indexGeometry{candidate, first};
+        candidate.TriangleSpans.reserve(1 + source.Geometries.size());
         indexGeometry(source);
         for (const std::shared_ptr<const Arvo::RayTracing::SceneGeometry>& geometry : source.Geometries)
-            indexGeometry(*geometry);
+        {
+            if (geometry)
+            {
+                indexGeometry(*geometry);
+            }
+        }
         if (stopped())
         {
             error = "CPU spectral cache publication cancelled.";

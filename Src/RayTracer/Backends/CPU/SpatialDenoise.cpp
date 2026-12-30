@@ -22,10 +22,18 @@ std::uint8_t EncodeDisplay(float value, float scale, bool gamma)
 constexpr int Radius = 2;
 constexpr std::array<double, 5> B3Weights{1, 4, 6, 4, 1};
 constexpr double RedLuminance = 0.2126, GreenLuminance = 0.7152, BlueLuminance = 0.0722;
+constexpr double DemodulateFloor = 0.01;
 using Color = std::array<double, 3>;
 Color Wide(Float3 color)
 {
     return {color.X, color.Y, color.Z};
+}
+Color EffectiveAlbedo(Float3 albedo)
+{
+    return {
+        std::max(double(albedo.X), DemodulateFloor),
+        std::max(double(albedo.Y), DemodulateFloor),
+        std::max(double(albedo.Z), DemodulateFloor)};
 }
 double Luminance(Color color)
 {
@@ -34,7 +42,9 @@ double Luminance(Color color)
 double Dispersion(const FilmPixel& pixel, bool enabled)
 {
     if (!enabled || pixel.SampleCount < 2)
+    {
         return 0;
+    }
     return std::sqrt(double(pixel.LuminanceM2) / double(pixel.SampleCount) / (pixel.SampleCount - 1));
 }
 double Affinity(Color center, Color neighbor, double centerNoise, double neighborNoise,
@@ -59,15 +69,26 @@ double Affinity(Color center, Color neighbor, double centerNoise, double neighbo
     return std::exp(-distanceSquared / (2 * width * width));
 }
 double GeometryAffinity(const GeometryGuide &center, const GeometryGuide &neighbor,
+                        bool samePixel, double centerNoise, double neighborNoise,
                         const ReconstructionOptions &options)
 {
     const bool surface = (center.Flags & GeometryGuide::Surface) != 0;
     if (surface != ((neighbor.Flags & GeometryGuide::Surface) != 0))
+    {
         return 0;
+    }
     if (!surface)
+    {
+        if (!samePixel && centerNoise == 0.0 && neighborNoise == 0.0)
+        {
+            return 0;
+        }
         return 1;
+    }
     if (center.MaterialIndex != neighbor.MaterialIndex)
+    {
         return 0;
+    }
     const Arvo::RayTracing::Cpu::Color a = Wide(center.GeometricNormal), b = Wide(neighbor.GeometricNormal);
     const Arvo::RayTracing::Cpu::Color p = Wide(center.Position), q = Wide(neighbor.Position);
     double normalDistance = 0, planeA = 0, planeB = 0;
@@ -94,7 +115,11 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
 {
     if (!ValidateReconstructionInput(film, options, error) ||
         !ValidateReconstructionGuides(film, options, guides, error))
+    {
         return false;
+    }
+    const bool hasAlbedo = options.GeometryGuidance && guides && !guides->DiffuseAlbedo.empty();
+    const uint32_t passes = options.Filter == ReconstructionFilter::None ? 0 : options.Passes;
     ReconstructedImage output{film.Width, film.Height, {}, {}};
     output.Pixels.reserve(film.Pixels.size());
     std::vector<double> noise;
@@ -106,12 +131,22 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
             error = "CPU reconstruction cancelled";
             return false;
         }
-        output.Pixels.push_back(film.Pixels[index].MeanRadiance);
-        noise.push_back(Dispersion(film.Pixels[index], useMoments));
+        Float3 initialColor = film.Pixels[index].MeanRadiance;
+        double initialNoise = Dispersion(film.Pixels[index], useMoments);
+        if (passes > 0 && hasAlbedo && guides->DiffuseAlbedo[index].X >= 0.0f)
+        {
+            const Color albedo = EffectiveAlbedo(guides->DiffuseAlbedo[index]);
+            initialColor = {
+                float(double(initialColor.X) / albedo[0]),
+                float(double(initialColor.Y) / albedo[1]),
+                float(double(initialColor.Z) / albedo[2])};
+            initialNoise /= Luminance(albedo);
+        }
+        output.Pixels.push_back(initialColor);
+        noise.push_back(initialNoise);
     }
-    const bool hasAlbedo = options.GeometryGuidance && guides && !guides->DiffuseAlbedo.empty();
     std::vector<Float3> next(output.Pixels.size());
-    const uint32_t passes = options.Filter == ReconstructionFilter::None ? 0 : options.Passes;
+    std::vector<double> nextNoise(output.Pixels.size(), 0.0);
     for (uint32_t pass = 0; pass < passes; ++pass)
     {
         const int64_t step = int64_t(1) << pass;
@@ -126,38 +161,46 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
             {
                 const size_t index = size_t(y) * film.Width + x;
                 const Color center = Wide(output.Pixels[index]);
+                const double centerNoise = noise[index];
                 const bool diffuse = hasAlbedo && guides->DiffuseAlbedo[index].X >= 0;
-                Color mean{}, albedoSum{};
+                Color mean{};
                 double totalWeight = 0;
+                double varianceNumerator = 0;
                 for (int dy = -Radius; dy <= Radius; ++dy)
                 {
                     const int64_t sampleY = int64_t(y) + dy * step;
                     if (sampleY < 0 || sampleY >= film.Height)
+                    {
                         continue;
+                    }
                     for (int dx = -Radius; dx <= Radius; ++dx)
                     {
                         const int64_t sampleX = int64_t(x) + dx * step;
                         if (sampleX < 0 || sampleX >= film.Width)
+                        {
                             continue;
+                        }
                         const size_t neighborIndex = size_t(sampleY) * film.Width + size_t(sampleX);
                         if (hasAlbedo && diffuse != (guides->DiffuseAlbedo[neighborIndex].X >= 0))
+                        {
                             continue;
+                        }
                         const Color neighbor = Wide(output.Pixels[neighborIndex]);
+                        const double neighborNoise = noise[neighborIndex];
                         const double weight =
                             B3Weights[size_t(dx + Radius)] * B3Weights[size_t(dy + Radius)] *
-                            Affinity(center, neighbor, noise[index], noise[neighborIndex], options) *
+                            Affinity(center, neighbor, centerNoise, neighborNoise, options) *
                             (options.GeometryGuidance
                                  ? GeometryAffinity(guides->Pixels[index], guides->Pixels[neighborIndex],
+                                                    index == neighborIndex, centerNoise, neighborNoise,
                                                     options)
                                  : 1);
                         if (!(weight > 0))
-                            continue;
-                        if (diffuse)
                         {
-                            const Arvo::RayTracing::Cpu::Color albedo = Wide(guides->DiffuseAlbedo[neighborIndex]);
-                            for (size_t c = 0; c < mean.size(); ++c)
-                                albedoSum[c] += weight * albedo[c];
+                            continue;
                         }
+                        const double weightedNoise = weight * neighborNoise;
+                        varianceNumerator += weightedNoise * weightedNoise;
                         const double previousWeight = totalWeight;
                         totalWeight += weight;
                         // Update about the heavier endpoint. Subtracting almost
@@ -165,24 +208,11 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
                         const bool incomingDominates = weight > previousWeight;
                         const double fraction = (incomingDominates ? previousWeight : weight) / totalWeight;
                         for (uint32_t channel = 0; channel < mean.size(); ++channel)
+                        {
                             mean[channel] = incomingDominates
                                 ? neighbor[channel] + (mean[channel] - neighbor[channel]) * fraction
                                 : mean[channel] + (neighbor[channel] - mean[channel]) * fraction;
-                    }
-                }
-                // For L = albedo * irradiance, normalize the radiance and albedo
-                // with identical weights. The floor regularizes near-black channels.
-                if (diffuse && totalWeight > 0)
-                {
-                    constexpr double AlbedoFloor = 0.001;
-                    const Arvo::RayTracing::Cpu::Color centerAlbedo = Wide(guides->DiffuseAlbedo[index]);
-                    for (size_t c = 0; c < mean.size(); ++c)
-                    {
-                        const double ratio = (centerAlbedo[c] + AlbedoFloor) /
-                                             (albedoSum[c] / totalWeight + AlbedoFloor);
-                        const double adjusted = mean[c] * ratio;
-                        if (std::abs(adjusted) <= std::numeric_limits<float>::max())
-                            mean[c] = adjusted;
+                        }
                     }
                 }
                 if (!(totalWeight > 0) || !std::isfinite(mean[0]) || !std::isfinite(mean[1]) ||
@@ -191,10 +221,39 @@ bool SpatialDenoise(const LinearFilm &film, const ReconstructionOptions &options
                     error = "CPU spatial denoising produced invalid radiance";
                     return false;
                 }
+                nextNoise[index] = std::sqrt(varianceNumerator) / totalWeight;
                 next[index] = {float(mean[0]), float(mean[1]), float(mean[2])};
             }
         }
         output.Pixels.swap(next);
+        noise.swap(nextNoise);
+    }
+    if (passes > 0 && hasAlbedo)
+    {
+        for (size_t index = 0; index < output.Pixels.size(); ++index)
+        {
+            if (guides->DiffuseAlbedo[index].X < 0.0f)
+            {
+                continue;
+            }
+            const Color albedo = EffectiveAlbedo(guides->DiffuseAlbedo[index]);
+            Float3& pixel = output.Pixels[index];
+            const double rx = double(pixel.X) * albedo[0];
+            const double ry = double(pixel.Y) * albedo[1];
+            const double rz = double(pixel.Z) * albedo[2];
+            if (std::abs(rx) <= std::numeric_limits<float>::max())
+            {
+                pixel.X = float(rx);
+            }
+            if (std::abs(ry) <= std::numeric_limits<float>::max())
+            {
+                pixel.Y = float(ry);
+            }
+            if (std::abs(rz) <= std::numeric_limits<float>::max())
+            {
+                pixel.Z = float(rz);
+            }
+        }
     }
     output.Display = Image(film.Width, film.Height);
     std::vector<uint8_t>& rgba = output.Display.GetPixelsRGBA8();

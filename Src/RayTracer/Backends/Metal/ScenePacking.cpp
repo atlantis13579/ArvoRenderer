@@ -311,10 +311,19 @@ class ScenePacker
             output.Spheres.push_back(sphere);
 
             const Vec3 center = ToVec3(source.Center);
-            const Vec3 radius{source.Radius, source.Radius, source.Radius};
             BuildPrimitive primitive;
-            primitive.BoundingBox.Expand(Subtract(center, radius));
-            primitive.BoundingBox.Expand(Add(center, radius));
+            const Vec3 sphereLow{
+                std::nextafter(center.X - source.Radius, std::numeric_limits<float>::lowest()),
+                std::nextafter(center.Y - source.Radius, std::numeric_limits<float>::lowest()),
+                std::nextafter(center.Z - source.Radius, std::numeric_limits<float>::lowest())
+            };
+            const Vec3 sphereHigh{
+                std::nextafter(center.X + source.Radius, std::numeric_limits<float>::max()),
+                std::nextafter(center.Y + source.Radius, std::numeric_limits<float>::max()),
+                std::nextafter(center.Z + source.Radius, std::numeric_limits<float>::max())
+            };
+            primitive.BoundingBox.Expand(sphereLow);
+            primitive.BoundingBox.Expand(sphereHigh);
             primitive.Centroid = center;
             primitive.Reference.TypeAndIndex = SphereBit | index;
             Primitives_.push_back(primitive);

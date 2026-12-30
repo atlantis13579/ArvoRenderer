@@ -16,14 +16,25 @@ namespace Arvo::Maths
 
 		constexpr Quaternion() = default;
 		constexpr Quaternion(float xValue, float yValue, float zValue, float wValue)
-			: x(xValue), y(yValue), z(zValue), w(wValue) {}
+			: x(xValue)
+			, y(yValue)
+			, z(zValue)
+			, w(wValue)
+		{
+		}
 
 		constexpr float Dot(const Quaternion& rhs) const
 		{
 			return x * rhs.x + y * rhs.y + z * rhs.z + w * rhs.w;
 		}
-		constexpr float LengthSquared() const { return Dot(*this); }
-		float Length() const { return std::sqrt(LengthSquared()); }
+		constexpr float LengthSquared() const
+		{
+			return Dot(*this);
+		}
+		float Length() const
+		{
+			return std::sqrt(LengthSquared());
+		}
 		Quaternion Normalized(float epsilon = 1.0e-8f) const
 		{
 			const float length = Length();
@@ -35,7 +46,10 @@ namespace Arvo::Maths
 			*this = length > epsilon ? *this / length : Identity();
 			return length;
 		}
-		constexpr Quaternion Conjugated() const { return { -x, -y, -z, w }; }
+		constexpr Quaternion Conjugated() const
+		{
+			return { -x, -y, -z, w };
+		}
 		Quaternion Inversed(float epsilon = 1.0e-8f) const
 		{
 			const float lengthSquared = LengthSquared();
@@ -43,9 +57,14 @@ namespace Arvo::Maths
 		}
 		Vector3 Rotate(const Vector3& vector) const
 		{
-			const Vector3 imaginary(x, y, z);
+			Quaternion unit = *this;
+			if (std::fabs(unit.LengthSquared() - 1.0f) > 1.0e-6f)
+			{
+				unit = unit.Normalized();
+			}
+			const Vector3 imaginary(unit.x, unit.y, unit.z);
 			const Vector3 twiceCross = 2.0f * imaginary.Cross(vector);
-			return vector + w * twiceCross + imaginary.Cross(twiceCross);
+			return vector + unit.w * twiceCross + imaginary.Cross(twiceCross);
 		}
 		bool NearlyEquals(const Quaternion& rhs, float epsilon = 1.0e-5f) const
 		{
@@ -56,7 +75,10 @@ namespace Arvo::Maths
 			return std::min(direct, negated) <= epsilon * 4.0f;
 		}
 
-		constexpr Quaternion operator-() const { return { -x, -y, -z, -w }; }
+		constexpr Quaternion operator-() const
+		{
+			return { -x, -y, -z, -w };
+		}
 		constexpr Quaternion operator+(const Quaternion& rhs) const
 		{
 			return { x + rhs.x, y + rhs.y, z + rhs.z, w + rhs.w };
@@ -65,8 +87,14 @@ namespace Arvo::Maths
 		{
 			return { x - rhs.x, y - rhs.y, z - rhs.z, w - rhs.w };
 		}
-		constexpr Quaternion operator*(float scalar) const { return { x * scalar, y * scalar, z * scalar, w * scalar }; }
-		constexpr Quaternion operator/(float scalar) const { return { x / scalar, y / scalar, z / scalar, w / scalar }; }
+		constexpr Quaternion operator*(float scalar) const
+		{
+			return { x * scalar, y * scalar, z * scalar, w * scalar };
+		}
+		constexpr Quaternion operator/(float scalar) const
+		{
+			return { x / scalar, y / scalar, z / scalar, w / scalar };
+		}
 		constexpr Quaternion operator*(const Quaternion& rhs) const
 		{
 			return {
@@ -76,10 +104,24 @@ namespace Arvo::Maths
 				w * rhs.w - x * rhs.x - y * rhs.y - z * rhs.z
 			};
 		}
-		Quaternion& operator*=(const Quaternion& rhs) { *this = *this * rhs; return *this; }
-		Quaternion& operator*=(float scalar) { x *= scalar; y *= scalar; z *= scalar; w *= scalar; return *this; }
+		Quaternion& operator*=(const Quaternion& rhs)
+		{
+			*this = *this * rhs;
+			return *this;
+		}
+		Quaternion& operator*=(float scalar)
+		{
+			x *= scalar;
+			y *= scalar;
+			z *= scalar;
+			w *= scalar;
+			return *this;
+		}
 
-		static constexpr Quaternion Identity() { return {}; }
+		static constexpr Quaternion Identity()
+		{
+			return {};
+		}
 		static Quaternion FromAxisAngle(const Vector3& axis, float radians)
 		{
 			const Vector3 unitAxis = axis.Normalized();
@@ -100,8 +142,9 @@ namespace Arvo::Maths
 		}
 		static Quaternion Slerp(const Quaternion& from, const Quaternion& to, float alpha)
 		{
-			Quaternion end = to;
-			float cosine = from.Dot(end);
+			const Quaternion start = from.Normalized();
+			Quaternion end = to.Normalized();
+			float cosine = start.Dot(end);
 			if (cosine < 0.0f)
 			{
 				end = -end;
@@ -110,20 +153,26 @@ namespace Arvo::Maths
 			cosine = std::clamp(cosine, -1.0f, 1.0f);
 			if (cosine > 0.9995f)
 			{
-				return (from + (end - from) * alpha).Normalized();
+				return (start + (end - start) * alpha).Normalized();
 			}
 			const float angle = std::acos(cosine);
 			const float sine = std::sin(angle);
 			const float fromWeight = std::sin((1.0f - alpha) * angle) / sine;
 			const float toWeight = std::sin(alpha * angle) / sine;
-			return (from * fromWeight + end * toWeight).Normalized();
+			return (start * fromWeight + end * toWeight).Normalized();
 		}
 	};
 
-	constexpr Quaternion operator*(float scalar, const Quaternion& quaternion) { return quaternion * scalar; }
+	constexpr Quaternion operator*(float scalar, const Quaternion& quaternion)
+	{
+		return quaternion * scalar;
+	}
 	constexpr bool operator==(const Quaternion& a, const Quaternion& b)
 	{
 		return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
 	}
-	constexpr bool operator!=(const Quaternion& a, const Quaternion& b) { return !(a == b); }
+	constexpr bool operator!=(const Quaternion& a, const Quaternion& b)
+	{
+		return !(a == b);
+	}
 }

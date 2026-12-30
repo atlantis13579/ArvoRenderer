@@ -1,5 +1,6 @@
 #include "Renderer/SubsurfaceValidation.h"
 #include "ComputeShaderRayTracingRHI.h"
+#include "Core/ShaderCompression.h"
 #include "Renderer/Reconstruction.h"
 #include "Renderer/AdaptiveReconstruction.h"
 #include "Renderer/PathFrameData.h"
@@ -66,7 +67,8 @@ namespace RayTracing
         constexpr uint32_t InstanceErrorDescriptor = FrameDescriptorBegin + 5;
         constexpr uint32_t DescriptorCount = InstanceErrorDescriptor + 1;
         constexpr std::uint32_t ThreadsPerGroup = 256;
-        constexpr std::uint32_t PixelChunkSize = 16384;
+        constexpr std::uint32_t PixelChunkSize = 262144;
+        constexpr std::uint32_t PrimarySamplesPerLaunch = 1048576;
         constexpr std::uint64_t MaximumRawNodeBufferBytes =
             static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1;
         constexpr std::uint32_t DirectionalLightType = 0;
@@ -74,7 +76,8 @@ namespace RayTracing
         constexpr std::uint32_t RectAreaLightType = 2;
         constexpr std::size_t ReadbackChunkSize = 32u * 1024u * 1024u;
         constexpr float Pi = 3.14159265358979323846f;
-        constexpr DWORD GpuWaitTimeoutMilliseconds = 5000;
+        constexpr DWORD GpuWaitTimeoutMilliseconds = 120000;
+        constexpr DWORD GpuWaitPollMilliseconds = 250;
 
         struct Vec3
         {
@@ -869,12 +872,19 @@ namespace RayTracing
                     sphere.CenterRadius = ToVec4(source.Center, source.Radius);
                     sphere.MaterialIndex = source.MaterialIndex;
                     output.Spheres.push_back(sphere);
-                    const Vec3 center = ToVec3(source.Center);
-                    const Vec3 radius = {source.Radius, source.Radius, source.Radius};
+                    const float finiteLimit = std::numeric_limits<float>::max();
+                    const Vec3 minimumBound = {
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.X) - static_cast<double>(source.Radius)), -finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Y) - static_cast<double>(source.Radius)), -finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Z) - static_cast<double>(source.Radius)), -finiteLimit)};
+                    const Vec3 maximumBound = {
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.X) + static_cast<double>(source.Radius)), finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Y) + static_cast<double>(source.Radius)), finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Z) + static_cast<double>(source.Radius)), finiteLimit)};
                     BuildPrimitive primitive;
-                    primitive.BoundingBox.Expand(Subtract(center, radius));
-                    primitive.BoundingBox.Expand(Add(center, radius));
-                    primitive.Centroid = center;
+                    primitive.BoundingBox.Expand(minimumBound);
+                    primitive.BoundingBox.Expand(maximumBound);
+                    primitive.Centroid = ToVec3(source.Center);
                     primitive.Reference.TypeAndIndex = SphereBit | index;
                     Primitives.push_back(primitive);
                 }
@@ -1080,13 +1090,15 @@ namespace RayTracing
         {
             ComPtr<ID3D12Resource> Resource;
             std::uint64_t Size = 0;
-            D3D12_RESOURCE_STATES State = D3D12_RESOURCE_STATE_COMMON;
+            mutable D3D12_RESOURCE_STATES State = D3D12_RESOURCE_STATE_COMMON;
+            mutable std::uint64_t StateEpoch = 0;
 
             void Reset()
             {
                 Resource.Reset();
                 Size = 0;
                 State = D3D12_RESOURCE_STATE_COMMON;
+                StateEpoch = 0;
             }
         };
 
@@ -1402,10 +1414,23 @@ namespace RayTracing
             std::string& error, ID3D12RootSignature* signature = nullptr) const
         {
             if (pipeline)
+            {
                 return true;
+            }
+            std::vector<unsigned char> decoded;
+            try
+            {
+                decoded = Arvo::Core::DecodeEmbeddedBlob(
+                    static_cast<const unsigned char*>(bytecode), bytecodeSize);
+            }
+            catch (const std::exception& exception)
+            {
+                error = std::string(operation) + " decompression failed: " + exception.what();
+                return false;
+            }
             D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
             description.pRootSignature = signature ? signature : RootSignature.Get();
-            description.CS = {bytecode, bytecodeSize};
+            description.CS = {decoded.data(), decoded.size()};
             const bool ready = Check(Device->CreateComputePipelineState(
                     &description, IID_PPV_ARGS(&pipeline)), operation, error);
             return ready;
@@ -1485,15 +1510,15 @@ namespace RayTracing
             return true;
         }
 
-        void RetireFailedDevice() const
+        void RetireFailedDevice(const std::string& reason) const
         {
-            // Submission and event-registration failures do not prove completion.
-            // Request logical-device removal before temporary buffers unwind;
-            // removal signals its fences without restarting the display adapter.
-            // https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12device5-removedevice
+            Available = false;
+            AvailabilityError = reason;
             ComPtr<ID3D12Device5> failedDevice;
             if (SUCCEEDED(Device.As(&failedDevice)))
+            {
                 failedDevice->RemoveDevice();
+            }
         }
 
         bool SignalAndWait(std::string& error) const
@@ -1501,7 +1526,7 @@ namespace RayTracing
             const std::uint64_t value = ++FenceValue;
             if (!Check(Queue->Signal(Fence.Get(), value), "ID3D12CommandQueue::Signal", error))
             {
-                RetireFailedDevice();
+                RetireFailedDevice(error);
                 return false;
             }
             if (Fence->GetCompletedValue() < value)
@@ -1509,27 +1534,48 @@ namespace RayTracing
                 if (!Check(Fence->SetEventOnCompletion(value, FenceEvent.Handle),
                         "ID3D12Fence::SetEventOnCompletion", error))
                 {
-                    RetireFailedDevice();
+                    RetireFailedDevice(error);
                     return false;
                 }
-                const DWORD waitResult =
-                    WaitForSingleObject(FenceEvent.Handle, GpuWaitTimeoutMilliseconds);
-                if (waitResult != WAIT_OBJECT_0)
+                DWORD elapsedMilliseconds = 0;
+                for (;;)
                 {
+                    const DWORD slice = std::min(
+                        GpuWaitPollMilliseconds, GpuWaitTimeoutMilliseconds - elapsedMilliseconds);
+                    const DWORD waitResult = WaitForSingleObject(FenceEvent.Handle, slice);
+                    if (waitResult == WAIT_OBJECT_0)
+                    {
+                        break;
+                    }
                     const HRESULT removedReason = Device->GetDeviceRemovedReason();
-                    error = FAILED(removedReason)
-                        ? HResultError("The D3D12 compute device was removed", removedReason)
-                        : waitResult == WAIT_TIMEOUT
-                        ? "Waiting for the D3D12 compute fence timed out."
-                        : "Waiting for the D3D12 compute fence failed.";
-                    RetireFailedDevice();
-                    return false;
+                    if (FAILED(removedReason))
+                    {
+                        error = HResultError("The D3D12 compute device was removed", removedReason);
+                        Available = false;
+                        AvailabilityError = error;
+                        return false;
+                    }
+                    if (waitResult != WAIT_TIMEOUT)
+                    {
+                        error = "Waiting for the D3D12 compute fence failed.";
+                        RetireFailedDevice(error);
+                        return false;
+                    }
+                    elapsedMilliseconds += slice;
+                    if (elapsedMilliseconds >= GpuWaitTimeoutMilliseconds)
+                    {
+                        error = "Waiting for the D3D12 compute fence timed out.";
+                        RetireFailedDevice(error);
+                        return false;
+                    }
                 }
             }
             const HRESULT removedReason = Device->GetDeviceRemovedReason();
             if (FAILED(removedReason))
             {
                 error = HResultError("The D3D12 compute device was removed", removedReason);
+                Available = false;
+                AvailabilityError = error;
                 return false;
             }
             return true;
@@ -1543,6 +1589,7 @@ namespace RayTracing
             }
             ID3D12CommandList* lists[] = {CommandList.Get()};
             Queue->ExecuteCommandLists(1, lists);
+            ++CommandEpoch;
             return SignalAndWait(error);
         }
 
@@ -1587,22 +1634,38 @@ namespace RayTracing
 
         void Transition(GpuBuffer& buffer, D3D12_RESOURCE_STATES state) const
         {
-            if (!buffer.Resource || buffer.State == state)
+            if (!buffer.Resource)
+            {
                 return;
+            }
+            const D3D12_RESOURCE_STATES before =
+                buffer.StateEpoch == CommandEpoch ? buffer.State : D3D12_RESOURCE_STATE_COMMON;
+            buffer.State = state;
+            buffer.StateEpoch = CommandEpoch;
+            if (before == state)
+            {
+                return;
+            }
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             barrier.Transition.pResource = buffer.Resource.Get();
-            barrier.Transition.StateBefore = buffer.State;
+            barrier.Transition.StateBefore = before;
             barrier.Transition.StateAfter = state;
             barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             CommandList->ResourceBarrier(1, &barrier);
-            buffer.State = state;
         }
 
         void UavBarrier(const GpuBuffer& buffer) const
         {
             if (!buffer.Resource)
+            {
                 return;
+            }
+            if (buffer.StateEpoch != CommandEpoch)
+            {
+                buffer.State = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                buffer.StateEpoch = CommandEpoch;
+            }
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             barrier.UAV.pResource = buffer.Resource.Get();
@@ -1619,7 +1682,9 @@ namespace RayTracing
         {
             buffer.Reset();
             if (size == 0)
+            {
                 return true;
+            }
             D3D12_HEAP_PROPERTIES heapProperties{};
             heapProperties.Type = heapType;
             heapProperties.CreationNodeMask = 1;
@@ -1634,15 +1699,26 @@ namespace RayTracing
             description.SampleDesc.Count = 1;
             description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             description.Flags = flags;
+            const D3D12_RESOURCE_STATES creationState =
+                heapType == D3D12_HEAP_TYPE_DEFAULT ? D3D12_RESOURCE_STATE_COMMON : initialState;
             if (!Check(Device->CreateCommittedResource(
                     &heapProperties, D3D12_HEAP_FLAG_NONE, &description,
-                    initialState, nullptr, IID_PPV_ARGS(&buffer.Resource)),
+                    creationState, nullptr, IID_PPV_ARGS(&buffer.Resource)),
                 "ID3D12Device::CreateCommittedResource", error))
             {
                 return false;
             }
             buffer.Size = size;
-            buffer.State = initialState;
+            if (heapType == D3D12_HEAP_TYPE_DEFAULT && initialState == D3D12_RESOURCE_STATE_COPY_DEST)
+            {
+                buffer.State = D3D12_RESOURCE_STATE_COPY_DEST;
+                buffer.StateEpoch = CommandEpoch;
+            }
+            else
+            {
+                buffer.State = creationState;
+                buffer.StateEpoch = heapType == D3D12_HEAP_TYPE_DEFAULT ? 0 : CommandEpoch;
+            }
             return true;
         }
 
@@ -2407,15 +2483,17 @@ namespace RayTracing
             std::vector<std::uint32_t>& targets, std::string& error) const
         {
             if (!BeginCommands(error))
+            {
                 return false;
+            }
             const size_t byteCount = static_cast<size_t>(pixelCount) * sizeof(std::uint32_t);
-            UavBarrier(SampleTargets);
             Transition(SampleTargets, D3D12_RESOURCE_STATE_COPY_SOURCE);
             CommandList->CopyBufferRegion(
                 TargetsReadback.Resource.Get(), 0, SampleTargets.Resource.Get(), 0, byteCount);
-            Transition(SampleTargets, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (!ExecuteCommands(error))
+            {
                 return false;
+            }
             void* mapped = nullptr;
             const D3D12_RANGE readRange{0, byteCount};
             if (!Check(TargetsReadback.Resource->Map(0, &readRange, &mapped),
@@ -2990,9 +3068,16 @@ namespace RayTracing
                 const bool pilot = variancePilot && phase == 0;
                 constants.AdaptivePhase = pilot ? PilotPhase : uint32_t(settings.SampleStream);
                 const std::uint32_t sampleLimit = pilot ? settings.Adaptive.PilotSamples : productionLimit;
-                for (std::uint32_t sample = 0; sample < sampleLimit; ++sample)
+                const bool whitted = settings.Integrator == Algorithm::RayTracing;
+                const std::uint32_t chunkBudget = whitted ? 65536u : PixelChunkSize;
+                const std::uint32_t activeChunk = std::min(chunkBudget, std::max(1u, pixelCount));
+                const std::uint32_t maxSamplesPerBatch = whitted
+                    ? 1u
+                    : std::clamp(PrimarySamplesPerLaunch / activeChunk, 1u, 16u);
+                for (std::uint32_t sample = 0; sample < sampleLimit;)
                 {
-                    for (std::uint32_t begin = 0; begin < pixelCount; begin += PixelChunkSize)
+                    const std::uint32_t sampleStep = std::min(maxSamplesPerBatch, sampleLimit - sample);
+                    for (std::uint32_t begin = 0; begin < pixelCount; begin += chunkBudget)
                     {
                         if (cancellation())
                         {
@@ -3006,21 +3091,26 @@ namespace RayTracing
                             return result;
                         }
                         constants.PixelBegin = begin;
-                        constants.PixelCount = std::min(PixelChunkSize, pixelCount - begin);
+                        constants.PixelCount = std::min(chunkBudget, pixelCount - begin);
                         constants.SampleBegin = sample;
-                        constants.SampleCount = 1;
+                        constants.SampleCount = sampleStep;
                         constants.GroupCount =
                             (constants.PixelCount + ThreadsPerGroup - 1) / ThreadsPerGroup;
                         GroupStatistics statistics;
                         if (!DispatchTrace(constants, statistics, result.Error))
+                        {
                             return result;
+                        }
                         result.Statistics.PrimaryRays += statistics.PrimaryRays.Value();
                         if (pilot)
+                        {
                             result.Statistics.PilotRays += statistics.PrimaryRays.Value();
+                        }
                         result.Statistics.ShadowRays += statistics.ShadowRays.Value();
                         result.Statistics.ReflectionRays += statistics.ReflectionRays.Value();
                         result.Statistics.PrimitiveTests += statistics.PrimitiveTests.Value();
                     }
+                    sample += sampleStep;
                 }
                 if (pilot)
                 {
@@ -3116,6 +3206,7 @@ namespace RayTracing
         std::string AdapterName;
 
         mutable std::uint64_t FenceValue = 0;
+        mutable std::uint64_t CommandEpoch = 1;
         mutable GpuBuffer Instances;
         mutable GpuBuffer InstanceNodes;
         mutable GpuBuffer InstanceError;
@@ -3161,8 +3252,8 @@ namespace RayTracing
         mutable CameraInteriorCache Interior;
         mutable AccelerationOptions CachedAcceleration = AccelerationType::Bvh;
 #endif
-        bool Available = false;
-        std::string AvailabilityError;
+        mutable bool Available = false;
+        mutable std::string AvailabilityError;
         mutable Detail::PersistentRenderQueue ComputeQueue;
     };
 

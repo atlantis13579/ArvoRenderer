@@ -1183,7 +1183,7 @@ fragment void {{SHADOW_ENTRY}}(
 		capabilities.NativeAPI = true;
 		capabilities.Wireframe = true;
 		capabilities.ShadowMaps = true;
-		capabilities.Outline = true;
+		capabilities.Outline = false;
 		capabilities.AsyncCommandRecording = false;
 		capabilities.MaximumTextureSize = 16384;
 		return capabilities;
@@ -1675,8 +1675,7 @@ fragment void {{SHADOW_ENTRY}}(
 			static_cast<std::uint32_t>(m_Impl->PendingFrame.Passes.size());
 		m_Impl->PendingFrame.Width = static_cast<std::uint32_t>(m_Impl->CreateInfo.Width);
 		m_Impl->PendingFrame.Height = static_cast<std::uint32_t>(m_Impl->CreateInfo.Height);
-		const bool captureDepth = IsDepthCaptureRequired() ||
-			m_Impl->PendingFrame.Statistics.OutlineDrawCallCount > 0;
+		const bool captureDepth = IsDepthCaptureRequired();
 
 		ObjCObject colorReadback = nullptr;
 		ObjCObject depthReadback = nullptr;

@@ -18,13 +18,21 @@ struct MaterialOverride
     std::uint32_t Index = 0;
     RayTracing::MaterialScattering Scattering;
 };
+
 struct InstanceMotionOverride
 {
     std::uint32_t Index = 0;
     RayTracing::MotionData::RigidMotion Motion;
 };
 
-enum class RenderOutput { Png, LinearFilm, GuidedFilm, Exr };
+enum class RenderOutput
+{
+    Png,
+    LinearFilm,
+    GuidedFilm,
+    Exr
+};
+
 const char* RenderOutputKey(RenderOutput output);
 bool ParseRenderOutput(const std::string& key, RenderOutput& output);
 
@@ -47,7 +55,8 @@ struct FrameData
 
 struct RenderConfig
 {
-    std::vector<std::string> Servers{"http://127.0.0.1:7831", "http://127.0.0.1:7832"};
+    std::vector<std::string> Servers;
+    std::shared_ptr<const RayTracing::Scene> LocalScene;
     std::string Token;
     std::string Scene = "cornell";
     std::string ModelPath;
@@ -90,17 +99,26 @@ struct RenderConfig
 };
 
 void ValidateRenderConfig(const RenderConfig& config);
-void PrepareRemoteMicropolygons(RenderConfig&, const RayTracing::CancellationToken&,
+void PrepareRemoteMicropolygons(RenderConfig& config, const RayTracing::CancellationToken& cancellation,
                                 const std::string& jobId = {});
 bool HasInstanceMotion(const RenderConfig& config);
 
-enum class JobState { Idle, Running, Completed, Cancelled, Failed };
+enum class JobState
+{
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Failed
+};
 
 struct ServerProgress
 {
     std::string Url;
     std::string Backend;
-    std::string GpuCompute, HardwareRt, Traversal;
+    std::string GpuCompute;
+    std::string HardwareRt;
+    std::string Traversal;
     std::string Status = "Waiting";
     // From an accepted raw film tile, independent of status-monitor display text.
     std::optional<RayTracing::BackendType> NativeBackend;

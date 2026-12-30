@@ -1,4 +1,5 @@
 #include "Lightmap/Compute.h"
+#include "Core/ShaderCompression.h"
 #include <iostream>
 #ifdef ARVO_LIGHTMAP_CUDA
 #include "LightmapPtx.h"
@@ -145,8 +146,14 @@ class Compute final:public CudaCompute
         }
         NativeContext=Optix::CreateHardwareContext(Context);
         Optix::Record records[5]{};
-        if(!NativeContext || !Pipeline.Create(NativeContext,LightmapOptixPtx,"BakeFootprints",
-                                              sizeof(BakeLaunch),false,records))
+        const std::string decodedOptixPtx = Arvo::Core::DecodeEmbeddedText(LightmapOptixPtx);
+        if (!NativeContext || !Pipeline.Create(
+                NativeContext,
+                reinterpret_cast<const unsigned char*>(decodedOptixPtx.c_str()),
+                "BakeFootprints",
+                sizeof(BakeLaunch),
+                false,
+                records))
         {
             return false;
         }
@@ -259,8 +266,9 @@ public:
             ReleaseNative();
             FreeSince(shared);
 #endif
-            Api.Check(Api.cuModuleLoadData(&Module,LightmapPtx),"CUDA load lightmap kernel");
-            Api.Check(Api.cuModuleGetFunction(&Kernel,Module,"BakeFootprints"),"CUDA find lightmap kernel");
+            const std::string decodedPtx = Arvo::Core::DecodeEmbeddedText(LightmapPtx);
+            Api.Check(Api.cuModuleLoadData(&Module, decodedPtx.c_str()), "CUDA load lightmap kernel");
+            Api.Check(Api.cuModuleGetFunction(&Kernel, Module, "BakeFootprints"), "CUDA find lightmap kernel");
             std::cout<<"Lightmap traversal: software BVH\n"<<std::flush;
         }
         catch (...)

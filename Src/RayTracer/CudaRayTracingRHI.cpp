@@ -1,5 +1,6 @@
 #include "Renderer/SubsurfaceValidation.h"
 #include "CudaRayTracingRHI.h"
+#include "Core/ShaderCompression.h"
 #include "Renderer/Reconstruction.h"
 #include "Renderer/AdaptiveReconstruction.h"
 #include "Renderer/ParticipatingMedia.h"
@@ -65,7 +66,8 @@ namespace RayTracing
         constexpr std::uint32_t SphereBit = 0x80000000u;
 
         constexpr std::uint32_t ThreadsPerBlock = 256;
-        constexpr std::uint32_t PixelChunkSize = 16384;
+        constexpr std::uint32_t PixelChunkSize = 262144;
+        constexpr std::uint32_t PrimarySamplesPerLaunch = 1048576;
         constexpr std::uint32_t DirectionalLightType = 0;
         constexpr std::uint32_t PointLightType = 1;
         constexpr std::uint32_t RectAreaLightType = 2;
@@ -820,12 +822,19 @@ namespace RayTracing
                     sphere.CenterRadius = ToVec4(source.Center, source.Radius);
                     sphere.MaterialIndex = source.MaterialIndex;
                     output.Spheres.push_back(sphere);
-                    const Vec3 center = ToVec3(source.Center);
-                    const Vec3 radius = {source.Radius, source.Radius, source.Radius};
+                    const float finiteLimit = std::numeric_limits<float>::max();
+                    const Vec3 minimumBound = {
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.X) - static_cast<double>(source.Radius)), -finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Y) - static_cast<double>(source.Radius)), -finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Z) - static_cast<double>(source.Radius)), -finiteLimit)};
+                    const Vec3 maximumBound = {
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.X) + static_cast<double>(source.Radius)), finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Y) + static_cast<double>(source.Radius)), finiteLimit),
+                        std::nextafter(static_cast<float>(static_cast<double>(source.Center.Z) + static_cast<double>(source.Radius)), finiteLimit)};
                     BuildPrimitive primitive;
-                    primitive.BoundingBox.Expand(Subtract(center, radius));
-                    primitive.BoundingBox.Expand(Add(center, radius));
-                    primitive.Centroid = center;
+                    primitive.BoundingBox.Expand(minimumBound);
+                    primitive.BoundingBox.Expand(maximumBound);
+                    primitive.Centroid = ToVec3(source.Center);
                     primitive.Reference.TypeAndIndex = SphereBit | index;
                     m_Primitives.push_back(primitive);
                 }
@@ -1331,7 +1340,7 @@ namespace RayTracing
                 {
                     continue;
                 }
-                if (major > 7 || (major == 7 && minor >= 5))
+                if (major >= 6)
                 {
                     Device = candidate;
                     ComputeMajor = major;
@@ -1341,7 +1350,7 @@ namespace RayTracing
             }
             if (ComputeMajor == 0)
             {
-                AvailabilityError = "No CUDA device supports the embedded compute_75 PTX target.";
+                AvailabilityError = "No CUDA device with compute capability 6.0 or newer was found.";
                 return false;
             }
             char deviceName[256]{};
@@ -1862,8 +1871,18 @@ namespace RayTracing
                 }
                 if (!module)
                 {
+                    std::string decodedPtx;
+                    try
+                    {
+                        decodedPtx = Arvo::Core::DecodeEmbeddedText(ptx);
+                    }
+                    catch (const std::exception& exception)
+                    {
+                        error = std::string("CUDA PTX decompression failed: ") + exception.what();
+                        return false;
+                    }
                     CUmodule loaded = nullptr;
-                    if (!Check(Api.ModuleLoadDataEx(&loaded, ptx, 0, nullptr, nullptr), "cuModuleLoadDataEx", error))
+                    if (!Check(Api.ModuleLoadDataEx(&loaded, decodedPtx.c_str(), 0, nullptr, nullptr), "cuModuleLoadDataEx", error))
                     {
                         return false;
                     }
@@ -2185,26 +2204,31 @@ namespace RayTracing
                 !Check(Api.MemsetD8Async(buffers[DicedWords].Pointer, 0, outputBytes, Stream),
                        "Clearing CUDA dicing output", error))
                 return false;
-            constexpr uint32_t BatchItems = 16384, Threads = 64;
+            constexpr uint32_t BatchItems = 262144, Threads = 64;
             const uint32_t population = controls.Dispatch.Y;
             for (controls.Dispatch.X = 0; controls.Dispatch.X < population; controls.Dispatch.X += BatchItems)
             {
                 if (cancelled())
+                {
                     return false;
+                }
                 controls.Dispatch.Y = std::min(BatchItems, population - controls.Dispatch.X);
                 void* arguments[]{&controls, &buffers[Patches].Pointer, &buffers[Ranges].Pointer,
                                   &buffers[DicedWords].Pointer};
                 if (!Check(Api.LaunchKernel(kernel, (controls.Dispatch.Y + Threads - 1) / Threads, 1, 1,
                                             Threads, 1, 1, 0, Stream, arguments, nullptr),
-                           "Dispatching CUDA micropolygons", error) ||
-                    !Check(Api.StreamSynchronize(Stream), "Waiting for CUDA dicing batch", error))
+                           "Dispatching CUDA micropolygons", error))
+                {
                     return false;
+                }
             }
             if (cancelled() ||
                 !Check(Api.MemcpyDtoHAsync(words.data(), buffers[DicedWords].Pointer, outputBytes, Stream),
                        "Reading CUDA micropolygons", error) ||
                 !Check(Api.StreamSynchronize(Stream), "Waiting for CUDA dicing output", error))
+            {
                 return false;
+            }
             return !cancelled();
         }
 
@@ -2396,10 +2420,17 @@ namespace RayTracing
                 const bool pilot = variancePilot && phase == 0u;
                 constants.AdaptivePhase = pilot ? PilotPhase : uint32_t(settings.SampleStream);
                 const std::uint32_t phaseSamples = pilot ? settings.Adaptive.PilotSamples : settings.SamplesPerPixel;
-                for (std::uint32_t sample = 0; sample < phaseSamples && !cancelled; ++sample)
+                const bool whitted = settings.Integrator == Algorithm::RayTracing;
+                const std::uint32_t chunkBudget = whitted ? 65536u : PixelChunkSize;
+                const std::uint32_t activeChunk = std::min(chunkBudget, std::max(1u, pixelCount));
+                const std::uint32_t maxSamplesPerBatch = whitted
+                    ? 1u
+                    : std::clamp(PrimarySamplesPerLaunch / activeChunk, 1u, 16u);
+                for (std::uint32_t sample = 0; sample < phaseSamples && !cancelled;)
                 {
+                    const std::uint32_t sampleStep = std::min(maxSamplesPerBatch, phaseSamples - sample);
                     std::uint64_t passPrimaryRays = 0;
-                    for (std::uint32_t pixelBegin = 0; pixelBegin < pixelCount; pixelBegin += PixelChunkSize)
+                    for (std::uint32_t pixelBegin = 0; pixelBegin < pixelCount; pixelBegin += chunkBudget)
                     {
                         if (cancellation())
                         {
@@ -2407,29 +2438,36 @@ namespace RayTracing
                             break;
                         }
                         constants.PixelBegin = pixelBegin;
-                        constants.PixelCount = std::min(PixelChunkSize, pixelCount - pixelBegin);
+                        constants.PixelCount = std::min(chunkBudget, pixelCount - pixelBegin);
                         constants.SampleBegin = sample;
-                        constants.SampleCount = 1;
+                        constants.SampleCount = sampleStep;
                         constants.GroupCount =
                             (constants.PixelCount + ThreadsPerBlock - 1) / ThreadsPerBlock;
                         if (!LaunchTrace(constants, PackMedium(settings.Medium), {camera.Motion, HasSceneMotion(scene)},
                                          groupStatistics, result.Error))
+                        {
                             return result;
+                        }
                         for (const GroupStatistics& statistics : groupStatistics)
                         {
                             result.Statistics.PrimaryRays += statistics.PrimaryRays;
                             passPrimaryRays += statistics.PrimaryRays;
                             if (pilot)
+                            {
                                 result.Statistics.PilotRays += statistics.PrimaryRays;
+                            }
                             result.Statistics.ShadowRays += statistics.ShadowRays;
                             result.Statistics.ReflectionRays += statistics.ReflectionRays;
                             result.Statistics.PrimitiveTests += statistics.PrimitiveTests;
                         }
                     }
+                    sample += sampleStep;
                     // Pilot-selected targets are fixed, so an empty production
                     // pass proves every later pass is empty as well.
                     if (!pilot && passPrimaryRays == 0)
+                    {
                         break;
+                    }
                 }
             }
 

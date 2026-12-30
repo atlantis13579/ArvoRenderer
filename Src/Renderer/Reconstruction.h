@@ -7,7 +7,7 @@ namespace Arvo::RayTracing
 namespace ReconstructionData
 {
 // Shared upload schema only. All filter arithmetic belongs to backend files.
-inline constexpr uint32_t MomentGuidance = 1, GeometryGuidance = 2;
+inline constexpr uint32_t MomentGuidance = 1, GeometryGuidance = 2, FinalPass = 4;
 struct alignas(16) Pixel
 {
     float Red, Green, Blue, LuminanceM2;

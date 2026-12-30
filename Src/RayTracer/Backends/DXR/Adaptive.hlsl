@@ -10,6 +10,7 @@ cbuffer CameraBatch : register(b1)
 // Sampling Techniques for Image Synthesis". The error target is a heuristic,
 // not a confidence guarantee for QMC or rare light paths.
 // https://authors.library.caltech.edu/records/8sntk-73q87
+static const uint AdaptivePilotPhase = 1u;
 static const uint AdaptivePilotScramble = 0x7f4a7c15u;
 static const uint DenoisePilotAPhase = 2u, DenoisePilotBPhase = 3u, PreparedBudgetPhase = 4u;
 static const uint DenoisePilotAScramble = 0x68bc21ebu, DenoisePilotBScramble = 0x02e5be93u;
@@ -39,13 +40,20 @@ uint AdaptiveProductionCount(LinearFilmPixel pilot)
 
 SampleContext AdaptiveSamples(uint2 pixel, uint sample, uint count, bool pilot)
 {
+    const bool pilotStream = pilot || AdaptivePhase == AdaptivePilotPhase;
     SampleContext context = MakeSampleContext(pixel.x + TileX, pixel.y + TileY,
-        FullWidth, sample, count, pilot ? IndependentSequence : SamplingSequence, SamplingSeed);
-    if (pilot)
+        FullWidth, sample, count, pilotStream ? IndependentSequence : SamplingSequence, SamplingSeed);
+    if (pilotStream)
+    {
         context.PixelSeed = Hash(context.PixelSeed ^ AdaptivePilotScramble);
+    }
     else if (AdaptivePhase == DenoisePilotAPhase)
+    {
         context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotAScramble);
+    }
     else if (AdaptivePhase == DenoisePilotBPhase)
+    {
         context.PixelSeed = Hash(context.PixelSeed ^ DenoisePilotBScramble);
+    }
     return context;
 }

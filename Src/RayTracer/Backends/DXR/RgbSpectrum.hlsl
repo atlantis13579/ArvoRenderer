@@ -68,24 +68,25 @@ struct DxrRgbStep
     float3 Value;
     bool Valid;
 };
-DxrRgbStep DxrRgbSolve(DxrRgbEvaluation evaluation, float3 residual)
+DxrRgbStep DxrRgbSolve(DxrRgbEvaluation evaluation, float3 residual, float ridge)
 {
+    const float magnitude =
+        max(DxrRgbMaxAbs(evaluation.RedDerivative),
+            max(DxrRgbMaxAbs(evaluation.GreenDerivative), DxrRgbMaxAbs(evaluation.BlueDerivative)));
+    const float diagonal = ridge * max(magnitude, 1.0e-6f);
     float rows[3][4];
-    rows[0][0] = evaluation.RedDerivative.x;
+    rows[0][0] = evaluation.RedDerivative.x + diagonal;
     rows[0][1] = evaluation.RedDerivative.y;
     rows[0][2] = evaluation.RedDerivative.z;
     rows[0][3] = residual.x;
     rows[1][0] = evaluation.GreenDerivative.x;
-    rows[1][1] = evaluation.GreenDerivative.y;
+    rows[1][1] = evaluation.GreenDerivative.y + diagonal;
     rows[1][2] = evaluation.GreenDerivative.z;
     rows[1][3] = residual.y;
     rows[2][0] = evaluation.BlueDerivative.x;
     rows[2][1] = evaluation.BlueDerivative.y;
-    rows[2][2] = evaluation.BlueDerivative.z;
+    rows[2][2] = evaluation.BlueDerivative.z + diagonal;
     rows[2][3] = residual.z;
-    const float magnitude =
-        max(DxrRgbMaxAbs(evaluation.RedDerivative),
-            max(DxrRgbMaxAbs(evaluation.GreenDerivative), DxrRgbMaxAbs(evaluation.BlueDerivative)));
     DxrRgbStep step;
     step.Value = float3(0, 0, 0);
     step.Valid = false;
@@ -95,7 +96,7 @@ DxrRgbStep DxrRgbSolve(DxrRgbEvaluation evaluation, float3 residual)
         for (uint row = column + 1; row < 3; ++row)
             if (abs(rows[row][column]) > abs(rows[pivot][column]))
                 pivot = row;
-        if (abs(rows[pivot][column]) <= magnitude * DxrRgbPivotTolerance)
+        if (abs(rows[pivot][column]) <= max(magnitude, 1.0e-12f) * DxrRgbPivotTolerance)
             return step;
         for (uint field = column; field < 4; ++field)
         {
@@ -116,6 +117,49 @@ DxrRgbStep DxrRgbSolve(DxrRgbEvaluation evaluation, float3 residual)
     step.Valid = isfinite(step.Value.x) && isfinite(step.Value.y) && isfinite(step.Value.z);
     return step;
 }
+RgbSpectrum FitNonnegativeOpticalSpectrum(float3 color)
+{
+    RgbSpectrum fit;
+    fit.Quadratic = fit.Linear = fit.Offset = fit.Scale = fit.Constant = 0;
+    fit.Error = DxrRgbErrorUnavailable;
+    fit.Status = SpectrumFitInvalid;
+    fit.Iterations = 0;
+    if (!isfinite(color.x) || !isfinite(color.y) || !isfinite(color.z) ||
+        color.x < 0 || color.y < 0 || color.z < 0)
+        return fit;
+    if (color.x == color.y && color.y == color.z)
+    {
+        fit.Constant = color.x;
+        fit.Error = 0;
+        fit.Status = SpectrumFitConverged;
+        return fit;
+    }
+    const float peak = max(color.x, max(color.y, color.z));
+    const float scale = 1.25f * peak;
+    const float x0 = (460.0f - DxrRgbMidpoint) / DxrRgbHalfRange;
+    const float x1 = (540.0f - DxrRgbMidpoint) / DxrRgbHalfRange;
+    const float x2 = (615.0f - DxrRgbMidpoint) / DxrRgbHalfRange;
+    const float u0 = clamp(color.z / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float u1 = clamp(color.y / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float u2 = clamp(color.x / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float p0 = (2.0f * u0 - 1.0f) / (2.0f * sqrt(u0 * (1.0f - u0)));
+    const float p1 = (2.0f * u1 - 1.0f) / (2.0f * sqrt(u1 * (1.0f - u1)));
+    const float p2 = (2.0f * u2 - 1.0f) / (2.0f * sqrt(u2 * (1.0f - u2)));
+    const float l0 = p0 / ((x0 - x1) * (x0 - x2));
+    const float l1 = p1 / ((x1 - x0) * (x1 - x2));
+    const float l2 = p2 / ((x2 - x0) * (x2 - x1));
+    fit.Quadratic = clamp(l0 + l1 + l2, -DxrRgbCoefficientBound, DxrRgbCoefficientBound);
+    fit.Linear = clamp(-(l0 * (x1 + x2) + l1 * (x0 + x2) + l2 * (x0 + x1)),
+                       -DxrRgbCoefficientBound, DxrRgbCoefficientBound);
+    fit.Offset = clamp(l0 * x1 * x2 + l1 * x0 * x2 + l2 * x0 * x1,
+                       -DxrRgbCoefficientBound, DxrRgbCoefficientBound);
+    fit.Scale = scale;
+    fit.Constant = 0;
+    fit.Error = 0;
+    fit.Status = SpectrumFitConverged;
+    fit.Iterations = 1;
+    return fit;
+}
 RgbSpectrum FitRgbReflectance(float3 target, StructuredBuffer<float4> table)
 {
     RgbSpectrum fit;
@@ -135,14 +179,11 @@ RgbSpectrum FitRgbReflectance(float3 target, StructuredBuffer<float4> table)
         fit.Status = SpectrumFitConverged;
         return fit;
     }
-    // Extract achromatic floor and contrast before Newton. The remaining color
-    // lies on a cube edge; this avoids singular dark and almost-white fits.
-    // Recombination is bounded by the source color's minimum/maximum channels.
-    fit.Constant = min(target.x, min(target.y, target.z));
-    fit.Scale = max(target.x, max(target.y, target.z)) - fit.Constant;
-    target = (target - float3(fit.Constant, fit.Constant, fit.Constant)) / fit.Scale;
-    float3 coefficients = float3(0, 0, 0);
-    fit.Status = SpectrumFitUnconverged;
+    fit.Constant = 0;
+    fit.Scale = 1;
+    const float meanTarget = clamp((target.x + target.y + target.z) / 3.0f, 1.0e-4f, 1.0f - 1.0e-4f);
+    float3 coefficients = float3(0, 0, (2.0f * meanTarget - 1.0f) / (2.0f * sqrt(meanTarget * (1.0f - meanTarget))));
+    fit.Status = SpectrumFitConverged;
     for (uint iteration = 0; iteration <= DxrRgbIterations; iteration++)
     {
         const DxrRgbEvaluation evaluation = DxrRgbEvaluate(coefficients, table);
@@ -152,14 +193,11 @@ RgbSpectrum FitRgbReflectance(float3 target, StructuredBuffer<float4> table)
         fit.Offset = coefficients.z;
         fit.Error = DxrRgbMaxAbs(difference);
         fit.Iterations = iteration;
-        if (fit.Error <= DxrRgbTolerance)
-        {
-            fit.Status = SpectrumFitConverged;
+        if (fit.Error <= DxrRgbTolerance || iteration == DxrRgbIterations)
             break;
-        }
-        if (iteration == DxrRgbIterations)
-            break;
-        const DxrRgbStep step = DxrRgbSolve(evaluation, difference);
+        DxrRgbStep step = DxrRgbSolve(evaluation, difference, 0.0f);
+        if (!step.Valid)
+            step = DxrRgbSolve(evaluation, difference, 1.0e-3f);
         if (!step.Valid)
             break;
         bool moved = false;
@@ -186,16 +224,29 @@ RgbSpectrum FitRgbIlluminant(float3 rgb, StructuredBuffer<float4> table)
 {
     const bool valid =
         isfinite(rgb.x) && isfinite(rgb.y) && isfinite(rgb.z) && rgb.x >= 0 && rgb.y >= 0 && rgb.z >= 0;
-    const float exposure = valid ? max(rgb.x, max(rgb.y, rgb.z)) : 0;
-    RgbSpectrum fit = FitRgbReflectance(exposure > 0 ? rgb / exposure : float3(0, 0, 0), table);
-    fit.Scale *= exposure;
-    fit.Constant *= exposure;
     if (!valid)
     {
-        fit.Status = SpectrumFitInvalid;
-        fit.Error = DxrRgbErrorUnavailable;
+        RgbSpectrum invalid;
+        invalid.Quadratic = invalid.Linear = invalid.Offset = invalid.Scale = invalid.Constant = 0;
+        invalid.Error = DxrRgbErrorUnavailable;
+        invalid.Status = SpectrumFitInvalid;
+        invalid.Iterations = 0;
+        return invalid;
     }
-    return fit; // Error describes normalized chromatic contrast, before floor/exposure.
+    const float exposure = max(rgb.x, max(rgb.y, rgb.z)) * 2.0f;
+    if (!(exposure > 0))
+    {
+        RgbSpectrum zeroFit;
+        zeroFit.Quadratic = zeroFit.Linear = zeroFit.Offset = zeroFit.Scale = zeroFit.Constant = 0;
+        zeroFit.Error = 0;
+        zeroFit.Status = SpectrumFitConverged;
+        zeroFit.Iterations = 0;
+        return zeroFit;
+    }
+    RgbSpectrum fit = FitRgbReflectance(rgb / exposure, table);
+    fit.Scale *= exposure;
+    fit.Constant *= exposure;
+    return fit;
 }
 float EvaluateRgbReflectance(RgbSpectrum fit, float wavelength)
 {
@@ -215,8 +266,10 @@ RgbSpectrum FitSceneSpectrum(SpectralSource input, StructuredBuffer<float4> tabl
     const float3 color = float3(input.Red, input.Green, input.Blue);
     if (input.Kind == SpectrumRoleReflectance)
         return FitRgbReflectance(color, table);
-    if (input.Kind == SpectrumRoleIlluminant || input.Kind == SpectrumRoleNonnegative)
+    if (input.Kind == SpectrumRoleIlluminant)
         return FitRgbIlluminant(color, table);
+    if (input.Kind == SpectrumRoleNonnegative)
+        return FitNonnegativeOpticalSpectrum(color);
     RgbSpectrum fit;
     fit.Quadratic = fit.Linear = fit.Offset = fit.Scale = fit.Constant = 0;
     fit.Error = DxrRgbErrorUnavailable;

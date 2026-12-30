@@ -302,7 +302,7 @@ bool CameraPass(const Context& context, const CameraFrame& camera, uint32_t pixe
         {
             const Arvo::RayTracing::Material& interior = context.World.Materials[interiorMaterial];
             const float boundary = endpoint.Surface || endpoint.Source != InvalidEmitterIndex
-                ? std::sqrt(LengthSquared(endpoint.Position - ray.Origin)) : ray.MaxDistance;
+                ? std::sqrt(LengthSquared(endpoint.Position - ray.Origin)) : 0.0f;
             Arvo::RayTracing::Cpu::SubsurfaceFlight flight;
             if (interior.SubsurfaceMeanFreePath > 0)
             {
@@ -620,26 +620,26 @@ void Deposit(const Context& context, const Arrival& photon, const PointKdTree& i
             return;
         }
         if (Dot(point.Normal, photon.Normal) < MinimumNormalAgreement)
-            return;
-        const Arvo::RayTracing::Material& boundary = context.World.Materials[point.MaterialIndex];
-        if (boundary.SubsurfaceMeanFreePath > 0)
         {
-            const float normalDirection = Dot(photon.Incoming, point.Normal);
-            if (point.FrontFace ? normalDirection <= 0 : normalDirection >= 0)
-                return;
+            return;
         }
         const double separation = (double(photon.Position.X) - point.Position.X) * point.Normal.X +
                                   (double(photon.Position.Y) - point.Position.Y) * point.Normal.Y +
                                   (double(photon.Position.Z) - point.Position.Z) * point.Normal.Z;
         if (separation * separation > RelativePlaneThickness * RelativePlaneThickness * radiusSquared)
+        {
             return;
+        }
         const double projected = std::abs(Dot(point.Normal, photon.Incoming));
         if (!(projected > 0))
+        {
             return;
+        }
         const Arvo::RayTracing::Cpu::SurfaceEvaluation scattering =
             point.Scattering->Evaluate(photon.Incoming, context.Settings.Transport.ImportanceSampling);
+        const double adjointRatio = std::min(16.0, double(point.Scattering->Cosine(photon.Incoming)) / projected);
         Arvo::RayTracing::Cpu::SpectrumSum flux =
-            Product(photon.Flux, scattering.Value, point.Scattering->Cosine(photon.Incoming) / projected);
+            Product(photon.Flux, scattering.Value, adjointRatio);
         const Arvo::RayTracing::Cpu::SpectrumSum camera = Product(point.Throughput, Float3(1, 1, 1));
         for (size_t channel = 0; channel < flux.size(); ++channel)
             flux[channel] *= camera[channel];

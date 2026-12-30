@@ -112,11 +112,6 @@ __device__ bool IntersectInstance(const Arvo::RayTracing::CudaInstances::Record&
     {
         return false;
     }
-    // Any-hit traversal is allowed to return without surface attributes.
-    if (anyHit)
-    {
-        return true;
-    }
     const double worldDistance = double(candidate.Distance) / parameterScale;
     if (!isfinite(worldDistance) || worldDistance > hit.Distance)
     {
@@ -126,6 +121,11 @@ __device__ bool IntersectInstance(const Arvo::RayTracing::CudaInstances::Record&
     if (candidate.Distance <= ray.MinimumDistance || candidate.Distance >= ray.MaximumDistance)
     {
         return false;
+    }
+    // Any-hit traversal is allowed to return without surface attributes.
+    if (anyHit)
+    {
+        return true;
     }
     candidate.PrimitiveIndex += instance.FirstPrimitive;
     if (candidate.Distance == hit.Distance && candidate.PrimitiveIndex >= hit.PrimitiveIndex)
@@ -179,11 +179,21 @@ __device__ bool IntersectInstances(const PackedAccelerationNode *nodes, const Pa
     // cores. Reuse the same local hit and inverse-transpose normal code.
     if (ArvoLaunch.TopLevel && CanTraceInstances(ray))
     {
+        const bool opaqueTopLevel = ArvoLaunch.Pointers[23] != 0ULL;
+        const bool fastShadow = anyHit && opaqueTopLevel && CanFastOpaqueShadow(ray, hit.Distance);
         unsigned placement = 0;
-        const unsigned triangle = TraceTriangles(ArvoLaunch.TopLevel, ray, hit.Distance, placement);
+        const unsigned triangle = TraceTriangles(
+            ArvoLaunch.TopLevel, ray, hit.Distance, placement, anyHit, opaqueTopLevel);
         if (triangle == InvalidPrimitiveIndex)
         {
             return false;
+        }
+        if (fastShadow)
+        {
+            ++tests;
+            hit.Distance = nextafterf(ray.MinimumDistance, CUDART_INF_F);
+            hit.PrimitiveIndex = 0u;
+            return true;
         }
         if (IntersectInstance(constants.InstanceRecords[placement], nodes, references, triangles, spheres,
                               constants, ray, anyHit, hit, tests, sceneTime, triangle))

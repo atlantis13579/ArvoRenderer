@@ -1,6 +1,7 @@
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
 #include "SurfaceTextures.h"
 #include "RayTracer/Backends/CPU/InteriorAbsorption.h"
+#include "RayTracer/Backends/CPU/Microfacet.h"
 #include <algorithm>
 #include <cmath>
 
@@ -21,9 +22,7 @@ SurfaceBsdf::SurfaceBsdf(const Scene& scene, const Material& material, const Sur
       ViewGeometryCosine_(std::abs(Dot(Normalize(view), hit.GeometricNormal))), Mode_(mode),
       FrontFace_(hit.FrontFace)
 {
-    const Float3 helper = std::abs(Normal_.Y) < BasisParallelThreshold ? Float3(0, 1, 0) : Float3(1, 0, 0);
-    Tangent_ = Normalize(Cross(helper, Normal_));
-    Bitangent_ = Cross(Normal_, Tangent_);
+    BuildOrthonormalBasis(Normal_, Tangent_, Bitangent_);
     View_ = ToLocal(Normalize(view));
     const Float3 color = Multiply(material.Albedo, surface);
     Reflectance_ = {std::clamp(color.X, 0.0f, 1.0f), std::clamp(color.Y, 0.0f, 1.0f),
@@ -97,14 +96,25 @@ SurfaceEvaluation SurfaceBsdf::Evaluate(Float3 light, bool importance) const
         blue = EvaluateDiffuse(View_, local, Reflectance_.Z, importance);
         break;
     case MaterialModel::Conductor:
-        red = EvaluateConductor(View_, local, alpha, Material_.ConductorIndex.X,
-                                Material_.ConductorExtinction.X);
-        green = EvaluateConductor(View_, local, alpha, Material_.ConductorIndex.Y,
-                                  Material_.ConductorExtinction.Y);
-        blue = EvaluateConductor(View_, local, alpha, Material_.ConductorIndex.Z,
-                                 Material_.ConductorExtinction.Z);
-        if (!importance && !IsDelta() && local.Z > 0)
-            red.Pdf = red.ReversePdf = 1 / (2 * Pi);
+        if (View_.Z > 0.0f && local.Z > 0.0f && alpha.X > 0.0f && alpha.Y > 0.0f)
+        {
+            const Float3 halfVector = Normalize(View_ + local);
+            const float cosine = Dot(View_, halfVector);
+            const float factor = GgxReflectionFactor(View_, local, alpha);
+            red.Value = ConductorFresnel(cosine, Material_.ConductorIndex.X, Material_.ConductorExtinction.X) * factor;
+            green.Value = ConductorFresnel(cosine, Material_.ConductorIndex.Y, Material_.ConductorExtinction.Y) * factor;
+            blue.Value = ConductorFresnel(cosine, Material_.ConductorIndex.Z, Material_.ConductorExtinction.Z) * factor;
+            if (importance)
+            {
+                red.Pdf = GgxReflectionPdf(View_, local, alpha);
+                red.ReversePdf = GgxReflectionPdf(local, View_, alpha);
+            }
+            else
+            {
+                red.Pdf = 1.0f / (2.0f * Pi);
+                red.ReversePdf = 1.0f / (2.0f * Pi);
+            }
+        }
         break;
     case MaterialModel::Dielectric:
         red = EvaluateDielectric(View_, local, alpha, IncidentIndex_, TransmittedIndex_, Mode_);
@@ -152,12 +162,36 @@ SurfaceSample SurfaceBsdf::Sample(Float2 variates, float lobeVariate, bool impor
         blue = SampleDiffuse(View_, Reflectance_.Z, variates, importance);
         break;
     case MaterialModel::Conductor:
-        red = SampleConductor(View_, alpha, Material_.ConductorIndex.X, Material_.ConductorExtinction.X,
-                              variates);
-        green = SampleConductor(View_, alpha, Material_.ConductorIndex.Y, Material_.ConductorExtinction.Y,
-                                variates);
-        blue = SampleConductor(View_, alpha, Material_.ConductorIndex.Z, Material_.ConductorExtinction.Z,
-                               variates);
+        if (alpha.X == 0.0f && alpha.Y == 0.0f)
+        {
+            red.Direction = {-View_.X, -View_.Y, View_.Z};
+            red.Value = ConductorFresnel(View_.Z, Material_.ConductorIndex.X, Material_.ConductorExtinction.X) / View_.Z;
+            green.Value = ConductorFresnel(View_.Z, Material_.ConductorIndex.Y, Material_.ConductorExtinction.Y) / View_.Z;
+            blue.Value = ConductorFresnel(View_.Z, Material_.ConductorIndex.Z, Material_.ConductorExtinction.Z) / View_.Z;
+            red.Pdf = 1.0f;
+            red.ReversePdf = 1.0f;
+            red.RelativeIndex = 1.0f;
+            red.Event = ScatteringReflection | ScatteringDelta;
+        }
+        else if (alpha.X > 0.0f && alpha.Y > 0.0f)
+        {
+            const Float3 microNormal = SampleGgxVisibleNormal(View_, alpha, variates);
+            const Float3 light = microNormal * (2.0f * Dot(View_, microNormal)) - View_;
+            if (light.Z > 0.0f)
+            {
+                const Float3 halfVector = Normalize(View_ + light);
+                const float cosine = Dot(View_, halfVector);
+                const float factor = GgxReflectionFactor(View_, light, alpha);
+                red.Direction = light;
+                red.Value = ConductorFresnel(cosine, Material_.ConductorIndex.X, Material_.ConductorExtinction.X) * factor;
+                green.Value = ConductorFresnel(cosine, Material_.ConductorIndex.Y, Material_.ConductorExtinction.Y) * factor;
+                blue.Value = ConductorFresnel(cosine, Material_.ConductorIndex.Z, Material_.ConductorExtinction.Z) * factor;
+                red.Pdf = GgxReflectionPdf(View_, light, alpha);
+                red.ReversePdf = GgxReflectionPdf(light, View_, alpha);
+                red.RelativeIndex = 1.0f;
+                red.Event = ScatteringReflection | ScatteringGlossy;
+            }
+        }
         break;
     case MaterialModel::Dielectric:
         red = SampleDielectric(View_, alpha, IncidentIndex_, TransmittedIndex_, Mode_, variates, lobeVariate);

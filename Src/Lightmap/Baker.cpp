@@ -171,12 +171,28 @@ bool HasSeparatingEdge(const Receiver& a, const Receiver& b)
     {
         const Vec2& start = a.UV[i];
         const Vec2& end = a.UV[(i + 1) % 3];
-        const bool positive = EdgeSide(start, end, a.UV[(i + 2) % 3]) > 0;
+        const double interiorSide = EdgeSide(start, end, a.UV[(i + 2) % 3]);
+        const bool positive = interiorSide > 0.0;
+        const double dx = double(end.X) - double(start.X);
+        const double dy = double(end.Y) - double(start.Y);
+        const double edgeLength = std::sqrt(dx * dx + dy * dy);
+        const double coordScale = std::max({
+            1.0,
+            std::abs(double(start.X)),
+            std::abs(double(start.Y)),
+            std::abs(double(end.X)),
+            std::abs(double(end.Y))});
+        // Allow float32-quantized collinear T-junction vertices along shared UV edges
+        // while keeping the tolerance well below the receiver triangle's own UV height.
+        const double tolerance = std::min(
+            1.0e-6 * edgeLength * coordScale,
+            0.1 * std::abs(interiorSide));
         bool separated = true;
         for (const Vec2& point : b.UV)
         {
             const double side = EdgeSide(start, end, point);
-            if (positive ? side > 0 : side < 0)
+            const double signedSide = positive ? side : -side;
+            if (signedSide > tolerance)
             {
                 separated = false;
                 break;
@@ -316,20 +332,81 @@ struct DilationContext
     const Chart& ChartData;
     uint32_t Side;
     bool BackFaces;
-    std::vector<int64_t>& Source;
-    std::deque<uint32_t>& Queue;
+    std::vector<uint8_t>& Populated;
+    std::vector<uint8_t>& Queued;
+    std::vector<uint32_t>& NextRing;
     Result& Output;
 
-    void Fill(uint32_t current, uint32_t next) const
+    void EnqueueCandidate(uint32_t next) const
     {
-        if (Source[next] >= 0)
+        if (Populated[next] != 0 || Queued[next] != 0)
+        {
             return;
-        Source[next] = Source[current];
-        Queue.push_back(next);
-        const uint32_t at = (ChartData.Y + next / ChartData.Width) * Side + ChartData.X + next % ChartData.Width;
-        Output.Front[at] = Output.Front[size_t(Source[next])];
+        }
+        Queued[next] = 1;
+        NextRing.push_back(next);
+    }
+
+    void Fill(uint32_t localIndex) const
+    {
+        const uint32_t x = localIndex % ChartData.Width;
+        const uint32_t y = localIndex / ChartData.Width;
+        Vec4 frontSum{0.0f, 0.0f, 0.0f, 0.0f};
+        Vec4 backSum{0.0f, 0.0f, 0.0f, 0.0f};
+        float weightSum = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                if (dx == 0 && dy == 0)
+                {
+                    continue;
+                }
+                const int nx = int(x) + dx;
+                const int ny = int(y) + dy;
+                if (nx < 0 || nx >= int(ChartData.Width) || ny < 0 || ny >= int(ChartData.Height))
+                {
+                    continue;
+                }
+                const uint32_t neighborLocal = uint32_t(ny) * ChartData.Width + uint32_t(nx);
+                if (Populated[neighborLocal] == 0)
+                {
+                    continue;
+                }
+                const float weight = (dx == 0 || dy == 0) ? 1.0f : 0.70710678f;
+                const uint32_t neighborAt =
+                    (ChartData.Y + uint32_t(ny)) * Side + ChartData.X + uint32_t(nx);
+                frontSum.X += Output.Front[neighborAt].X * weight;
+                frontSum.Y += Output.Front[neighborAt].Y * weight;
+                frontSum.Z += Output.Front[neighborAt].Z * weight;
+                if (BackFaces)
+                {
+                    backSum.X += Output.Back[neighborAt].X * weight;
+                    backSum.Y += Output.Back[neighborAt].Y * weight;
+                    backSum.Z += Output.Back[neighborAt].Z * weight;
+                }
+                weightSum += weight;
+            }
+        }
+        if (weightSum <= 0.0f)
+        {
+            return;
+        }
+        const float invWeight = 1.0f / weightSum;
+        const uint32_t at = (ChartData.Y + y) * Side + ChartData.X + x;
+        Output.Front[at] = {
+            frontSum.X * invWeight,
+            frontSum.Y * invWeight,
+            frontSum.Z * invWeight,
+            1.0f};
         if (BackFaces)
-            Output.Back[at] = Output.Back[size_t(Source[next])];
+        {
+            Output.Back[at] = {
+                backSum.X * invWeight,
+                backSum.Y * invWeight,
+                backSum.Z * invWeight,
+                1.0f};
+        }
         Output.Kinds[at] = 2;
     }
 };
@@ -407,34 +484,74 @@ ArvoLightmap::Result Bake(const ArvoLightmap::Job& job,const std::function<void(
                 progress(ci + 1, uint32_t(charts.size()));
         }
     }
-    for(const ArvoLightmap::Chart& chart:job.Charts)
+    for (const ArvoLightmap::Chart& chart : job.Charts)
     {
-        std::deque<uint32_t> queue; std::vector<int64_t> source(size_t(chart.Width)*chart.Height,-1);
-        const DilationContext dilation{chart, side, settings.BackFaces != 0, source, queue, output};
+        const size_t chartSize = size_t(chart.Width) * chart.Height;
+        std::vector<uint8_t> populated(chartSize, 0);
+        std::vector<uint8_t> queued(chartSize, 0);
+        std::vector<uint32_t> currentRing;
+        std::vector<uint32_t> nextRing;
+        const DilationContext dilation{
+            chart,
+            side,
+            settings.BackFaces != 0,
+            populated,
+            queued,
+            nextRing,
+            output};
         for (uint32_t y = 0; y < chart.Height; ++y)
+        {
             for (uint32_t x = 0; x < chart.Width; ++x)
             {
-                const uint32_t localIndex = y * chart.Width + x, at = (chart.Y + y) * side + chart.X + x;
+                const uint32_t localIndex = y * chart.Width + x;
+                const uint32_t at = (chart.Y + y) * side + chart.X + x;
                 if (output.Kinds[at] != 1)
+                {
                     continue;
+                }
                 NormalizeTexel(output.Front[at], acceptedCoverage[at]);
                 if (settings.BackFaces)
+                {
                     NormalizeTexel(output.Back[at], acceptedCoverage[at]);
-                source[localIndex] = at;
-                queue.push_back(localIndex);
+                }
+                populated[localIndex] = 1;
+                currentRing.push_back(localIndex);
             }
-        // Multi-source dilation is confined to each reserved chart rectangle.
-        while(!queue.empty())
+        }
+        // Multi-source wavefront dilation averages all populated 8-neighbors per ring.
+        while (!currentRing.empty())
         {
-            const unsigned int i=queue.front(); queue.pop_front(); const unsigned int x=i%chart.Width,y=i/chart.Width;
-            if (x)
-                dilation.Fill(i, i - 1);
-            if (x + 1 < chart.Width)
-                dilation.Fill(i, i + 1);
-            if (y)
-                dilation.Fill(i, i - chart.Width);
-            if (y + 1 < chart.Height)
-                dilation.Fill(i, i + chart.Width);
+            nextRing.clear();
+            for (uint32_t index : currentRing)
+            {
+                const uint32_t x = index % chart.Width;
+                const uint32_t y = index / chart.Width;
+                for (int dy = -1; dy <= 1; ++dy)
+                {
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        if (dx == 0 && dy == 0)
+                        {
+                            continue;
+                        }
+                        const int nx = int(x) + dx;
+                        const int ny = int(y) + dy;
+                        if (nx >= 0 && nx < int(chart.Width) && ny >= 0 && ny < int(chart.Height))
+                        {
+                            dilation.EnqueueCandidate(uint32_t(ny) * chart.Width + uint32_t(nx));
+                        }
+                    }
+                }
+            }
+            for (uint32_t next : nextRing)
+            {
+                dilation.Fill(next);
+            }
+            for (uint32_t next : nextRing)
+            {
+                populated[next] = 1;
+            }
+            currentRing.swap(nextRing);
         }
     }
     return output;

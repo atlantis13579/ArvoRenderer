@@ -1,5 +1,9 @@
 #include "Distributed/OfflineRenderer.h"
+#include "Distributed/FilmTransfer.h"
+#include "Distributed/LocalWorkers.h"
 #include "Distributed/TemporalTransfer.h"
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -10,6 +14,7 @@ namespace Arvo::Distributed
 {
 namespace
 {
+
 namespace R = RayTracing;
 using Clock = std::chrono::steady_clock;
 constexpr std::chrono::milliseconds TilePollInterval = std::chrono::milliseconds(10);
@@ -40,30 +45,46 @@ R::RenderSettings Settings(const RenderConfig& config)
     result.ShadowsEnabled = config.ShadowsEnabled;
     return result;
 }
+
 void CheckCancellation(const R::CancellationToken& token)
 {
     if (token.IsCancellationRequested())
+    {
         throw std::runtime_error("Offline rendering cancelled");
+    }
 }
+
 } // namespace
 
 void ValidateTemporalRendering(const RenderConfig& config, const TemporalRenderOptions& options)
 {
     ValidateRenderConfig(config);
     if (config.Output != RenderOutput::Png && config.Output != RenderOutput::Exr)
+    {
         throw std::invalid_argument("Offline rendering requires a PNG or EXR output request");
+    }
     if (!options.FramesPerRender || options.FramesPerRender > MaximumTemporalBatchFrames)
+    {
         throw std::invalid_argument("Temporal batch frames must be between 1 and 256");
+    }
     std::string error;
     if (!R::ValidateTemporalOptions(options.Filter, error))
+    {
         throw std::invalid_argument(error);
+    }
+    const bool hasMotion = HasInstanceMotion(config) ||
+        (config.LocalScene && R::HasSceneMotion(*config.LocalScene));
     if (options.Enabled &&
-        (config.Camera.Lens.Radius != 0 || config.Camera.Motion.Enabled || HasInstanceMotion(config) ||
+        (config.Camera.Lens.Radius != 0 || config.Camera.Motion.Enabled || hasMotion ||
          config.Reconstruction.Filter != R::ReconstructionFilter::None || config.Medium.Enabled))
+    {
         throw std::invalid_argument("Temporal offline rendering requires an instantaneous pinhole camera, no "
                                     "object motion or participating medium, and spatial filtering off");
+    }
     if (options.Enabled && config.Output == RenderOutput::Png && !options.Filter.GammaCorrection)
+    {
         throw std::invalid_argument("PNG temporal reconstruction requires display-sRGB encoding");
+    }
 }
 
 struct OfflineRenderClient::Impl
@@ -83,13 +104,14 @@ struct OfflineRenderClient::Impl
         std::lock_guard<std::mutex> lock(Mutex);
         Current.Stage = std::move(stage);
     }
+
     Progress Tiles(RenderConfig config, const R::CancellationToken& token)
     {
         std::shared_ptr<RenderClient> client = std::make_shared<RenderClient>();
         {
             std::lock_guard<std::mutex> lock(Mutex);
             ActiveTiles = client;
-            Current.Stage = "Rendering tiles";
+            Current.Stage = IsPureInProcessConfig(config) ? "Rendering in-process" : "Rendering tiles";
         }
         CheckCancellation(token);
         client->Start(std::move(config));
@@ -98,7 +120,9 @@ struct OfflineRenderClient::Impl
             // Start clears the tile client's cancellation state. Repeating this
             // bridges cancellation that races its thread creation.
             if (token.IsCancellationRequested())
+            {
                 client->Cancel();
+            }
             std::this_thread::sleep_for(TilePollInterval);
         }
         client->Wait();
@@ -110,39 +134,96 @@ struct OfflineRenderClient::Impl
             Current.Servers = progress.Servers;
         }
         if (progress.State != JobState::Completed)
+        {
             throw std::runtime_error(progress.Error.empty() ? "Tile rendering did not complete"
                                                             : progress.Error);
+        }
         return progress;
     }
+
     R::TemporalResult Reconstruct(const RenderConfig& config, const FrameData& assembled,
                                   const Progress& progress, const R::TemporalFrame& frame,
                                   const R::TemporalHistory* previous, const R::TemporalOptions& options,
                                   const R::CancellationToken& token)
     {
         if (assembled.Backends.empty())
+        {
             throw std::runtime_error("No native film producer");
-        // Auto may assemble heterogeneous tiles. Choose the first recorded native
-        // type deterministically, then retry only producers of that same type.
-        const Arvo::RayTracing::BackendType backend = assembled.Backends.front();
+        }
+
+        // Prefer GPU backends (CUDA, DXR, Metal, ComputeShader) over CPU regardless
+        // of BackendType enum ordering (where CPU = 0).
+        std::vector<R::BackendType> candidates = assembled.Backends;
+        std::sort(candidates.begin(), candidates.end(),
+                  [](R::BackendType a, R::BackendType b)
+                  {
+                      return BackendPriority(a) < BackendPriority(b);
+                  });
+
         R::TemporalResult result;
         result.Error = "No successful producer can reconstruct this frame";
-        for (const Arvo::Distributed::ServerProgress& server : progress.Servers)
+
+        for (const R::BackendType backend : candidates)
         {
             CheckCancellation(token);
-            if (!server.CompletedTiles || server.NativeBackend != backend)
-                continue;
-            Stage("Temporal reconstruction on " + server.Url);
-            result = ReconstructRemoteTemporal({server.Url, config.Token, backend}, frame, previous, options,
-                                               token);
-            if (result.Status == R::RenderStatus::Completed || result.Status == R::RenderStatus::Cancelled)
-                break;
+            bool hasInProcessProducer = IsPureInProcessConfig(config);
+            if (!hasInProcessProducer)
+            {
+                for (const Arvo::Distributed::ServerProgress& server : progress.Servers)
+                {
+                    if (server.CompletedTiles > 0 &&
+                        server.NativeBackend == backend &&
+                        IsInProcessEndpoint(server.Url))
+                    {
+                        hasInProcessProducer = true;
+                        break;
+                    }
+                }
+            }
+
+            if (hasInProcessProducer)
+            {
+                // Reconstruct directly on in-memory buffers without temporal packet serialization.
+                Stage("Temporal reconstruction (in-process)");
+                const std::shared_ptr<R::IRayTracingRHI> rhi =
+                    AcquireInProcessBackend(OfflineBackendName(backend));
+                result = rhi->ReconstructTemporal(frame, previous, options, token);
+                if (result.Status == R::RenderStatus::Completed || result.Status == R::RenderStatus::Cancelled)
+                {
+                    return result;
+                }
+            }
+
+            for (const Arvo::Distributed::ServerProgress& server : progress.Servers)
+            {
+                CheckCancellation(token);
+                if (!server.CompletedTiles || server.NativeBackend != backend || IsInProcessEndpoint(server.Url))
+                {
+                    continue;
+                }
+                Stage("Temporal reconstruction on " + server.Url);
+                const std::string authToken = config.Token.empty()
+                    ? LocalWorkers::LookupManagedToken(server.Url)
+                    : config.Token;
+                result = ReconstructRemoteTemporal(
+                    {server.Url, authToken, backend},
+                    frame,
+                    previous,
+                    options,
+                    token);
+                if (result.Status == R::RenderStatus::Completed || result.Status == R::RenderStatus::Cancelled)
+                {
+                    return result;
+                }
+            }
         }
         return result;
     }
+
     void Render(RenderConfig config, const TemporalRenderOptions& options, const R::CancellationToken& token)
     {
         std::unique_ptr<R::TemporalSession> transaction;
-        uint64_t sceneHash;
+        uint64_t sceneHash = 0;
         {
             std::lock_guard<std::mutex> lock(Mutex);
             transaction = Accepted->Fork();
@@ -173,7 +254,8 @@ struct OfflineRenderClient::Impl
         for (uint32_t index = 0; index < options.FramesPerRender; ++index)
         {
             CheckCancellation(token);
-            Arvo::RayTracing::TemporalSession::Frame ticket = transaction->Begin(settings, sceneHash, options.Filter);
+            Arvo::RayTracing::TemporalSession::Frame ticket =
+                transaction->Begin(settings, sceneHash, options.Filter);
             Arvo::Distributed::RenderConfig raw = config;
             raw.Output = RenderOutput::GuidedFilm;
             raw.SamplingSeed = ticket.Settings().SamplingSeed;
@@ -181,24 +263,35 @@ struct OfflineRenderClient::Impl
             CheckCancellation(token);
             const std::shared_ptr<const FrameData> assembled = ActiveTiles->Result();
             if (!assembled)
+            {
                 throw std::runtime_error("Completed tile job has no assembled film");
+            }
             if (assembled->SceneHash != sceneHash)
             {
                 sceneHash = assembled->SceneHash;
                 ticket = transaction->Begin(settings, sceneHash, options.Filter);
             }
             if (assembled->SamplingSeed != ticket.Settings().SamplingSeed)
+            {
                 throw std::runtime_error("Assembled film has another sampling identity");
+            }
             Arvo::RayTracing::TemporalSession::Result result = transaction->Reconstruct(
                 [&](const R::TemporalFrame& frame, const R::TemporalHistory* previous,
-                    const R::TemporalOptions& filter, const R::CancellationToken& cancellation) {
+                    const R::TemporalOptions& filter, const R::CancellationToken& cancellation)
+                {
                     return Reconstruct(config, *assembled, progress, frame, previous, filter, cancellation);
                 },
-                ticket, assembled->Film, assembled->Geometry, assembled->View, token);
+                ticket,
+                assembled->Film,
+                assembled->Geometry,
+                assembled->View,
+                token);
             CheckCancellation(token);
             if (result.Status != R::RenderStatus::Completed || !result.Accept || !result.Accept())
+            {
                 throw std::runtime_error(result.Error.empty() ? "Temporal reconstruction did not complete"
                                                               : result.Error);
+            }
             display = std::move(result.Display);
             finalFrame = assembled;
             std::lock_guard<std::mutex> lock(Mutex);
@@ -212,15 +305,25 @@ struct OfflineRenderClient::Impl
             std::vector<R::Float3> beauty;
             beauty.reserve(history->Pixels.size());
             for (const R::TemporalPixel& pixel : history->Pixels)
+            {
                 beauty.push_back(pixel.Radiance);
-            WriteExr(config.OutputPath, *finalFrame, beauty,
-                     [&] { return token.IsCancellationRequested(); }, options.FramesPerRender);
+            }
+            WriteExr(
+                config.OutputPath,
+                *finalFrame,
+                beauty,
+                [&]() { return token.IsCancellationRequested(); },
+                options.FramesPerRender);
         }
         else
         {
             Stage("Saving PNG");
-            WritePng(config.OutputPath, config.Width, config.Height, display.GetPixelsRGBA8(),
-                     [&] { return token.IsCancellationRequested(); });
+            WritePng(
+                config.OutputPath,
+                config.Width,
+                config.Height,
+                display.GetPixelsRGBA8(),
+                [&]() { return token.IsCancellationRequested(); });
         }
         // Publication is the transaction boundary. No cancellation check or
         // fallible history reconstruction may follow the atomic file rename.
@@ -229,6 +332,7 @@ struct OfflineRenderClient::Impl
         AcceptedSceneHash = sceneHash;
         Current.State = JobState::Completed;
     }
+
     void Run(RenderConfig config, TemporalRenderOptions options, R::CancellationToken token)
     {
         try
@@ -250,16 +354,20 @@ struct OfflineRenderClient::Impl
 };
 
 OfflineRenderClient::OfflineRenderClient() : Impl_(std::make_unique<Impl>()) {}
+
 OfflineRenderClient::~OfflineRenderClient()
 {
     Cancel();
     Wait();
 }
+
 void OfflineRenderClient::Start(RenderConfig config, TemporalRenderOptions options)
 {
     ValidateTemporalRendering(config, options);
     if (IsRunning())
+    {
         throw std::logic_error("An offline render is already running");
+    }
     Wait();
     std::lock_guard<std::mutex> lock(Impl_->Mutex);
     Impl_->Cancellation = R::CancellationSource();
@@ -281,6 +389,7 @@ void OfflineRenderClient::Start(RenderConfig config, TemporalRenderOptions optio
         throw;
     }
 }
+
 void OfflineRenderClient::Cancel()
 {
     std::shared_ptr<RenderClient> tiles;
@@ -290,17 +399,24 @@ void OfflineRenderClient::Cancel()
         tiles = Impl_->ActiveTiles;
     }
     if (tiles)
+    {
         tiles->Cancel();
+    }
 }
+
 void OfflineRenderClient::Wait()
 {
     if (Impl_->Coordinator.joinable())
+    {
         Impl_->Coordinator.join();
+    }
 }
+
 bool OfflineRenderClient::IsRunning() const
 {
     return !Impl_->Finished.load();
 }
+
 Progress OfflineRenderClient::Snapshot() const
 {
     Progress result;
@@ -310,7 +426,9 @@ Progress OfflineRenderClient::Snapshot() const
         result = Impl_->Current;
         tiles = Impl_->ActiveTiles;
         if (result.State == JobState::Running)
+        {
             result.ElapsedSeconds = std::chrono::duration<double>(Clock::now() - Impl_->Started).count();
+        }
     }
     if (tiles)
     {
@@ -318,20 +436,29 @@ Progress OfflineRenderClient::Snapshot() const
         result.CompletedTiles = progress.CompletedTiles;
         result.TotalTiles = progress.TotalTiles;
         result.Servers = std::move(progress.Servers);
+        if (!progress.Stage.empty())
+        {
+            result.Stage = std::move(progress.Stage);
+        }
     }
     return result;
 }
+
 void OfflineRenderClient::ResetHistory()
 {
     std::lock_guard<std::mutex> lock(Impl_->Mutex);
     if (IsRunning())
+    {
         throw std::logic_error("Cannot reset history during an offline render");
+    }
     Impl_->Accepted->Reset();
     Impl_->AcceptedSceneHash = 0;
 }
+
 std::shared_ptr<const RayTracing::TemporalHistory> OfflineRenderClient::History() const
 {
     std::lock_guard<std::mutex> lock(Impl_->Mutex);
     return Impl_->Accepted->History();
 }
+
 } // namespace Arvo::Distributed

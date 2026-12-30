@@ -55,17 +55,29 @@ float MaxChannel(float3 color)
 {
     return max(color.x, max(color.y, color.z));
 }
-bool CompatibleGeometry(GeometryPixel current, GeometryPixel tap, float depth)
+bool CompatibleGeometry(GeometryPixel current, GeometryPixel tap, float depth, bool checkAxialDepth)
 {
     if (current.Flags & Background)
+    {
         return (tap.Flags & Background) != 0;
-    if (!(tap.Flags & Surface) || current.Flags != tap.Flags || current.Primitive != tap.Primitive ||
+    }
+    if (!(tap.Flags & Surface) || current.Flags != tap.Flags ||
         current.Material != tap.Material || dot(current.Normal, tap.Normal) < MinimumNormalCosine)
+    {
         return false;
+    }
     float tolerance = AbsoluteDepthTolerance + RelativeDepthTolerance * max(depth, tap.Depth);
     float3 offset = tap.Position - current.Position;
     float plane = max(abs(dot(offset, current.Normal)), abs(dot(offset, tap.Normal)));
-    return isfinite(plane) && abs(tap.Depth - depth) <= tolerance && plane <= tolerance;
+    if (!isfinite(plane) || plane > tolerance)
+    {
+        return false;
+    }
+    if (checkAxialDepth && abs(tap.Depth - depth) > tolerance)
+    {
+        return false;
+    }
+    return true;
 }
 uint TemporalDisplay(float3 color)
 {
@@ -129,8 +141,10 @@ uint TemporalDisplay(float3 color)
                 if (!(weight > 0) || x < 0 || y < 0 || x >= int(Width) || y >= int(Height))
                     continue;
                 uint source = uint(y) * Width + uint(x);
-                if (!CompatibleGeometry(guide, HistoryGeometry[source], projectedDepth))
+                if (!CompatibleGeometry(guide, HistoryGeometry[source], projectedDepth, true))
+                {
                     continue;
+                }
                 sources[tap] = source;
                 weights[tap] = weight;
                 total += weight;
@@ -156,8 +170,10 @@ uint TemporalDisplay(float3 color)
                         if (x < 0 || y < 0 || x >= int(Width) || y >= int(Height))
                             continue;
                         uint tap = uint(y) * Width + uint(x);
-                        if (!CompatibleGeometry(guide, Geometry[tap], guide.Depth))
+                        if (!CompatibleGeometry(guide, Geometry[tap], guide.Depth, false))
+                        {
                             continue;
+                        }
                         low = min(low, Current[tap].Radiance);
                         high = max(high, Current[tap].Radiance);
                     }

@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace Arvo::Editor
@@ -51,6 +52,68 @@ struct PositionHasher
         std::memcpy(&key.Bits[index], &value, sizeof(value));
     }
     return key;
+}
+
+struct EdgeKey
+{
+    PositionKey First;
+    PositionKey Second;
+
+    bool operator==(const EdgeKey& other) const
+    {
+        return First == other.First && Second == other.Second;
+    }
+};
+
+struct EdgeHasher
+{
+    std::size_t operator()(const EdgeKey& key) const
+    {
+        const PositionHasher hasher{};
+        const std::size_t h0 = hasher(key.First);
+        const std::size_t h1 = hasher(key.Second);
+        return h0 ^ (h1 + 0x9e3779b97f4a7c15ull + (h0 << 6U) + (h0 >> 2U));
+    }
+};
+
+[[nodiscard]] EdgeKey MakeEdgeKey(const PositionKey& a, const PositionKey& b)
+{
+    if (a.Bits < b.Bits)
+    {
+        return {a, b};
+    }
+    return {b, a};
+}
+
+struct WeldedPositionKey
+{
+    std::array<std::int64_t, 3> Coords{};
+
+    bool operator==(const WeldedPositionKey& other) const
+    {
+        return Coords == other.Coords;
+    }
+};
+
+struct WeldedPositionHasher
+{
+    std::size_t operator()(const WeldedPositionKey& key) const
+    {
+        std::size_t hash = 1469598103934665603ull;
+        for (const std::int64_t coord : key.Coords)
+        {
+            hash = (hash ^ static_cast<std::size_t>(coord)) * 1099511628211ull;
+        }
+        return hash;
+    }
+};
+
+[[nodiscard]] WeldedPositionKey MakeWeldedPositionKey(const Float3& point, double invQuantum)
+{
+    return {{
+        static_cast<std::int64_t>(std::llround(static_cast<double>(point.X) * invQuantum)),
+        static_cast<std::int64_t>(std::llround(static_cast<double>(point.Y) * invQuantum)),
+        static_cast<std::int64_t>(std::llround(static_cast<double>(point.Z) * invQuantum))}};
 }
 
 [[nodiscard]] Float3 Subtract(const Float3& a, const Float3& b)
@@ -209,7 +272,7 @@ void Add(Float3& target, const Float3& value)
 [[nodiscard]] Vertex Interpolate(const Vertex& a, const Vertex& b, const Vertex& c,
                                  const Float3& aDirection, const Float3& bDirection,
                                  const Float3& cDirection, std::uint32_t i, std::uint32_t j,
-                                 const ImageAsset& image, float scale)
+                                 const ImageAsset& image, float scale, bool pinOffset)
 {
     const float u = float(i) / Segments;
     const float v = float(j) / Segments;
@@ -227,7 +290,7 @@ void Add(Float3& target, const Float3& value)
     const Float3 direction = Unit({w * aDirection.X + u * bDirection.X + v * cDirection.X,
                                    w * aDirection.Y + u * bDirection.Y + v * cDirection.Y,
                                    w * aDirection.Z + u * bDirection.Z + v * cDirection.Z});
-    const float offset = (SampleHeight(image, result.TexCoord) - 0.5f) * scale;
+    const float offset = pinOffset ? 0.0f : (SampleHeight(image, result.TexCoord) - 0.5f) * scale;
     result.Position.X += direction.X * offset;
     result.Position.Y += direction.Y * offset;
     result.Position.Z += direction.Z * offset;
@@ -297,9 +360,31 @@ void ApplyHeightDisplacement(LoadedModel& model)
         }
         const std::unordered_map<PositionKey, Float3, PositionHasher> directions =
             DisplacementDirections(mesh);
+        std::unordered_set<PositionKey, PositionHasher> pinnedPositions;
+        std::unordered_set<EdgeKey, EdgeHasher> pinnedEdges;
+        for (std::size_t first = 0; first < mesh.Indices.size(); first += 3)
+        {
+            const Material* material = TriangleMaterial(mesh, model.Materials, first);
+            const bool displaced = material && material->DisplacementImage &&
+                material->DisplacementImage->IsValid() && material->DisplacementScale != 0;
+            if (!displaced)
+            {
+                const PositionKey keyA = Key(mesh.Vertices.at(mesh.Indices[first]).Position);
+                const PositionKey keyB = Key(mesh.Vertices.at(mesh.Indices[first + 1]).Position);
+                const PositionKey keyC = Key(mesh.Vertices.at(mesh.Indices[first + 2]).Position);
+                pinnedPositions.insert(keyA);
+                pinnedPositions.insert(keyB);
+                pinnedPositions.insert(keyC);
+                pinnedEdges.insert(MakeEdgeKey(keyA, keyB));
+                pinnedEdges.insert(MakeEdgeKey(keyB, keyC));
+                pinnedEdges.insert(MakeEdgeKey(keyC, keyA));
+            }
+        }
+
         MeshAsset output;
         output.Name = mesh.Name;
         output.Indices.reserve(std::size_t(outputTriangles) * 3);
+        std::vector<std::uint8_t> displacedVertices;
         for (std::size_t first = 0; first < mesh.Indices.size(); first += 3)
         {
             const Material* material = TriangleMaterial(mesh, model.Materials, first);
@@ -319,6 +404,7 @@ void ApplyHeightDisplacement(LoadedModel& model)
                 output.Vertices.push_back(a);
                 output.Vertices.push_back(b);
                 output.Vertices.push_back(c);
+                displacedVertices.insert(displacedVertices.end(), {0U, 0U, 0U});
                 output.Indices.insert(output.Indices.end(), {base, base + 1, base + 2});
                 output.Sections.back().IndexCount += 3;
                 continue;
@@ -327,9 +413,18 @@ void ApplyHeightDisplacement(LoadedModel& model)
             {
                 throw std::runtime_error("Analytic emitter proxy geometry cannot use height displacement");
             }
-            const Float3 aDirection = directions.at(Key(a.Position));
-            const Float3 bDirection = directions.at(Key(b.Position));
-            const Float3 cDirection = directions.at(Key(c.Position));
+            const PositionKey keyA = Key(a.Position);
+            const PositionKey keyB = Key(b.Position);
+            const PositionKey keyC = Key(c.Position);
+            const bool pinA = pinnedPositions.count(keyA) > 0;
+            const bool pinB = pinnedPositions.count(keyB) > 0;
+            const bool pinC = pinnedPositions.count(keyC) > 0;
+            const bool pinEdgeAB = pinnedEdges.count(MakeEdgeKey(keyA, keyB)) > 0;
+            const bool pinEdgeBC = pinnedEdges.count(MakeEdgeKey(keyB, keyC)) > 0;
+            const bool pinEdgeCA = pinnedEdges.count(MakeEdgeKey(keyC, keyA)) > 0;
+            const Float3 aDirection = directions.at(keyA);
+            const Float3 bDirection = directions.at(keyB);
+            const Float3 cDirection = directions.at(keyC);
             const ImageAsset& image = *material->DisplacementImage;
             const float scale = extent * material->DisplacementScale;
             std::array<std::array<std::uint32_t, Segments + 1>, Segments + 1> grid{};
@@ -341,9 +436,17 @@ void ApplyHeightDisplacement(LoadedModel& model)
                     {
                         throw std::runtime_error("Displaced mesh vertex count exceeds the renderer limit");
                     }
+                    const bool pinVertex =
+                        (i == 0 && j == 0 && pinA) ||
+                        (i == Segments && j == 0 && pinB) ||
+                        (i == 0 && j == Segments && pinC) ||
+                        (j == 0 && pinEdgeAB) ||
+                        (i + j == Segments && pinEdgeBC) ||
+                        (i == 0 && pinEdgeCA);
                     grid[i][j] = static_cast<std::uint32_t>(output.Vertices.size());
                     output.Vertices.push_back(Interpolate(a, b, c, aDirection, bDirection, cDirection,
-                                                          i, j, image, scale));
+                                                          i, j, image, scale, pinVertex));
+                    displacedVertices.push_back(1U);
                 }
             }
             for (std::uint32_t i = 0; i < Segments; ++i)
@@ -358,10 +461,28 @@ void ApplyHeightDisplacement(LoadedModel& model)
                 }
             }
             output.Sections.back().IndexCount += Segments * Segments * 3;
-            const std::uint32_t firstVertex = grid[0][0];
-            for (std::uint32_t vertex = firstVertex; vertex < output.Vertices.size(); ++vertex)
+        }
+
+        // Average recomputed area-weighted normals across coincident displaced vertex positions
+        // so shared macro-triangle boundaries do not show hard wireframe creases.
+        const double invQuantum = 1.0 / std::max(1.0e-12, static_cast<double>(extent) * 1.0e-6);
+        std::unordered_map<WeldedPositionKey, Float3, WeldedPositionHasher> weldedNormals;
+        weldedNormals.reserve(output.Vertices.size());
+        for (std::size_t index = 0; index < output.Vertices.size(); ++index)
+        {
+            if (displacedVertices[index] != 0U)
             {
-                output.Vertices[vertex].Normal = Unit(output.Vertices[vertex].Normal);
+                Add(weldedNormals[MakeWeldedPositionKey(output.Vertices[index].Position, invQuantum)],
+                    output.Vertices[index].Normal);
+            }
+        }
+        for (std::size_t index = 0; index < output.Vertices.size(); ++index)
+        {
+            if (displacedVertices[index] != 0U)
+            {
+                const WeldedPositionKey key =
+                    MakeWeldedPositionKey(output.Vertices[index].Position, invQuantum);
+                output.Vertices[index].Normal = Unit(weldedNormals.at(key));
             }
         }
         mesh = std::move(output);

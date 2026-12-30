@@ -93,16 +93,22 @@ bool AcceptSurfaceOpacity(const Scene& scene, const Material& material, Float2 u
     {
         return false;
     }
-    // A reproducible random coverage decision travels with the ray. Camera jitter,
-    // lens/time samples and scattering directions supply independent observations.
+    // Hash the quantized surface-intrinsic hit position and UV so forward and
+    // reverse connections between two vertices evaluate identical visibility.
+    const Float3 hitPosition = ray.Origin + ray.Direction * distance;
+    const float quantized[5] = {
+        std::floor(hitPosition.X * 65536.0f + 0.5f),
+        std::floor(hitPosition.Y * 65536.0f + 0.5f),
+        std::floor(hitPosition.Z * 65536.0f + 0.5f),
+        std::floor(uv.X * 1048576.0f + 0.5f),
+        std::floor(uv.Y * 1048576.0f + 0.5f)};
     uint32_t hash = 2166136261u;
-    for (float value : {ray.Origin.X, ray.Origin.Y, ray.Origin.Z,
-                        ray.Direction.X, ray.Direction.Y, ray.Direction.Z, distance})
+    for (float value : quantized)
     {
-        uint32_t bits;
-        if (value == 0)
+        uint32_t bits = 0u;
+        if (value == 0.0f)
         {
-            value = 0; // Canonicalize signed zero.
+            value = 0.0f;
         }
         std::memcpy(&bits, &value, sizeof(bits));
         hash = (hash ^ bits) * 16777619u;

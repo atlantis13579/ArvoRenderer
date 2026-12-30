@@ -45,7 +45,7 @@ private:
     std::future<PreparedRender> Preparation_;
     std::shared_ptr<std::atomic<bool>> PreparationCancelled_;
     bool PreparationWasCancelled_ = false;
-    std::vector<std::string> Servers_{"http://127.0.0.1:7831", "http://127.0.0.1:7832"};
+    std::vector<std::string> Servers_;
     std::string Token_;
     std::string OutputDirectory_;
     int OutputFormat_ = 0;

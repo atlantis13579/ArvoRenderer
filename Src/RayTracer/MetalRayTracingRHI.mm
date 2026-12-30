@@ -54,7 +54,8 @@ static_assert(MetalBdpt::MaximumReflections == MetalLimits::MaximumReflectionBou
 constexpr NSUInteger InstanceRecordBinding = 13u, InstanceNodeBinding = 14u, InstanceErrorBinding = 15u;
 
 constexpr std::uint32_t ThreadsPerGroup = 256u;
-constexpr std::uint32_t PixelChunkSize = 16384u;
+constexpr std::uint32_t PixelChunkSize = 262144u;
+constexpr std::uint32_t PrimarySamplesPerLaunch = 1048576u;
 constexpr float Pi = 3.14159265358979323846f;
 
 struct QueryRay
@@ -778,6 +779,7 @@ struct MetalRayTracingRHI::Impl
         ReleaseObject(TemporalDenoisePipeline);
         ReleaseObject(DicingPipeline);
         TemporalDenoisePipeline = nil;
+        DicingPipeline = nil;
         for (id<MTLComputePipelineState>& pipeline : GeometryGuidePipelines)
         {
             ReleaseObject(pipeline);
@@ -2151,14 +2153,20 @@ struct MetalRayTracingRHI::Impl
             const bool pilot = variancePilot && phase == 0u;
             constants.AdaptivePhase = pilot ? PilotPhase : uint32_t(settings.SampleStream);
             const std::uint32_t phaseSamples = pilot ? settings.Adaptive.PilotSamples : settings.SamplesPerPixel;
+            const bool whitted = settings.Integrator == Algorithm::RayTracing;
+            const std::uint32_t chunkBudget = whitted ? 65536u : PixelChunkSize;
+            const std::uint32_t activeChunk = std::min(chunkBudget, std::max(1u, pixelCount));
+            const std::uint32_t maxSamplesPerBatch = whitted
+                ? 1u
+                : std::clamp(PrimarySamplesPerLaunch / activeChunk, 1u, 16u);
             for (std::uint32_t sample = 0u;
-                 sample < phaseSamples;
-                 ++sample)
+                 sample < phaseSamples;)
             {
+                const std::uint32_t sampleStep = std::min(maxSamplesPerBatch, phaseSamples - sample);
                 std::uint64_t passPrimaryRays = 0;
                 for (std::uint32_t begin = 0u;
                      begin < pixelCount;
-                     begin += PixelChunkSize)
+                     begin += chunkBudget)
                 {
                     if (cancellation())
                     {
@@ -2172,9 +2180,9 @@ struct MetalRayTracingRHI::Impl
                         return result;
                     }
                     constants.PixelBegin = begin;
-                    constants.PixelCount = std::min(PixelChunkSize, pixelCount - begin);
+                    constants.PixelCount = std::min(chunkBudget, pixelCount - begin);
                     constants.SampleBegin = sample;
-                    constants.SampleCount = 1u;
+                    constants.SampleCount = sampleStep;
                     constants.GroupCount =
                         (constants.PixelCount + ThreadsPerGroup - 1u)
                         / ThreadsPerGroup;
@@ -2191,16 +2199,21 @@ struct MetalRayTracingRHI::Impl
                     result.Statistics.PrimaryRays += statistics.PrimaryRays.Value();
                     passPrimaryRays += statistics.PrimaryRays.Value();
                     if (pilot)
+                    {
                         result.Statistics.PilotRays += statistics.PrimaryRays.Value();
+                    }
                     result.Statistics.ShadowRays += statistics.ShadowRays.Value();
                     result.Statistics.ReflectionRays +=
                         statistics.ReflectionRays.Value();
                     result.Statistics.PrimitiveTests +=
                         statistics.PrimitiveTests.Value();
                 }
+                sample += sampleStep;
                 // Fixed targets cannot become active again after an empty pass.
                 if (!pilot && passPrimaryRays == 0)
+                {
                     break;
+                }
             }
         }
 

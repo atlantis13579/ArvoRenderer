@@ -20,7 +20,10 @@ namespace Arvo::Maths
 		{
 		}
 
-		Vector3 PointAt(float distance) const { return Origin + Direction * distance; }
+		Vector3 PointAt(float distance) const
+		{
+			return Origin + Direction * distance;
+		}
 		bool IsFinite() const
 		{
 			return std::isfinite(Origin.x) && std::isfinite(Origin.y) && std::isfinite(Origin.z)
@@ -60,19 +63,37 @@ namespace Arvo::Maths
 			, Max(-std::numeric_limits<float>::infinity())
 		{
 		}
-		AABB(const Vector3& minimum, const Vector3& maximum) : Min(minimum), Max(maximum) {}
+		AABB(const Vector3& minimum, const Vector3& maximum)
+			: Min(minimum)
+			, Max(maximum)
+		{
+		}
 
-		bool IsValid() const { return Min.x <= Max.x && Min.y <= Max.y && Min.z <= Max.z; }
-		Vector3 Center() const { return IsValid() ? (Min + Max) * 0.5f : Vector3::Zero(); }
-		Vector3 Extents() const { return IsValid() ? (Max - Min) * 0.5f : Vector3::Zero(); }
+		bool IsValid() const
+		{
+			return Min.x <= Max.x && Min.y <= Max.y && Min.z <= Max.z;
+		}
+		Vector3 Center() const
+		{
+			return IsValid() ? (Min + Max) * 0.5f : Vector3::Zero();
+		}
+		Vector3 Extents() const
+		{
+			return IsValid() ? (Max - Min) * 0.5f : Vector3::Zero();
+		}
 		float SurfaceArea() const
 		{
 			if (!IsValid())
+			{
 				return 0.0f;
+			}
 			const Vector3 size = Max - Min;
 			return 2.0f * (size.x * size.y + size.y * size.z + size.z * size.x);
 		}
-		int LongestAxis() const { return (Max - Min).LargestAxis(); }
+		int LongestAxis() const
+		{
+			return (Max - Min).LargestAxis();
+		}
 		void Expand(const Vector3& point)
 		{
 			Min = Vector3::Min(Min, point);
@@ -81,7 +102,9 @@ namespace Arvo::Maths
 		void Expand(const AABB& bounds)
 		{
 			if (!bounds.IsValid())
+			{
 				return;
+			}
 			Expand(bounds.Min);
 			Expand(bounds.Max);
 		}
@@ -97,12 +120,10 @@ namespace Arvo::Maths
 				&& Min.y <= other.Max.y && Max.y >= other.Min.y
 				&& Min.z <= other.Max.z && Max.z >= other.Min.z;
 		}
-		bool IntersectRay(const Ray& ray, float& enterDistance, float& exitDistance,
+		bool IntersectNormalizedRay(const Ray& distanceRay, float& enterDistance, float& exitDistance,
 			float maximumDistance = std::numeric_limits<float>::infinity()) const
 		{
-			Ray distanceRay;
-			if (!IsValid() || std::isnan(maximumDistance) || maximumDistance < 0.0f
-				|| !ray.TryGetDistanceRay(distanceRay))
+			if (!IsValid())
 			{
 				return false;
 			}
@@ -137,6 +158,17 @@ namespace Arvo::Maths
 			exitDistance = exit;
 			return exit >= 0.0f;
 		}
+		bool IntersectRay(const Ray& ray, float& enterDistance, float& exitDistance,
+			float maximumDistance = std::numeric_limits<float>::infinity()) const
+		{
+			Ray distanceRay;
+			if (!IsValid() || std::isnan(maximumDistance) || maximumDistance < 0.0f
+				|| !ray.TryGetDistanceRay(distanceRay))
+			{
+				return false;
+			}
+			return IntersectNormalizedRay(distanceRay, enterDistance, exitDistance, maximumDistance);
+		}
 
 		static AABB FromTriangle(const Vector3& a, const Vector3& b, const Vector3& c)
 		{
@@ -146,7 +178,10 @@ namespace Arvo::Maths
 			result.Expand(c);
 			return result;
 		}
-		static AABB Empty() { return {}; }
+		static AABB Empty()
+		{
+			return {};
+		}
 	};
 
 	struct RayTriangleHit
@@ -158,18 +193,10 @@ namespace Arvo::Maths
 		bool FrontFace = true;
 	};
 
-	inline bool IntersectRayTriangle(const Ray& ray, const Vector3& a, const Vector3& b, const Vector3& c,
-		RayTriangleHit& hit, bool cullBackFaces = false, float minimumDistance = 1.0e-6f,
+	inline bool IntersectNormalizedRayTriangle(const Ray& distanceRay, const Vector3& a, const Vector3& b,
+		const Vector3& c, RayTriangleHit& hit, bool cullBackFaces = false, float minimumDistance = 1.0e-6f,
 		float maximumDistance = std::numeric_limits<float>::infinity())
 	{
-		constexpr float DeterminantEpsilon = 1.0e-8f;
-		Ray distanceRay;
-		if (!std::isfinite(minimumDistance) || minimumDistance < 0.0f
-			|| std::isnan(maximumDistance) || maximumDistance < minimumDistance
-			|| !ray.TryGetDistanceRay(distanceRay))
-		{
-			return false;
-		}
 		const Vector3 edgeAB = b - a;
 		const Vector3 edgeAC = c - a;
 		const float edgeABLengthSquared = edgeAB.LengthSquared();
@@ -177,16 +204,23 @@ namespace Arvo::Maths
 		const Vector3 geometricNormal = edgeAB.Cross(edgeAC);
 		const float normalLengthSquared = geometricNormal.LengthSquared();
 		if (!std::isfinite(edgeABLengthSquared) || !std::isfinite(edgeACLengthSquared)
-			|| !std::isfinite(normalLengthSquared) || normalLengthSquared <=
-				1.0e-16f * edgeABLengthSquared * edgeACLengthSquared)
+			|| !std::isfinite(normalLengthSquared))
 		{
 			return false;
 		}
+		const double edgeProductSquared = static_cast<double>(edgeABLengthSquared) * static_cast<double>(edgeACLengthSquared);
+		if (!std::isfinite(edgeProductSquared) || edgeProductSquared <= 0.0
+			|| static_cast<double>(normalLengthSquared) <= 1.0e-16 * edgeProductSquared)
+		{
+			return false;
+		}
+		// Scale-relative determinant epsilon prevents rejecting tiny valid triangles whose area is below 1e-8.
+		const float determinantEpsilon = static_cast<float>(1.0e-8 * std::sqrt(edgeProductSquared));
 		const Vector3 determinantVector = distanceRay.Direction.Cross(edgeAC);
 		const float determinant = edgeAB.Dot(determinantVector);
 		if (!std::isfinite(determinant)
-			|| (cullBackFaces && determinant <= DeterminantEpsilon)
-			|| (!cullBackFaces && std::fabs(determinant) <= DeterminantEpsilon))
+			|| (cullBackFaces && determinant <= determinantEpsilon)
+			|| (!cullBackFaces && std::fabs(determinant) <= determinantEpsilon))
 		{
 			return false;
 		}
@@ -216,5 +250,20 @@ namespace Arvo::Maths
 		hit.Barycentric = { 1.0f - barycentricB - barycentricC, barycentricB, barycentricC };
 		hit.FrontFace = determinant > 0.0f;
 		return true;
+	}
+
+	inline bool IntersectRayTriangle(const Ray& ray, const Vector3& a, const Vector3& b, const Vector3& c,
+		RayTriangleHit& hit, bool cullBackFaces = false, float minimumDistance = 1.0e-6f,
+		float maximumDistance = std::numeric_limits<float>::infinity())
+	{
+		Ray distanceRay;
+		if (!std::isfinite(minimumDistance) || minimumDistance < 0.0f
+			|| std::isnan(maximumDistance) || maximumDistance < minimumDistance
+			|| !ray.TryGetDistanceRay(distanceRay))
+		{
+			return false;
+		}
+		return IntersectNormalizedRayTriangle(distanceRay, a, b, c, hit, cullBackFaces,
+			minimumDistance, maximumDistance);
 	}
 }

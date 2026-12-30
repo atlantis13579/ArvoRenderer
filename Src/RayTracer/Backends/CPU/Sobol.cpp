@@ -22,16 +22,14 @@ uint32_t ReverseBits(uint32_t value)
 
 uint32_t Scramble(uint32_t value, uint32_t seed)
 {
-    // Each binary-tree node chooses its own swap. The terminating bit uniquely
-    // identifies the level; hashing avoids storing the nested permutation tree.
-    uint32_t result = 0, prefix = 0;
-    for (uint32_t bit = LeadingBit; bit >= (1u << DiscardedBits); bit >>= 1u)
-    {
-        const bool swap = (Hash(seed ^ prefix ^ bit) & 1u) != 0u;
-        result |= (value & bit) ^ (swap ? bit : 0u);
-        prefix |= value & bit;
-    }
-    return result;
+    // Laine & Karras (2011) / Burley (2020) fast bijective nested-uniform Owen scramble.
+    uint32_t reversed = ReverseBits(value);
+    reversed ^= reversed * 0x3d20adeaU;
+    reversed += seed;
+    reversed *= (seed >> 16u) | 1u;
+    reversed ^= reversed * 0x05526c56U;
+    reversed ^= reversed * 0x53a22864U;
+    return ReverseBits(reversed);
 }
 
 uint32_t Permute(uint32_t index, uint32_t count, uint32_t seed)

@@ -103,13 +103,23 @@ Float3 SampleEnvironment(const EnvironmentDistribution& environment, Float2 vari
     const uint32_t foldedRow = south ? image.Height - 1 - row : row;
     const float a = std::sin((Pi * 0.5f) * foldedRow / image.Height);
     const float b = std::sin((Pi * 0.5f) * (foldedRow + 1) / image.Height);
-    const float t = south ? 1 - variates.Y : variates.Y;
-    const float square = std::clamp(a * a * (1 - t) + b * b * t, 0.f, 1.f);
-    const float y = (south ? -1.f : 1.f) * (1 - 2 * square);
-    const float radial = 2 * std::sqrt(square * (1 - square));
-    const float longitude = 2 * Pi * ((column + variates.X) / image.Width) - environment.Light.RotationRadians;
-    const Float3 direction{radial * std::cos(longitude), y, radial * std::sin(longitude)};
-    pdf = EnvironmentPdf(environment, direction);
+    const float t = std::clamp(south ? 1.0f - variates.Y : variates.Y, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float square = std::clamp(a * a * (1.0f - t) + b * b * t, 0.0f, 1.0f);
+    const float y = (south ? -1.0f : 1.0f) * (1.0f - 2.0f * square);
+    const float radial = 2.0f * std::sqrt(square * (1.0f - square));
+    // Clamp inside the selected texel's float32 preimage so high column indices
+    // cannot round into an adjacent dark texel during atan2 round-tripping.
+    const double exactU = (static_cast<double>(column) + std::clamp(static_cast<double>(variates.X), 1.0e-4, 1.0 - 1.0e-4))
+        / static_cast<double>(image.Width);
+    const double longitude = 2.0 * static_cast<double>(Pi) * exactU - static_cast<double>(environment.Light.RotationRadians);
+    const Float3 direction{
+        radial * static_cast<float>(std::cos(longitude)),
+        y,
+        radial * static_cast<float>(std::sin(longitude))};
+    const size_t cellOffset = static_cast<size_t>(row) * (static_cast<size_t>(image.Width) + 1) + column;
+    const float mass = (environment.Rows[row + 1] - environment.Rows[row]) *
+                       (environment.Columns[cellOffset + 1] - environment.Columns[cellOffset]);
+    pdf = mass / ((2.0f * Pi / image.Width) * BandHeight(row, image.Height));
     return direction;
 }
 }

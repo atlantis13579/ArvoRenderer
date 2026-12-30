@@ -13,9 +13,15 @@ bool DxrRayTracingRHI::Impl::EnsureTemporalReconstruction(std::string& error) co
         error = HResultMessage("Creating DXR temporal root", status);
         return false;
     }
+    std::vector<unsigned char> decodedDxil;
+    if (!DecodeDxilLibrary(Detail::DxrTemporalDenoiseDxil, sizeof(Detail::DxrTemporalDenoiseDxil),
+                           decodedDxil, "DXR temporal library", error))
+    {
+        return false;
+    }
     const D3D12_EXPORT_DESC entry{L"TemporalDenoiseRayGen", nullptr, D3D12_EXPORT_FLAG_NONE};
     const D3D12_DXIL_LIBRARY_DESC library{
-        {Detail::DxrTemporalDenoiseDxil, sizeof(Detail::DxrTemporalDenoiseDxil)}, 1, &entry};
+        {decodedDxil.data(), decodedDxil.size()}, 1, &entry};
     const D3D12_RAYTRACING_SHADER_CONFIG shader{0, 0};
     const D3D12_GLOBAL_ROOT_SIGNATURE global{root.Get()};
     const D3D12_RAYTRACING_PIPELINE_CONFIG recursion{1};
@@ -171,7 +177,7 @@ bool DxrRayTracingRHI::Impl::ReconstructTemporalNative(
     if (!finish())
         return false;
     clear.Reset();
-    constexpr uint32_t Batch = 16384;
+    constexpr uint32_t Batch = 262144;
     for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
     {
         if (cancelled() || !begin())
@@ -225,13 +231,10 @@ bool DxrRayTracingRHI::Impl::ReconstructTemporalNative(
         }
     }
     if (cancelled() || !begin())
+    {
         return false;
-    const D3D12_RESOURCE_BARRIER readable[] = {
-        TransitionBarrier(outputs[ColorOutput].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE),
-        TransitionBarrier(outputs[DisplayOutput].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE)};
-    commands->ResourceBarrier(UINT(std::size(readable)), readable);
+    }
+    // Buffers decay to COMMON after ExecuteCommandLists; CopyBufferRegion promotes COMMON -> COPY_SOURCE.
     commands->CopyBufferRegion(readback.Get(), 0, outputs[ColorOutput].Get(), 0, colorBytes);
     commands->CopyBufferRegion(readback.Get(), colorBytes, outputs[DisplayOutput].Get(), 0,
                                displayBytes);
@@ -271,11 +274,17 @@ bool DxrRayTracingRHI::Impl::EnsureGeometryGuides(std::string& error) const
         error = HResultMessage("Creating DXR geometry guide root", status);
         return false;
     }
+    std::vector<unsigned char> decodedDxil;
+    if (!DecodeDxilLibrary(Detail::DxrGeometryGuidesDxil, sizeof(Detail::DxrGeometryGuidesDxil),
+                           decodedDxil, "DXR geometry guides library", error))
+    {
+        return false;
+    }
     const D3D12_EXPORT_DESC exports[] = {
         {L"GenerateGeometryGuideRays", nullptr, D3D12_EXPORT_FLAG_NONE},
         {L"ResolveGeometryGuideHits", nullptr, D3D12_EXPORT_FLAG_NONE}};
     const D3D12_DXIL_LIBRARY_DESC library{
-        {Detail::DxrGeometryGuidesDxil, sizeof(Detail::DxrGeometryGuidesDxil)},
+        {decodedDxil.data(), decodedDxil.size()},
         UINT(std::size(exports)),
         exports};
     const D3D12_RAYTRACING_SHADER_CONFIG shader{0, 0};
@@ -489,10 +498,9 @@ bool DxrRayTracingRHI::Impl::GeometryGuideStage(GeometryGuideData::Controls cont
         }
     }
     if (cancelled() || !begin())
+    {
         return false;
-    const D3D12_RESOURCE_BARRIER readable = TransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
-    commands->ResourceBarrier(1, &readable);
+    }
     commands->CopyBufferRegion(readback.Get(), 0, output.Get(), 0, bytes);
     if (!finish())
         return false;
@@ -525,9 +533,15 @@ bool DxrRayTracingRHI::Impl::EnsureAdaptiveDenoise(std::string& error) const
         error = HResultMessage("Creating DXR allocation root", status);
         return false;
     }
+    std::vector<unsigned char> decodedDxil;
+    if (!DecodeDxilLibrary(Detail::DxrAdaptiveDenoiseDxil, sizeof(Detail::DxrAdaptiveDenoiseDxil),
+                           decodedDxil, "DXR adaptive allocation library", error))
+    {
+        return false;
+    }
     const D3D12_EXPORT_DESC entry{L"AdaptiveDenoiseRayGen", nullptr, D3D12_EXPORT_FLAG_NONE};
-    const D3D12_DXIL_LIBRARY_DESC library{{Detail::DxrAdaptiveDenoiseDxil,
-        sizeof(Detail::DxrAdaptiveDenoiseDxil)}, 1, &entry};
+    const D3D12_DXIL_LIBRARY_DESC library{{decodedDxil.data(),
+        decodedDxil.size()}, 1, &entry};
     const D3D12_RAYTRACING_SHADER_CONFIG shader{0, 0};
     const D3D12_GLOBAL_ROOT_SIGNATURE global{root.Get()};
     const D3D12_RAYTRACING_PIPELINE_CONFIG recursion{1};
@@ -593,7 +607,7 @@ bool DxrRayTracingRHI::Impl::AllocateDenoisedNative(const std::vector<AdaptiveRe
         error = HResultMessage("Creating DXR allocation commands", status);
         return false;
     }
-    constexpr uint32_t Batch = 16384;
+    constexpr uint32_t Batch = 262144;
     const uint32_t pixels = uint32_t(input.size());
     for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
     {
@@ -671,9 +685,15 @@ bool DxrRayTracingRHI::Impl::EnsureSpatialDenoise(std::string& error) const
         error = HResultMessage("Creating DXR reconstruction root", status);
         return false;
     }
+    std::vector<unsigned char> decodedDxil;
+    if (!DecodeDxilLibrary(Detail::DxrSpatialDenoiseDxil, sizeof(Detail::DxrSpatialDenoiseDxil),
+                           decodedDxil, "DXR spatial denoise library", error))
+    {
+        return false;
+    }
     const D3D12_EXPORT_DESC entry{L"SpatialDenoiseRayGen", nullptr, D3D12_EXPORT_FLAG_NONE};
     const D3D12_DXIL_LIBRARY_DESC library{
-        {Detail::DxrSpatialDenoiseDxil, sizeof(Detail::DxrSpatialDenoiseDxil)}, 1, &entry};
+        {decodedDxil.data(), decodedDxil.size()}, 1, &entry};
     // This ray-generation program reads the film directly; it traces no scene rays.
     const D3D12_RAYTRACING_SHADER_CONFIG shader{0, 0};
     const D3D12_GLOBAL_ROOT_SIGNATURE global{root.Get()};
@@ -893,33 +913,29 @@ bool DxrRayTracingRHI::Impl::ReconstructNative(const LinearFilm &film, const Ren
     controls.RelativePlaneScale = settings.Reconstruction.RelativePlaneScale;
     if (guides)
         controls.Flags |= R::GeometryGuidance;
-    constexpr uint32_t BatchPixels = 65536;
+    constexpr uint32_t BatchPixels = 262144;
     constexpr UINT ControlsRoot = 0, RawRoot = 1, PreviousRoot = 2, NextRoot = 3, ErrorRoot = 4,
                    DisplayRoot = 5;
     for (uint32_t pass = 0; pass < settings.Reconstruction.Passes; ++pass)
     {
         controls.Pass = pass;
+        if (cancellation() || !begin())
+        {
+            return false;
+        }
+        commands->SetComputeRootSignature(SpatialDenoiseRoot.Get());
+        commands->SetPipelineState1(SpatialDenoiseState.Get());
+        commands->SetComputeRootShaderResourceView(RawRoot, raw->GetGPUVirtualAddress());
+        commands->SetComputeRootShaderResourceView(PreviousRoot, previous->GetGPUVirtualAddress());
+        commands->SetComputeRootUnorderedAccessView(NextRoot, next->GetGPUVirtualAddress());
+        commands->SetComputeRootUnorderedAccessView(ErrorRoot, failures->GetGPUVirtualAddress());
+        commands->SetComputeRootUnorderedAccessView(DisplayRoot, display->GetGPUVirtualAddress());
         for (uint32_t first = 0; first < pixels; first += BatchPixels)
         {
-            if (cancellation() || !begin())
-                return false;
-            // Restore both scratch buffers to UAV after each level, so their roles can swap.
-            const D3D12_RESOURCE_BARRIER readable =
-                TransitionBarrier(previous.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            commands->ResourceBarrier(1, &readable);
             controls.Begin = first;
             controls.Count = std::min(BatchPixels, pixels - first);
-            commands->SetComputeRootSignature(SpatialDenoiseRoot.Get());
             commands->SetComputeRoot32BitConstants(ControlsRoot, sizeof(controls) / sizeof(uint32_t),
                                                    &controls, 0);
-            commands->SetComputeRootShaderResourceView(RawRoot, raw->GetGPUVirtualAddress());
-            commands->SetComputeRootShaderResourceView(PreviousRoot,
-                                                       previous->GetGPUVirtualAddress());
-            commands->SetComputeRootUnorderedAccessView(NextRoot, next->GetGPUVirtualAddress());
-            commands->SetComputeRootUnorderedAccessView(ErrorRoot, failures->GetGPUVirtualAddress());
-            commands->SetComputeRootUnorderedAccessView(DisplayRoot, display->GetGPUVirtualAddress());
-            commands->SetPipelineState1(SpatialDenoiseState.Get());
             D3D12_DISPATCH_RAYS_DESC dispatch{};
             dispatch.RayGenerationShaderRecord = {SpatialDenoiseTable->GetGPUVirtualAddress(),
                                                   ShaderRecordSize};
@@ -927,47 +943,40 @@ bool DxrRayTracingRHI::Impl::ReconstructNative(const LinearFilm &film, const Ren
             dispatch.Height = 1;
             dispatch.Depth = 1;
             commands->DispatchRays(&dispatch);
-            const D3D12_RESOURCE_BARRIER completed[] = {
-                UavBarrier(nullptr),
-                TransitionBarrier(previous.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  D3D12_RESOURCE_STATE_COPY_SOURCE)};
-            commands->ResourceBarrier(UINT(std::size(completed)), completed);
-            commands->CopyBufferRegion(readback.Get(), statusOffset, failures.Get(), 0, sizeof(zero));
-            const D3D12_RESOURCE_BARRIER restore = TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            commands->ResourceBarrier(1, &restore);
-            if (!finish())
-                return false;
-            void* data = nullptr;
-            const D3D12_RANGE read{SIZE_T(statusOffset), SIZE_T(statusOffset + sizeof(zero))},
-                noWrite{0, 0};
-            status = readback->Map(0, &read, &data);
-            if (FAILED(status))
-            {
-                error = HResultMessage("Reading DXR reconstruction diagnostics", status);
-                return false;
-            }
-            uint32_t flags = 0;
-            std::memcpy(&flags, static_cast<const uint8_t*>(data) + statusOffset, sizeof(flags));
-            readback->Unmap(0, &noWrite);
-            if (flags)
-            {
-                error = "DXR reconstruction encountered invalid controls or nonfinite radiance.";
-                return false;
-            }
+        }
+        const D3D12_RESOURCE_BARRIER completed[] = {
+            UavBarrier(nullptr),
+            TransitionBarrier(failures.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_COPY_SOURCE)};
+        commands->ResourceBarrier(UINT(std::size(completed)), completed);
+        commands->CopyBufferRegion(readback.Get(), statusOffset, failures.Get(), 0, sizeof(zero));
+        if (!finish())
+        {
+            return false;
+        }
+        void* data = nullptr;
+        const D3D12_RANGE read{SIZE_T(statusOffset), SIZE_T(statusOffset + sizeof(zero))},
+            noWrite{0, 0};
+        status = readback->Map(0, &read, &data);
+        if (FAILED(status))
+        {
+            error = HResultMessage("Reading DXR reconstruction diagnostics", status);
+            return false;
+        }
+        uint32_t flags = 0;
+        std::memcpy(&flags, static_cast<const uint8_t*>(data) + statusOffset, sizeof(flags));
+        readback->Unmap(0, &noWrite);
+        if (flags)
+        {
+            error = "DXR reconstruction encountered invalid controls or nonfinite radiance.";
+            return false;
         }
         std::swap(previous, next);
     }
     if (cancellation() || !begin())
+    {
         return false;
-    const D3D12_RESOURCE_BARRIER copies[] = {
-        TransitionBarrier(previous.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE),
-        TransitionBarrier(display.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE)};
-    commands->ResourceBarrier(UINT(std::size(copies)), copies);
+    }
     commands->CopyBufferRegion(readback.Get(), 0, previous.Get(), 0, colorBytes);
     commands->CopyBufferRegion(readback.Get(), colorBytes, display.Get(), 0, displayBytes);
     if (!finish())

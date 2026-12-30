@@ -430,23 +430,40 @@ double MetropolisRandom::Uniform()
     value ^= value >> MixShiftC;
     return double(value >> (GeneratorWordBits - DoubleMantissaBits)) * UnitDouble;
 }
-MetropolisPrimaryState ProposeMetropolis(const MetropolisPrimaryState& current, MetropolisRandom& random,
-                                         bool largeStep, double mutationScale)
+MetropolisPrimaryState ProposeMetropolisImpl(const MetropolisPrimaryState& current, MetropolisRandom& random,
+                                             bool largeStep, double mutationScale, uint32_t activeDimensions)
 {
-    MetropolisPrimaryState proposed;
-    for (uint32_t dimension = 0; dimension < MetropolisDimensions; ++dimension)
+    // Kelemen et al. (2002), "A Simple and Robust Mutation Strategy for the
+    // Metropolis Light Transport Algorithm": log-uniform multi-scale small steps
+    // restricted to the active bounce dimensions of the render configuration.
+    MetropolisPrimaryState proposed = current;
+    const uint32_t limit = std::min(activeDimensions, MetropolisDimensions);
+    const double s2 = std::max(1.0e-6, mutationScale);
+    const double s1 = std::min(s2, 1.0 / 1024.0);
+    const double logRatio = s2 > s1 ? -std::log(s2 / s1) : 0.0;
+    for (uint32_t dimension = 0; dimension < limit; ++dimension)
     {
         if (largeStep)
+        {
             proposed.Values[dimension] = random.Uniform();
+        }
         else
         {
-            const double radius = std::sqrt(-2 * std::log(1 - random.Uniform()));
-            const double perturbation = mutationScale * radius * std::cos(TwoPi * random.Uniform());
-            const double value = current.Values[dimension] + perturbation;
+            const double uScale = random.Uniform();
+            const double uSign = random.Uniform();
+            const double magnitude = s2 * std::exp(logRatio * uScale);
+            const double signedStep = uSign < 0.5 ? -magnitude : magnitude;
+            const double value = current.Values[dimension] + signedStep;
             proposed.Values[dimension] = value - std::floor(value);
         }
     }
     return proposed;
+}
+
+MetropolisPrimaryState ProposeMetropolis(const MetropolisPrimaryState& current, MetropolisRandom& random,
+                                         bool largeStep, double mutationScale)
+{
+    return ProposeMetropolisImpl(current, random, largeStep, mutationScale, MetropolisDimensions);
 }
 bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerator,
                        const PreparedEmissionScene& emitters, const CameraFrame& camera,
@@ -471,16 +488,22 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
     const Transport transport{scene, accelerator, emitters, camera, settings, statistics, cancellation};
     Arvo::RayTracing::MetropolisOptions options = settings.Metropolis;
     options.Seed ^= settings.SamplingSeed;
+    const uint32_t activeDimensions = std::min(
+        MetropolisDimensions,
+        MetropolisCameraDimensions + (settings.MaxReflectionBounces + 2u) * MetropolisVertexDimensions);
     std::vector<BootstrapEntry> bootstrap(options.BootstrapSamples);
     for (uint32_t begin = 0; begin < options.BootstrapSamples; begin += BootstrapBatch)
     {
         if ((cancellation && cancellation()))
+        {
             return false;
+        }
         dispatch(std::min(BootstrapBatch, options.BootstrapSamples - begin), [&](uint32_t lane) {
             Arvo::RayTracing::Cpu::BootstrapEntry& entry = bootstrap[begin + lane];
             entry.Seed = BootstrapDomain ^ (uint64_t(options.Seed) * GoldenIncrement + begin + lane);
             MetropolisRandom random{entry.Seed};
-            const Arvo::RayTracing::Cpu::MetropolisPrimaryState primary = ProposeMetropolis({}, random, true, options.MutationScale);
+            const Arvo::RayTracing::Cpu::MetropolisPrimaryState primary =
+                ProposeMetropolisImpl({}, random, true, options.MutationScale, activeDimensions);
             entry.Path = Evaluate(transport, primary);
         });
     }
@@ -509,7 +532,7 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
                 bootstrap.begin(), bootstrap.end(), choice,
                 [](double value, const BootstrapEntry& item) { return value < item.Cumulative; });
             MetropolisRandom replay{selected->Seed};
-            chain.Primary = ProposeMetropolis({}, replay, true, options.MutationScale);
+            chain.Primary = ProposeMetropolisImpl({}, replay, true, options.MutationScale, activeDimensions);
             chain.Path = selected->Path;
         }
     std::vector<PixelSum> pass(size_t(settings.Width) * settings.Height);
@@ -535,7 +558,7 @@ bool RenderMetropolisFrame(const Scene& scene, const SceneAccelerator& accelerat
                         return;
                     const bool large = chain.Random.Uniform() < options.LargeStepProbability;
                     Arvo::RayTracing::Cpu::MetropolisPrimaryState proposed =
-                        ProposeMetropolis(chain.Primary, chain.Random, large, options.MutationScale);
+                        ProposeMetropolisImpl(chain.Primary, chain.Random, large, options.MutationScale, activeDimensions);
                     const Arvo::RayTracing::Cpu::MetropolisPath path = Evaluate(transport, proposed);
                     if (!Valid(path))
                     {

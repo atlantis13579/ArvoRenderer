@@ -3,6 +3,7 @@
 #include "Maths/TriMesh.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
 
@@ -63,20 +64,20 @@ namespace Arvo::Maths
 		float rootEnter = 0.0f;
 		float rootExit = 0.0f;
 		++hit.AABBTestCount;
-		if (!m_Nodes.front().Bounds.IntersectRay(distanceRay, rootEnter, rootExit, options.MaximumDistance))
+		if (!m_Nodes.front().Bounds.IntersectNormalizedRay(distanceRay, rootEnter, rootExit, options.MaximumDistance))
 		{
 			return false;
 		}
 
-		std::vector<StackEntry> stack;
-		stack.reserve(64);
-		stack.push_back({ 0, rootEnter });
+		// BuildRecursive caps depth at 64, so one deferred sibling per level plus root fits in 65 slots.
+		std::array<StackEntry, 65> stack{};
+		std::size_t stackSize = 0;
+		stack[stackSize++] = { 0, rootEnter };
 		float closestDistance = options.MaximumDistance;
 		bool found = false;
-		while (!stack.empty())
+		while (stackSize > 0)
 		{
-			const StackEntry entry = stack.back();
-			stack.pop_back();
+			const StackEntry entry = stack[--stackSize];
 			if (entry.EnterDistance > closestDistance)
 			{
 				continue;
@@ -94,7 +95,7 @@ namespace Arvo::Maths
 					mesh.GetTriangle(triangleIndex, a, b, c);
 					++hit.TriangleTestCount;
 					RayTriangleHit triangleHit;
-					if (!IntersectRayTriangle(distanceRay, a, b, c, triangleHit, options.CullBackFaces,
+					if (!IntersectNormalizedRayTriangle(distanceRay, a, b, c, triangleHit, options.CullBackFaces,
 						options.MinimumDistance, closestDistance))
 					{
 						continue;
@@ -112,31 +113,49 @@ namespace Arvo::Maths
 			float rightEnter = 0.0f;
 			float rightExit = 0.0f;
 			++hit.AABBTestCount;
-			const bool hitLeft = m_Nodes[node.Left].Bounds.IntersectRay(
+			const bool hitLeft = m_Nodes[node.Left].Bounds.IntersectNormalizedRay(
 				distanceRay, leftEnter, leftExit, closestDistance);
 			++hit.AABBTestCount;
-			const bool hitRight = m_Nodes[node.Right].Bounds.IntersectRay(
+			const bool hitRight = m_Nodes[node.Right].Bounds.IntersectNormalizedRay(
 				distanceRay, rightEnter, rightExit, closestDistance);
 			if (hitLeft && hitRight)
 			{
 				if (leftEnter <= rightEnter)
 				{
-					stack.push_back({ node.Right, rightEnter });
-					stack.push_back({ node.Left, leftEnter });
+					if (stackSize < stack.size())
+					{
+						stack[stackSize++] = { node.Right, rightEnter };
+					}
+					if (stackSize < stack.size())
+					{
+						stack[stackSize++] = { node.Left, leftEnter };
+					}
 				}
 				else
 				{
-					stack.push_back({ node.Left, leftEnter });
-					stack.push_back({ node.Right, rightEnter });
+					if (stackSize < stack.size())
+					{
+						stack[stackSize++] = { node.Left, leftEnter };
+					}
+					if (stackSize < stack.size())
+					{
+						stack[stackSize++] = { node.Right, rightEnter };
+					}
 				}
 			}
 			else if (hitLeft)
 			{
-				stack.push_back({ node.Left, leftEnter });
+				if (stackSize < stack.size())
+				{
+					stack[stackSize++] = { node.Left, leftEnter };
+				}
 			}
 			else if (hitRight)
 			{
-				stack.push_back({ node.Right, rightEnter });
+				if (stackSize < stack.size())
+				{
+					stack[stackSize++] = { node.Right, rightEnter };
+				}
 			}
 		}
 		return found;

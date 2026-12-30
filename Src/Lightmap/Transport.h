@@ -152,41 +152,103 @@ ARVO_LM_HD inline V Environment(const Scene& job,V direction)
            (ReadEnvironmentTexel(job, face, side, ix, iy + 1) * (1 - fx) +
             ReadEnvironmentTexel(job, face, side, ix + 1, iy + 1) * fx) * fy;
 }
-struct Surface { V Position,Normal,Geometric,Albedo,Emission; bool Accepted=true; };
-ARVO_LM_HD inline Surface Evaluate(const Scene& job,const Triangle& triangle,V weights,bool back=false)
+struct Surface
 {
-    const Vertex* corners=reinterpret_cast<const Vertex*>(&triangle.Corners);
-    const Vertex& a=corners[0]; const Vertex& b=corners[1]; const Vertex& c=corners[2];
-    const Material& m=job.Materials[triangle.Material];
-    const Vec2 uv{a.UV.X*weights.X+b.UV.X*weights.Y+c.UV.X*weights.Z,a.UV.Y*weights.X+b.UV.Y*weights.Y+c.UV.Y*weights.Z};
-    const Vec4 texture=Sample(job,m.Diffuse,uv,true);
-    V color=RGB(a.Color)*weights.X+RGB(b.Color)*weights.Y+RGB(c.Color)*weights.Z;
-    const float alpha=(a.Color.W*weights.X+b.Color.W*weights.Y+c.Color.W*weights.Z)*m.Base.W*texture.W*Sample(job,m.Opacity,uv,false).X;
-    Surface s; s.Accepted=alpha>=m.AlphaCutoff;
-    const V e1=Vector(b.Position)-Vector(a.Position),e2=Vector(c.Position)-Vector(a.Position);
-    s.Position=Vector(a.Position)*weights.X+Vector(b.Position)*weights.Y+Vector(c.Position)*weights.Z;
-    s.Geometric=Unit(Cross(e1,e2))*(back?-1.f:1.f);
-    s.Normal=Unit(Vector(a.Normal)*weights.X+Vector(b.Normal)*weights.Y+Vector(c.Normal)*weights.Z,s.Geometric)*(back?-1.f:1.f);
-    if(Dot(s.Normal,s.Geometric)<0)
-        s.Normal=-s.Normal;
-    if(m.Normal!=Missing)
+    V Position;
+    V Normal;
+    V Geometric;
+    V Albedo;
+    V Emission;
+    bool Accepted = true;
+    bool FrontFace = true;
+};
+
+ARVO_LM_HD inline bool IsTriangleAccepted(const Scene& job, const Triangle& triangle, V weights)
+{
+    const Material& m = job.Materials[triangle.Material];
+    const Vertex* corners = reinterpret_cast<const Vertex*>(&triangle.Corners);
+    const Vertex& a = corners[0];
+    const Vertex& b = corners[1];
+    const Vertex& c = corners[2];
+    if (m.AlphaCutoff <= 0.0f && m.Base.W >= 0.0f &&
+        a.Color.W >= 0.0f && b.Color.W >= 0.0f && c.Color.W >= 0.0f)
     {
-        const Vec2 d1{b.UV.X-a.UV.X,a.UV.Y-b.UV.Y},d2{c.UV.X-a.UV.X,a.UV.Y-c.UV.Y};
-        const float determinant=d1.X*d2.Y-d1.Y*d2.X;
-        if(fabsf(determinant)>1e-8f)
+        return true;
+    }
+    const Vec2 uv{
+        a.UV.X * weights.X + b.UV.X * weights.Y + c.UV.X * weights.Z,
+        a.UV.Y * weights.X + b.UV.Y * weights.Y + c.UV.Y * weights.Z};
+    const Vec4 texture = Sample(job, m.Diffuse, uv, true);
+    const float alpha =
+        (a.Color.W * weights.X + b.Color.W * weights.Y + c.Color.W * weights.Z) *
+        m.Base.W * texture.W * Sample(job, m.Opacity, uv, false).X;
+    return alpha >= m.AlphaCutoff;
+}
+
+ARVO_LM_HD inline V ClampShadingNormal(V normal, V geometric)
+{
+    const float cosine = Dot(normal, geometric);
+    if (cosine >= 1.0e-3f)
+    {
+        return normal;
+    }
+    const V clamped = normal - geometric * Min(0.0f, cosine) + geometric * 1.0e-3f;
+    return Unit(clamped, geometric);
+}
+
+ARVO_LM_HD inline Surface Evaluate(const Scene& job, const Triangle& triangle, V weights, bool back = false)
+{
+    const Vertex* corners = reinterpret_cast<const Vertex*>(&triangle.Corners);
+    const Vertex& a = corners[0];
+    const Vertex& b = corners[1];
+    const Vertex& c = corners[2];
+    const Material& m = job.Materials[triangle.Material];
+    const Vec2 uv{
+        a.UV.X * weights.X + b.UV.X * weights.Y + c.UV.X * weights.Z,
+        a.UV.Y * weights.X + b.UV.Y * weights.Y + c.UV.Y * weights.Z};
+    const Vec4 texture = Sample(job, m.Diffuse, uv, true);
+    V color = RGB(a.Color) * weights.X + RGB(b.Color) * weights.Y + RGB(c.Color) * weights.Z;
+    const float alpha =
+        (a.Color.W * weights.X + b.Color.W * weights.Y + c.Color.W * weights.Z) *
+        m.Base.W * texture.W * Sample(job, m.Opacity, uv, false).X;
+    Surface s;
+    s.Accepted = alpha >= m.AlphaCutoff;
+    s.FrontFace = !back;
+    const V e1 = Vector(b.Position) - Vector(a.Position);
+    const V e2 = Vector(c.Position) - Vector(a.Position);
+    s.Position = Vector(a.Position) * weights.X + Vector(b.Position) * weights.Y + Vector(c.Position) * weights.Z;
+    s.Geometric = Unit(Cross(e1, e2)) * (back ? -1.0f : 1.0f);
+    s.Normal = Unit(
+        Vector(a.Normal) * weights.X + Vector(b.Normal) * weights.Y + Vector(c.Normal) * weights.Z,
+        s.Geometric) * (back ? -1.0f : 1.0f);
+    if (Dot(s.Normal, s.Geometric) < 0.0f)
+    {
+        s.Normal = -s.Normal;
+    }
+    s.Normal = ClampShadingNormal(s.Normal, s.Geometric);
+    if (m.Normal != Missing)
+    {
+        const Vec2 d1{b.UV.X - a.UV.X, a.UV.Y - b.UV.Y};
+        const Vec2 d2{c.UV.X - a.UV.X, a.UV.Y - c.UV.Y};
+        const float determinant = d1.X * d2.Y - d1.Y * d2.X;
+        if (fabsf(determinant) > 1.0e-8f)
         {
-            V t=(e1*d2.Y-e2*d1.Y)/determinant,bt=(e2*d1.X-e1*d2.X)/determinant;
-            t=Unit(t-s.Normal*Dot(t,s.Normal)); bt=Cross(s.Normal,t)*(Dot(Cross(s.Normal,t),bt)<0?-1.f:1.f);
-            const Vec4 map=Sample(job,m.Normal,uv,false);
-            const V mapped=Unit(t*(2*map.X-1)+bt*(2*map.Y-1)+s.Normal*(2*map.Z-1),s.Normal);
-            if(Dot(mapped,s.Geometric)>0)
-                s.Normal=mapped;
+            V t = (e1 * d2.Y - e2 * d1.Y) / determinant;
+            V bt = (e2 * d1.X - e1 * d2.X) / determinant;
+            t = Unit(t - s.Normal * Dot(t, s.Normal));
+            bt = Cross(s.Normal, t) * (Dot(Cross(s.Normal, t), bt) < 0.0f ? -1.0f : 1.0f);
+            const Vec4 map = Sample(job, m.Normal, uv, false);
+            const V mapped = Unit(
+                t * (2.0f * map.X - 1.0f) + bt * (2.0f * map.Y - 1.0f) + s.Normal * (2.0f * map.Z - 1.0f),
+                s.Normal);
+            s.Normal = ClampShadingNormal(mapped, s.Geometric);
         }
     }
-    const float metallic=Clamp(m.Metallic*Sample(job,m.MetallicMap,uv,false).Z,0.f,1.f);
-    color=Mul(Mul(color,RGB(m.Base)),RGB(texture))*(m.DiffuseScale*(1-metallic));
-    s.Albedo={Clamp(color.X,0.f,1.f),Clamp(color.Y,0.f,1.f),Clamp(color.Z,0.f,1.f)};
-    s.Emission=Vector(m.Emission); return s;
+    const float metallic = Clamp(m.Metallic * Sample(job, m.MetallicMap, uv, false).Z, 0.0f, 1.0f);
+    color = Mul(Mul(color, RGB(m.Base)), RGB(texture)) * (m.DiffuseScale * (1.0f - metallic));
+    s.Albedo = {Clamp(color.X, 0.0f, 1.0f), Clamp(color.Y, 0.0f, 1.0f), Clamp(color.Z, 0.0f, 1.0f)};
+    s.Emission = Vector(m.Emission);
+    return s;
 }
 struct Bounds
 {
@@ -266,35 +328,41 @@ ARVO_LM_HD inline bool CheckTriangle(const Scene& scene,uint32_t id,V o,V d,floa
     return true;
 }
 #if defined(ARVO_OPTIX) && defined(__CUDACC__)
-__device__ uint32_t ClosestTriangle(V o,V d,float near,float far);
+__device__ uint32_t ClosestTriangle(V o, V d, float near, float far, bool shadow);
 #endif
 // Rejected alpha hits never shorten the traversal interval.
-ARVO_LM_HD inline bool Trace(const Scene& scene,V o,V d,float near,float far,Surface& surface,bool shadow=false)
+ARVO_LM_HD inline bool Trace(const Scene& scene, V o, V d, float near, float far,
+                             Surface& surface, bool shadow = false, float* outDistance = nullptr)
 {
-    if(!scene.Nodes.Count || near>=far)
+    if (!scene.Nodes.Count || near >= far)
     {
         return false;
     }
-    uint32_t closest=Missing;
-    float distance=far;
+    uint32_t closest = Missing;
+    float distance = far;
 #if defined(ARVO_OPTIX) && defined(__CUDA_ARCH__)
-    const uint32_t first=ClosestTriangle(o,d,near,far);
-    if(first==Missing)
+    const uint32_t first = ClosestTriangle(o, d, near, far, shadow);
+    if (first == Missing)
     {
         return false;
     }
-    if(CheckTriangle(scene,first,o,d,near,far,shadow,distance,closest,surface))
+    if (CheckTriangle(scene, first, o, d, near, far, shadow, distance, closest, surface))
     {
+        if (outDistance != nullptr)
+        {
+            *outDistance = distance;
+        }
         return true;
     }
-    // A cutout or non-shadow-casting surface can hide another triangle.
+    // Hardware any-hit filters cutouts and non-shadow-casters; software BVH remains a watertight edge fallback.
 #endif
-    uint32_t stack[64],count=1;
-    stack[0]=0;
-    while(count)
+    uint32_t stack[64];
+    uint32_t count = 1;
+    stack[0] = 0;
+    while (count)
     {
-        const Node& node=scene.Nodes[stack[--count]];
-        if(!node.Box.Hit(o,d,near,distance))
+        const Node& node = scene.Nodes[stack[--count]];
+        if (!node.Box.Hit(o, d, near, distance))
         {
             continue;
         }
@@ -304,16 +372,24 @@ ARVO_LM_HD inline bool Trace(const Scene& scene,V o,V d,float near,float far,Sur
             stack[count++] = node.Right;
             continue;
         }
-        for(uint32_t i=0;i<node.Count;++i)
+        for (uint32_t i = 0; i < node.Count; ++i)
         {
-            const uint32_t id=scene.Order[node.Begin+i];
-            if(CheckTriangle(scene,id,o,d,near,far,shadow,distance,closest,surface) && shadow)
+            const uint32_t id = scene.Order[node.Begin + i];
+            if (CheckTriangle(scene, id, o, d, near, far, shadow, distance, closest, surface) && shadow)
             {
+                if (outDistance != nullptr)
+                {
+                    *outDistance = distance;
+                }
                 return true;
             }
         }
     }
-    return closest!=Missing;
+    if (closest != Missing && outDistance != nullptr)
+    {
+        *outDistance = distance;
+    }
+    return closest != Missing;
 }
 ARVO_LM_HD inline V Direct(const Scene& job,const Surface& s,Random& random)
 {
@@ -377,37 +453,62 @@ ARVO_LM_HD inline V Direct(const Scene& job,const Surface& s,Random& random)
     }
     return result;
 }
-ARVO_LM_HD inline V Integrate(const Scene& job,Surface receiver,Random& random)
+ARVO_LM_HD inline V Integrate(const Scene& job, Surface receiver, Random& random)
 {
-    V radiance=job.Options.IndirectOnly?V():Direct(job,receiver,random);
-    V throughput(1,1,1); Surface current=receiver;
-    for(uint32_t bounce=0;bounce<=job.Options.Bounces;++bounce)
+    if (job.Options.Bounces == 0 && job.Options.IndirectOnly != 0)
     {
-        const V direction=Hemisphere(current.Normal,random);
-        if(Dot(current.Geometric,direction)<=0)
-            break;
-        Surface hit;
-        if(!Trace(job,current.Position+current.Geometric*job.Options.Bias,direction,job.Options.Bias*0.1f,1e30f,hit))
+        return V();
+    }
+    V radiance = job.Options.IndirectOnly ? V() : Direct(job, receiver, random);
+    V throughput(1.0f, 1.0f, 1.0f);
+    Surface current = receiver;
+    for (uint32_t bounce = 0; bounce <= job.Options.Bounces; ++bounce)
+    {
+        V direction = Hemisphere(current.Normal, random);
+        const float geometricCosine = Dot(current.Geometric, direction);
+        if (geometricCosine <= 0.0f)
         {
-            if(bounce>0 || !job.Options.IndirectOnly)
-                radiance=radiance+Mul(throughput,Environment(job,direction));
+            // Fold grazing sub-horizon samples across the geometric plane so tilted
+            // shading normals remain above both horizons without losing furnace energy.
+            direction = direction - current.Geometric * (2.0f * geometricCosine);
+        }
+        if (Dot(current.Geometric, direction) <= 1.0e-4f)
+        {
+            direction = Unit(direction + current.Geometric * 1.0e-3f, current.Geometric);
+        }
+        Surface hit;
+        if (!Trace(job, current.Position + current.Geometric * job.Options.Bias, direction, job.Options.Bias * 0.1f, 1.0e30f, hit))
+        {
+            if (bounce > 0 || !job.Options.IndirectOnly)
+            {
+                radiance = radiance + Mul(throughput, Environment(job, direction));
+            }
             break;
         }
-        radiance=radiance+Mul(throughput,hit.Emission);
-        if(bounce==job.Options.Bounces)
+        if (bounce > 0 || !job.Options.IndirectOnly)
+        {
+            radiance = radiance + Mul(throughput, hit.Emission);
+        }
+        if (bounce == job.Options.Bounces)
+        {
             break;
-        radiance=radiance+Mul(Mul(throughput,hit.Albedo),Direct(job,hit,random));
-        throughput=Mul(throughput,hit.Albedo);
-        if(Max(throughput)==0)
+        }
+        radiance = radiance + Mul(Mul(throughput, hit.Albedo), Direct(job, hit, random));
+        throughput = Mul(throughput, hit.Albedo);
+        if (Max(throughput) == 0.0f)
+        {
             break;
+        }
         if (bounce >= 2)
         {
             const float survive = Clamp(Max(throughput), 0.05f, 0.95f);
             if (random.Next() >= survive)
+            {
                 break;
+            }
             throughput = throughput / survive;
         }
-        current=hit;
+        current = hit;
     }
     return radiance;
 }
@@ -429,24 +530,139 @@ struct BakeLaunch
     uint32_t First,End;
 };
 #endif
-ARVO_LM_HD inline void SampleRange(const Scene& scene,const Footprint& task,uint32_t first,uint32_t end,Estimate& result)
+ARVO_LM_HD inline float ComputeReceiverTexelWorldSize(const Scene& scene, const Receiver& receiver)
 {
-    for(uint32_t sample=first;sample<end;++sample)
+    const Vertex* corners = reinterpret_cast<const Vertex*>(&receiver.Surface.Corners);
+    const V a = Vector(corners[0].Position);
+    const V e1 = Vector(corners[1].Position) - a;
+    const V e2 = Vector(corners[2].Position) - a;
+    const V crossWorld = Cross(e1, e2);
+    const float worldArea2 = sqrtf(Dot(crossWorld, crossWorld));
+    const float uvArea2 = fabsf(
+        (receiver.UV[1].X - receiver.UV[0].X) * (receiver.UV[2].Y - receiver.UV[0].Y) -
+        (receiver.UV[1].Y - receiver.UV[0].Y) * (receiver.UV[2].X - receiver.UV[0].X));
+    const float resolution = float(scene.Options.Resolution);
+    const float texelCoverage = uvArea2 * resolution * resolution;
+    if (texelCoverage > 1.0e-12f)
+    {
+        return sqrtf(worldArea2 / texelCoverage);
+    }
+    return sqrtf(Max(worldArea2, 0.0f));
+}
+
+ARVO_LM_HD inline bool IsEnclosedInteriorSample(const Scene& scene, const Surface& surface, float closeLimit)
+{
+    if (!scene.Nodes.Count)
+    {
+        return false;
+    }
+    const V n = surface.Geometric;
+    const V tangent = Unit(Cross(fabsf(n.Y) < 0.999f ? V(0.0f, 1.0f, 0.0f) : V(1.0f, 0.0f, 0.0f), n));
+    const V bitangent = Cross(n, tangent);
+    constexpr float Horizontal = 0.8660254f;
+    constexpr float Vertical = 0.5f;
+    const V directions[5] = {
+        n,
+        tangent * Horizontal + n * Vertical,
+        tangent * (-Horizontal) + n * Vertical,
+        bitangent * Horizontal + n * Vertical,
+        bitangent * (-Horizontal) + n * Vertical};
+    const V origin = surface.Position + n * scene.Options.Bias;
+    const float nearDistance = scene.Options.Bias * 0.1f;
+    uint32_t backFaceHits = 0;
+    uint32_t closeBackFaceHits = 0;
+    for (uint32_t index = 0; index < 5; ++index)
+    {
+        Surface probeHit;
+        float hitDistance = 1.0e30f;
+        if (Trace(scene, origin, directions[index], nearDistance, 1.0e30f, probeHit, false, &hitDistance) &&
+            !probeHit.FrontFace)
+        {
+            ++backFaceHits;
+            if (hitDistance <= closeLimit)
+            {
+                ++closeBackFaceHits;
+            }
+        }
+    }
+    return closeBackFaceHits > 0 && backFaceHits >= 3;
+}
+
+ARVO_LM_HD inline bool FootprintHasExteriorSample(
+    const Scene& scene,
+    const Footprint& task,
+    const Triangle& triangle,
+    float closeLimit)
+{
+    const uint32_t vertexCount = task.Fans + 2;
+    for (uint32_t index = 0; index < vertexCount && index < 7; ++index)
+    {
+        const Surface corner = Evaluate(scene, triangle, task.Weights[index]);
+        if (corner.Accepted && !IsEnclosedInteriorSample(scene, corner, closeLimit))
+        {
+            return true;
+        }
+    }
+    for (uint32_t fan = 0; fan < task.Fans && fan + 2 < 7; ++fan)
+    {
+        const V centroid = (task.Weights[0] + task.Weights[fan + 1] + task.Weights[fan + 2]) * (1.0f / 3.0f);
+        const Surface center = Evaluate(scene, triangle, centroid);
+        if (center.Accepted && !IsEnclosedInteriorSample(scene, center, closeLimit))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+ARVO_LM_HD inline void SampleRange(const Scene& scene, const Footprint& task, uint32_t first, uint32_t end, Estimate& result)
+{
+    const Receiver& receiver = scene.Receivers[task.ReceiverIndex];
+    const Triangle& triangle = receiver.Surface;
+    const float texelSize = ComputeReceiverTexelWorldSize(scene, receiver);
+    const float closeLimit = Max(texelSize * 4.0f, scene.Options.Bias * 64.0f);
+    int exteriorKnown = -1;
+    for (uint32_t sample = first; sample < end; ++sample)
     {
         // Independent sample streams allow bounded CUDA launches without changing results.
-        Random random{uint64_t(scene.Options.Seed)^((uint64_t(task.ReceiverIndex)+1)*0x9e3779b97f4a7c15ull)^task.Pixel^((uint64_t(sample)+1)*0xd1b54a32d192ed03ull)};
-        const double pick=random.Next()*task.Area; uint32_t fan=0;
-        while(fan+1<task.Fans && pick>=task.Cumulative[fan])
+        Random random{
+            uint64_t(scene.Options.Seed) ^
+            ((uint64_t(task.ReceiverIndex) + 1) * 0x9e3779b97f4a7c15ull) ^
+            task.Pixel ^
+            ((uint64_t(sample) + 1) * 0xd1b54a32d192ed03ull)};
+        const double pick = random.Next() * task.Area;
+        uint32_t fan = 0;
+        while (fan + 1 < task.Fans && pick >= task.Cumulative[fan])
+        {
             ++fan;
-        const float root=sqrtf(random.Next()),v=random.Next();
-        const V w=task.Weights[0]*(1-root)+task.Weights[fan+1]*(root*(1-v))+task.Weights[fan+2]*(root*v);
-        const Triangle& triangle=scene.Receivers[task.ReceiverIndex].Surface;
-        const Surface surface=Evaluate(scene,triangle,w);
-        if(!surface.Accepted)
+        }
+        const float root = sqrtf(random.Next());
+        const float v = random.Next();
+        const V w = task.Weights[0] * (1.0f - root) +
+            task.Weights[fan + 1] * (root * (1.0f - v)) +
+            task.Weights[fan + 2] * (root * v);
+        const Surface surface = Evaluate(scene, triangle, w);
+        if (!surface.Accepted)
+        {
             continue;
-        ++result.Accepted; result.Front=result.Front+Integrate(scene,surface,random);
-        if(scene.Options.BackFaces)
-            result.Back=result.Back+Integrate(scene,Evaluate(scene,triangle,w,true),random);
+        }
+        if (IsEnclosedInteriorSample(scene, surface, closeLimit))
+        {
+            if (exteriorKnown < 0)
+            {
+                exteriorKnown = FootprintHasExteriorSample(scene, task, triangle, closeLimit) ? 1 : 0;
+            }
+            if (exteriorKnown > 0)
+            {
+                continue;
+            }
+        }
+        ++result.Accepted;
+        result.Front = result.Front + Integrate(scene, surface, random);
+        if (scene.Options.BackFaces)
+        {
+            result.Back = result.Back + Integrate(scene, Evaluate(scene, triangle, w, true), random);
+        }
     }
 }
 }

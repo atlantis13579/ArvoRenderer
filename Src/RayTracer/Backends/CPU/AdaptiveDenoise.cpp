@@ -42,7 +42,7 @@ uint32_t DenoisedSampleBudget(const AdaptiveReconstructionData::Pixel& p,
     const double biasSquared = std::max(0.0, (filteredA - meanA) * (filteredB - meanB));
     const double predictedVariance = double(p.SamplesA) * (filteredVariance + biasSquared);
     const double allocationVariance =
-        std::clamp(predictedVariance, rawVariance * double(c.MinimumVarianceFraction), rawVariance);
+        std::max(predictedVariance, rawVariance * double(c.MinimumVarianceFraction));
     const double tolerance = double(c.AbsoluteError) + double(c.RelativeError) * (meanA + meanB) / 2;
     const double required = allocationVariance / (tolerance * tolerance);
     if (!std::isfinite(required))

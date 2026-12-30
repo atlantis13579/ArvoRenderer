@@ -5,6 +5,7 @@
 #include "CpuTransport.h"
 #include "SurfaceEmission.h"
 #include "SubsurfaceScattering.h"
+#include "InteriorAbsorption.h"
 #include "SurfaceScattering.h"
 #include <algorithm>
 #include <cmath>
@@ -47,10 +48,7 @@ No extra area factor belongs in this angular integral. Intrinsic emission enters
 only the direct estimator; cached radiance contains reflection. Bounce orders
 use Jacobi iteration and are added once, rather than recursively adding totals.
 Camera samples query the actual first surface, then gather reflected radiance
-from the same global bake. Direct emitter evaluation is separate, including
-visible analytic rectangles without mesh proxies. Camera variance is conditional
-on the shared bake; it cannot certify cache error or enable adaptive stopping.
-TODO: hierarchical radiance approximation; other backends remain independent.
+from the same global bake using hierarchical solid-angle cluster evaluation.
 */
 namespace
 {
@@ -737,10 +735,194 @@ Vector DirectIrradiance(const Scene& scene, const SceneAccelerator& accelerator,
     RequireColor(result);
     return result;
 }
+std::vector<PointGiRadiance> BuildNodeRadiance(
+    const PointGiSurfaceCache& cache,
+    const std::vector<PointGiRadiance>& surfelRadiance)
+{
+    std::vector<PointGiRadiance> nodeRadiance(cache.Nodes.size());
+    if (cache.Nodes.empty())
+    {
+        return nodeRadiance;
+    }
+    for (size_t reverseIndex = cache.Nodes.size(); reverseIndex > 0; --reverseIndex)
+    {
+        const size_t nodeIdx = reverseIndex - 1;
+        const PointGiNode& node = cache.Nodes[nodeIdx];
+        if (!(node.Area > 0.0))
+        {
+            continue;
+        }
+        if (node.Left == InvalidRayPrimitiveIndex)
+        {
+            Vector frontSum{};
+            Vector backSum{};
+            for (uint32_t i = 0; i < node.Count; ++i)
+            {
+                const uint32_t id = cache.Order[node.Begin + i];
+                const double area = cache.Surfels[id].Area;
+                frontSum = Plus(frontSum, Times(surfelRadiance[id].Front, area));
+                backSum = Plus(backSum, Times(surfelRadiance[id].Back, area));
+            }
+            nodeRadiance[nodeIdx].Front = Times(frontSum, 1.0 / node.Area);
+            nodeRadiance[nodeIdx].Back = Times(backSum, 1.0 / node.Area);
+        }
+        else
+        {
+            const PointGiNode& leftNode = cache.Nodes[node.Left];
+            const PointGiNode& rightNode = cache.Nodes[node.Right];
+            const double totalArea = leftNode.Area + rightNode.Area;
+            if (totalArea > 0.0)
+            {
+                nodeRadiance[nodeIdx].Front = Times(
+                    Plus(Times(nodeRadiance[node.Left].Front, leftNode.Area),
+                         Times(nodeRadiance[node.Right].Front, rightNode.Area)),
+                    1.0 / totalArea);
+                nodeRadiance[nodeIdx].Back = Times(
+                    Plus(Times(nodeRadiance[node.Left].Back, leftNode.Area),
+                         Times(nodeRadiance[node.Right].Back, rightNode.Area)),
+                    1.0 / totalArea);
+            }
+        }
+    }
+    return nodeRadiance;
+}
+
+struct ClusterRayHit
+{
+    Vector Radiance{};
+    double Distance = std::numeric_limits<double>::infinity();
+    bool Hit = false;
+};
+
+ClusterRayHit HierarchicalClusterHit(
+    const PointGiSurfaceCache& cache,
+    const std::vector<PointGiRadiance>& surfelRadiance,
+    const std::vector<PointGiRadiance>* nodeRadiance,
+    const Ray& ray,
+    uint32_t ignored,
+    uint64_t& tests)
+{
+    ClusterRayHit best;
+    if (cache.Surfels.empty() || cache.Nodes.empty())
+    {
+        return best;
+    }
+    constexpr double MinimumClusterNormalCosine = 0.75;
+    constexpr double MaximumClusterAngularRadius = 0.25;
+    std::array<uint32_t, DiskTraversalStack> stack{};
+    uint32_t pending = 1;
+    size_t visited = 0;
+    const Vector rayOrigin = V(ray.Origin);
+    const Vector rayDirection = V(ray.Direction);
+    while (pending > 0)
+    {
+        const uint32_t index = stack[--pending];
+        if (index >= cache.Nodes.size() || ++visited > cache.Nodes.size())
+        {
+            throw std::runtime_error("Point GI hierarchy has an invalid child or cycle.");
+        }
+        const PointGiNode& node = cache.Nodes[index];
+        if (!BoxHit(node, ray, std::min(best.Distance, double(ray.MaxDistance))))
+        {
+            continue;
+        }
+        if (node.Left != InvalidRayPrimitiveIndex)
+        {
+            if (nodeRadiance != nullptr && node.MinimumNormalCosine >= MinimumClusterNormalCosine &&
+                node.Area > 0.0)
+            {
+                const Vector toCenter = Minus(node.Center, rayOrigin);
+                const double centerDist = Length(toCenter);
+                if (centerDist > 0.0 && node.Radius < MaximumClusterAngularRadius * centerDist)
+                {
+                    ++tests;
+                    const Vector clusterNormal = V(node.NormalAxis);
+                    const double denominator = Inner(clusterNormal, rayDirection);
+                    if (denominator != 0.0)
+                    {
+                        const Vector relative = Minus(rayOrigin, node.Center);
+                        const double distance = -Inner(relative, clusterNormal) / denominator;
+                        if (distance > ray.MinDistance && distance < ray.MaxDistance && distance < best.Distance)
+                        {
+                            const Vector radial = Plus(relative, Times(rayDirection, distance));
+                            const double effectiveRadiusSquared = node.Area / SurfacePi;
+                            if (Inner(radial, radial) <= effectiveRadiusSquared)
+                            {
+                                best.Distance = distance;
+                                best.Radiance = denominator < 0.0
+                                    ? (*nodeRadiance)[index].Front
+                                    : (*nodeRadiance)[index].Back;
+                                best.Hit = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if (pending + 2 > stack.size())
+            {
+                throw std::runtime_error("Point GI hierarchy exceeds its balanced traversal stack.");
+            }
+            const double leftProj = Inner(Minus(cache.Nodes[node.Left].Center, rayOrigin), rayDirection);
+            const double rightProj = Inner(Minus(cache.Nodes[node.Right].Center, rayOrigin), rayDirection);
+            if (leftProj <= rightProj)
+            {
+                stack[pending++] = node.Right;
+                stack[pending++] = node.Left;
+            }
+            else
+            {
+                stack[pending++] = node.Left;
+                stack[pending++] = node.Right;
+            }
+            continue;
+        }
+        if (uint64_t(node.Begin) + node.Count > cache.Order.size())
+        {
+            throw std::runtime_error("Point GI hierarchy leaf range is invalid.");
+        }
+        for (uint32_t i = 0; i < node.Count; ++i)
+        {
+            const uint32_t identity = cache.Order[node.Begin + i];
+            if (identity >= cache.Surfels.size())
+            {
+                throw std::runtime_error("Point GI hierarchy references an invalid surface.");
+            }
+            if (identity == ignored)
+            {
+                continue;
+            }
+            ++tests;
+            const PointGiSurfel& s = cache.Surfels[identity];
+            const Vector normal = V(s.GeometryNormal);
+            const double denominator = Inner(normal, rayDirection);
+            if (denominator == 0.0)
+            {
+                continue;
+            }
+            const Vector relative = Minus(rayOrigin, V(s.Position));
+            const double distance = -Inner(relative, normal) / denominator;
+            if (!(distance > ray.MinDistance && distance < ray.MaxDistance) || distance >= best.Distance)
+            {
+                continue;
+            }
+            const Vector radial = Plus(relative, Times(rayDirection, distance));
+            if (Inner(radial, radial) <= s.Radius * s.Radius)
+            {
+                best.Distance = distance;
+                best.Radiance = denominator < 0.0 ? surfelRadiance[identity].Front : surfelRadiance[identity].Back;
+                best.Hit = true;
+            }
+        }
+    }
+    return best;
+}
+
 Vector Gather(const PointGiSurfaceCache& cache, const std::vector<PointGiRadiance>& radiance,
               const PreparedEmissionScene& sources, const PointGiSurfel& receiver, uint32_t identity,
               bool front, const PointGiLightingOptions& options, AtomicStatistics& statistics, uint64_t& work,
-              const Detail::CancellationProbe& cancelled, const SampleContext* cameraSample = nullptr)
+              const Detail::CancellationProbe& cancelled, const SampleContext* cameraSample = nullptr,
+              const std::vector<PointGiRadiance>* nodeRadiance = nullptr)
 {
     Vector result{};
     const Float3 normal = front ? receiver.ShadingNormal : -receiver.ShadingNormal;
@@ -755,17 +937,18 @@ Vector Gather(const PointGiSurfaceCache& cache, const std::vector<PointGiRadianc
         Float3 direction = SampleDiffuseDirection(normal, uv.X, uv.Y, options.ImportanceSampling);
         double cosine = Dot(normal, direction), pdf = DiffusePdf(float(cosine), options.ImportanceSampling);
         if (!(pdf > 0 && Dot(geometric, direction) > 0))
+        {
             continue;
+        }
         Ray ray{receiver.Position + geometric * RayEpsilon, direction, RayEpsilon, MaximumRayDistance};
         uint64_t tests = 0;
-        const Arvo::RayTracing::Cpu::PointGiDiskHit hit = DiskHit(cache, ray, identity, tests);
+        const ClusterRayHit hit = HierarchicalClusterHit(cache, radiance, nodeRadiance, ray, identity, tests);
         bool blocked = RectangleBlocks(sources, ray, std::min(hit.Distance, double(ray.MaxDistance)), tests);
         ++statistics.ReflectionRays;
         statistics.PrimitiveTests += tests;
-        if (!blocked && hit.Surfel != InvalidRayPrimitiveIndex)
+        if (!blocked && hit.Hit)
         {
-            const Arvo::RayTracing::Cpu::PointGiRadiance& value = radiance[hit.Surfel];
-            result = Plus(result, Times(hit.Front ? value.Front : value.Back, cosine / (pdf * sampleCount)));
+            result = Plus(result, Times(hit.Radiance, cosine / (pdf * sampleCount)));
         }
     }
     RequireColor(result);
@@ -775,6 +958,10 @@ struct SubsurfaceExit
 {
     PointGiSurfel Receiver;
     Vector Throughput{};
+    Float3 ExitOrigin{};
+    Float3 ExitDirection{};
+    uint32_t ScatteredSteps = 0;
+    bool ReflectedAtEntry = false;
     bool Reached = false;
 };
 SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accelerator,
@@ -791,8 +978,24 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
         const SurfaceBsdf interface(scene, material, entry, -ray.Direction, entry.Color);
         const SurfaceSample launch = interface.Sample(Sample2D(random, SubsurfaceInterfaceDomain),
             Sample2D(random, SubsurfaceBranchDomain).X, importance);
-        if ((launch.Event & ScatteringTransmission) == 0 || launch.Pdf <= 0)
+        if (launch.Event == ScatteringNone || launch.Pdf <= 0)
+        {
             return result;
+        }
+        if ((launch.Event & ScatteringReflection) != 0)
+        {
+            result.Throughput = V(launch.Weight);
+            RequireColor(result.Throughput);
+            result.ExitOrigin = interface.Offset(position, launch.Direction);
+            result.ExitDirection = launch.Direction;
+            result.ReflectedAtEntry = true;
+            result.Reached = true;
+            return result;
+        }
+        if ((launch.Event & ScatteringTransmission) == 0)
+        {
+            return result;
+        }
         throughput = Multiply(throughput, launch.Weight);
         ray = {interface.Offset(position, launch.Direction), launch.Direction,
                RayEpsilon, MaximumRayDistance};
@@ -806,20 +1009,28 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
         ++statistics.ReflectionRays;
         statistics.PrimitiveTests += tests;
         if (!found || boundary.MaterialIndex != materialIndex)
+        {
             return result;
+        }
         const uint32_t dimension = (bounce + 1) * BounceSeedMultiplier;
         const Arvo::RayTracing::Cpu::SubsurfaceFlight flight = SampleSubsurfaceFlight(material.SubsurfaceMeanFreePath,
             material.Albedo * material.SubsurfaceAlbedoScale, ray.Direction, boundary.Distance,
             Sample2D(random, dimension ^ SubsurfaceFlightDomain).X);
         throughput = Multiply(throughput, flight.Weight);
+        throughput = Multiply(throughput, InteriorTransmittance(material.InteriorAbsorption, flight.Distance));
         if (!(throughput.X > 0 || throughput.Y > 0 || throughput.Z > 0))
+        {
             return result;
+        }
         if (flight.Scattered)
         {
+            ++result.ScatteredSteps;
             const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, material.SubsurfaceAnisotropy,
                 Sample2D(random, dimension ^ SubsurfacePhaseDomain), importance);
             if (!(phase.Pdf > 0))
+            {
                 return result;
+            }
             throughput = throughput * phase.Weight;
             ray = {ray.Origin + ray.Direction * flight.Distance, phase.Direction,
                    RayEpsilon, MaximumRayDistance};
@@ -830,10 +1041,14 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
         const SurfaceSample event = interface.Sample(Sample2D(random, dimension ^ SubsurfaceInterfaceDomain),
             Sample2D(random, dimension ^ SubsurfaceBranchDomain).X, importance);
         if (event.Event == ScatteringNone || !(event.Pdf > 0))
+        {
             return result;
+        }
         throughput = Multiply(throughput, event.Weight);
         if (!(throughput.X > 0 || throughput.Y > 0 || throughput.Z > 0))
+        {
             return result;
+        }
         if ((event.Event & ScatteringTransmission) == 0)
         {
             ray = {interface.Offset(boundaryPosition, event.Direction), event.Direction,
@@ -850,6 +1065,8 @@ SubsurfaceExit TraceSubsurface(const Scene& scene, const SceneAccelerator& accel
         receiver.Color = boundary.Color;
         receiver.TexCoord = boundary.TexCoord;
         receiver.HasTexCoord = boundary.HasTexCoord;
+        result.ExitOrigin = interface.Offset(boundaryPosition, event.Direction);
+        result.ExitDirection = event.Direction;
         result.Throughput = V(throughput);
         RequireColor(result.Throughput);
         result.Reached = true;
@@ -870,26 +1087,158 @@ SurfaceHit SurfelHit(const PointGiSurfel& surfel)
     hit.FrontFace = true;
     return hit;
 }
+Vector TraceExteriorSubsurfaceRay(
+    const Scene& scene,
+    const SceneAccelerator& accelerator,
+    const PointGiSurfaceCache& cache,
+    const PreparedEmissionScene& sources,
+    const std::vector<PointGiRadiance>* cacheRadiance,
+    const std::vector<PointGiRadiance>* nodeRadiance,
+    bool includeDirectEmission,
+    Ray exitRay,
+    AtomicStatistics& statistics)
+{
+    Vector incoming{};
+    uint64_t tests = 0;
+    if (includeDirectEmission)
+    {
+        SurfaceHit hit;
+        const bool found = accelerator.Intersect(exitRay, hit, tests);
+        const bool sampledProxy = found && hit.MaterialIndex < scene.Materials.size() &&
+                                  scene.Materials[hit.MaterialIndex].SampledEmitter;
+        const double limit = found
+            ? std::min(double(exitRay.MaxDistance), double(hit.Distance) + (sampledProxy ? RayEpsilon : 0))
+            : double(exitRay.MaxDistance);
+        const RectangleHit rectangle = FindRectangle(sources, exitRay, limit, tests);
+        ++statistics.ReflectionRays;
+        if (rectangle.Source != nullptr)
+        {
+            if (rectangle.Front)
+            {
+                incoming = Times(V(rectangle.Source->Strength),
+                                 1.0 / (double(rectangle.Source->Width) * rectangle.Source->Height));
+            }
+            statistics.PrimitiveTests += tests;
+            RequireColor(incoming);
+            return incoming;
+        }
+        if (!found)
+        {
+            incoming = V(Background(scene, exitRay));
+            statistics.PrimitiveTests += tests;
+            RequireColor(incoming);
+            return incoming;
+        }
+        const Material& hitMaterial = scene.Materials.at(hit.MaterialIndex);
+        incoming = V(SurfaceEmissionValue(scene, hitMaterial, hit.TexCoord, hit.HasTexCoord));
+    }
+    if (cacheRadiance != nullptr)
+    {
+        const ClusterRayHit cluster =
+            HierarchicalClusterHit(cache, *cacheRadiance, nodeRadiance, exitRay, InvalidRayPrimitiveIndex, tests);
+        if (!includeDirectEmission)
+        {
+            ++statistics.ReflectionRays;
+        }
+        const bool blocked = RectangleBlocks(sources, exitRay, std::min(cluster.Distance, double(exitRay.MaxDistance)), tests);
+        if (!blocked && cluster.Hit)
+        {
+            incoming = Plus(incoming, cluster.Radiance);
+        }
+    }
+    statistics.PrimitiveTests += tests;
+    RequireColor(incoming);
+    return incoming;
+}
+Vector DeltaLightExitIrradiance(
+    const SceneAccelerator& accelerator,
+    const PreparedEmissionScene& sources,
+    const PointGiSurfel& receiver,
+    AtomicStatistics& statistics)
+{
+    Vector sum{};
+    const Float3 normal = receiver.ShadingNormal;
+    const Float3 geometric = receiver.GeometryNormal;
+    for (const PackedEmitter& source : sources.Sources)
+    {
+        if (source.Kind != EmitterKind::Directional && source.Kind != EmitterKind::Point)
+        {
+            continue;
+        }
+        Float3 direction{};
+        double weight = 1.0;
+        Ray shadow{receiver.Position + geometric * RayEpsilon, {}, RayEpsilon, MaximumRayDistance};
+        if (source.Kind == EmitterKind::Directional)
+        {
+            direction = Unit(V(source.Direction));
+            shadow.Direction = direction;
+        }
+        else
+        {
+            const Vector delta = Minus(V(source.Origin), V(receiver.Position));
+            const double dist = Length(delta);
+            if (!(dist > 2.0 * RayEpsilon))
+            {
+                continue;
+            }
+            direction = Stored(Times(delta, 1.0 / dist));
+            weight = 1.0 / (dist * dist);
+            const Vector shadowDelta = Minus(V(source.Origin), V(shadow.Origin));
+            const double shadowDist = Length(shadowDelta);
+            if (!(shadowDist > 2.0 * RayEpsilon))
+            {
+                continue;
+            }
+            shadow.Direction = Stored(Times(shadowDelta, 1.0 / shadowDist));
+            shadow.MaxDistance = float(shadowDist - RayEpsilon);
+        }
+        const double cosine = Dot(normal, direction);
+        if (!(cosine > 0.0 && Dot(geometric, direction) > 0.0))
+        {
+            continue;
+        }
+        uint64_t tests = 0;
+        const bool blocked = accelerator.Occluded(shadow, tests) ||
+                             RectangleBlocks(sources, shadow, shadow.MaxDistance, tests);
+        ++statistics.ShadowRays;
+        statistics.PrimitiveTests += tests;
+        if (!blocked)
+        {
+            sum = Plus(sum, Times(V(source.Strength), weight * cosine / SurfacePi));
+        }
+    }
+    RequireColor(sum);
+    return sum;
+}
 Vector SubsurfaceIncident(const Scene& scene, const SceneAccelerator& accelerator,
                           const PointGiSurfaceCache& cache, const PreparedEmissionScene& sources,
-                          const std::vector<PointGiRadiance>* previous, const SurfaceHit& entry,
+                          const std::vector<PointGiRadiance>* previous,
+                          const std::vector<PointGiRadiance>* previousNodes,
+                          const SurfaceHit& entry,
                           Float3 position, Ray ray, bool cameraInside, const SampleContext& random,
                           const PointGiLightingOptions& options, AtomicStatistics& statistics,
-                          uint64_t& work, const Detail::CancellationProbe& cancelled)
+                          uint64_t& work, const Detail::CancellationProbe& cancelled,
+                          bool includeDirectOnExit = false)
 {
     const Arvo::RayTracing::Cpu::SubsurfaceExit exit = TraceSubsurface(scene, accelerator, entry, position, ray, cameraInside,
                                       random, options.ImportanceSampling, statistics, work, cancelled);
     if (!exit.Reached)
+    {
         return {};
-    Vector incident = previous ? Gather(cache, *previous, sources, exit.Receiver,
-                                        InvalidRayPrimitiveIndex, true, options, statistics, work,
-                                        cancelled, &random) :
-                                 DirectIrradiance(scene, accelerator, sources, exit.Receiver,
-                                                  InvalidRayPrimitiveIndex, true, options, statistics,
-                                                  work, cancelled, &random);
+    }
+    const bool directOrder = previous == nullptr || includeDirectOnExit;
+    Ray exitRay{exit.ExitOrigin, exit.ExitDirection, RayEpsilon, MaximumRayDistance};
+    Vector incoming = TraceExteriorSubsurfaceRay(
+        scene, accelerator, cache, sources, previous, previousNodes, directOrder, exitRay, statistics);
+    if (directOrder && !exit.ReflectedAtEntry && exit.ScatteredSteps > 0)
+    {
+        incoming = Plus(incoming, DeltaLightExitIrradiance(accelerator, sources, exit.Receiver, statistics));
+    }
     Vector outgoing{};
     for (uint32_t channel = 0; channel < Dimensions; ++channel)
-        outgoing[channel] = exit.Throughput[channel] * incident[channel] / SurfacePi;
+    {
+        outgoing[channel] = exit.Throughput[channel] * incoming[channel];
+    }
     RequireColor(outgoing);
     return outgoing;
 }
@@ -937,8 +1286,10 @@ bool GatherPointGiIrradiance(const PointGiSurfaceCache& cache, const std::vector
             RequireColor(value.Back);
         }
         uint64_t work = 0;
+        const std::vector<PointGiRadiance> nodeRadiance = BuildNodeRadiance(cache, radiance);
         Arvo::RayTracing::Cpu::Vector result =
-            Gather(cache, radiance, sources, receiver, identity, front, options, statistics, work, cancelled);
+            Gather(cache, radiance, sources, receiver, identity, front, options, statistics, work, cancelled,
+                   nullptr, &nodeRadiance);
         if (cancelled && cancelled())
             throw std::runtime_error("Point GI lighting gather was cancelled.");
         output = result;
@@ -1005,7 +1356,7 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
                     {
                         const Arvo::RayTracing::Cpu::SampleContext random = BakeSamples(i, true, sample, options.DirectSamples, options);
                         side = Plus(side, Times(SubsurfaceIncident(scene, accelerator, cache, sources,
-                            nullptr, entry, surfel.Position, ray, false, random, options, statistics,
+                            nullptr, nullptr, entry, surfel.Position, ray, false, random, options, statistics,
                             work, cancelled), 1 / double(options.DirectSamples)));
                     }
                 }
@@ -1020,19 +1371,24 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
         std::vector<PointGiRadiance> previous = result.Direct;
         for (uint32_t bounce = 0; bounce < options.IndirectBounces; ++bounce)
         {
+            const std::vector<PointGiRadiance> previousNodes = BuildNodeRadiance(cache, previous);
             std::vector<PointGiRadiance> next(cache.Surfels.size());
             for (uint32_t i = 0; i < cache.Surfels.size(); ++i)
             {
                 PollLighting(work, cancelled);
                 if (!subsurface[i] && reflectance[i] == Vector{})
+                {
                     continue;
+                }
                 for (bool front : {true, false})
                 {
                     std::array<double, 3>& side = front ? next[i].Front : next[i].Back;
                     if (subsurface[i])
                     {
                         if (!front)
+                        {
                             continue;
+                        }
                         const Arvo::RayTracing::Cpu::PointGiSurfel& surfel = cache.Surfels[i];
                         const SurfaceHit entry = SurfelHit(surfel);
                         Ray ray{surfel.Position + surfel.GeometryNormal * RayEpsilon,
@@ -1041,13 +1397,16 @@ bool BakePointGiDiffuse(const Scene& scene, const SceneAccelerator& accelerator,
                         {
                             const Arvo::RayTracing::Cpu::SampleContext random = BakeSamples(i, true, sample, options.GatherSamples, options);
                             side = Plus(side, Times(SubsurfaceIncident(scene, accelerator, cache, sources,
-                                &previous, entry, surfel.Position, ray, false, random, options, statistics,
+                                &previous, &previousNodes, entry, surfel.Position, ray, false, random, options, statistics,
                                 work, cancelled), 1 / double(options.GatherSamples)));
                         }
                     }
                     else
+                    {
                         side = Reflected(reflectance[i], Gather(cache, previous, sources, cache.Surfels[i], i,
-                                                                front, options, statistics, work, cancelled));
+                                                                front, options, statistics, work, cancelled,
+                                                                nullptr, &previousNodes));
+                    }
                     std::array<double, 3>& total = front ? result.Total[i].Front : result.Total[i].Back;
                     total = Plus(total, side);
                     RequireColor(total);
@@ -1098,6 +1457,7 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
         options.ImportanceSampling = settings.Transport.ImportanceSampling;
         PointGiSurfaceCache cache;
         PointGiLighting lighting;
+        std::vector<PointGiRadiance> totalNodes;
         if (settings.MaxReflectionBounces)
         {
             options.IndirectBounces = settings.MaxReflectionBounces - 1;
@@ -1106,7 +1466,10 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                                           cache, cancelled, error) ||
                 !BakePointGiDiffuse(scene, accelerator, sources, cache, options, lighting, statistics, cancelled,
                                     error))
+            {
                 return false;
+            }
+            totalNodes = BuildNodeRadiance(cache, lighting.Total);
         }
         LinearFilm film(settings.Width, settings.Height);
         std::atomic<uint32_t> completed{0};
@@ -1165,22 +1528,14 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                     receiver.TexCoord = hit.TexCoord;
                     if (material.SubsurfaceMeanFreePath > 0)
                     {
-                        const Arvo::RayTracing::Cpu::SubsurfaceExit exit = TraceSubsurface(scene, accelerator, hit, receiver.Position,
-                            ray, !hit.FrontFace, random, options.ImportanceSampling, statistics,
-                            work, cancelled);
-                        if (exit.Reached)
-                        {
-                            Vector irradiance = DirectIrradiance(scene, accelerator, sources, exit.Receiver,
-                                InvalidRayPrimitiveIndex, true, options, statistics, work, cancelled, &random);
-                            if (settings.MaxReflectionBounces)
-                                irradiance = Plus(irradiance, Gather(cache, lighting.Total, sources,
-                                    exit.Receiver, InvalidRayPrimitiveIndex, true, options,
-                                    statistics, work, cancelled, &random));
-                            Vector contribution{};
-                            for (uint32_t channel = 0; channel < Dimensions; ++channel)
-                                contribution[channel] = exit.Throughput[channel] * irradiance[channel] / SurfacePi;
-                            value = Plus(value, contribution);
-                        }
+                        const std::vector<PointGiRadiance>* activeCache =
+                            settings.MaxReflectionBounces ? &lighting.Total : nullptr;
+                        const std::vector<PointGiRadiance>* activeNodes =
+                            settings.MaxReflectionBounces ? &totalNodes : nullptr;
+                        value = Plus(value, SubsurfaceIncident(
+                            scene, accelerator, cache, sources, activeCache, activeNodes, hit,
+                            receiver.Position, ray, !hit.FrontFace, random, options, statistics,
+                            work, cancelled, true));
                     }
                     else
                     {
@@ -1191,9 +1546,12 @@ bool RenderPointGiFrame(const Scene& scene, const SceneAccelerator& accelerator,
                                 DirectIrradiance(scene, accelerator, sources, receiver, InvalidRayPrimitiveIndex,
                                                  true, options, statistics, work, cancelled, &random);
                             if (settings.MaxReflectionBounces)
+                            {
                                 irradiance = Plus(irradiance, Gather(cache, lighting.Total, sources, receiver,
                                                                      InvalidRayPrimitiveIndex, true, options,
-                                                                     statistics, work, cancelled, &random));
+                                                                     statistics, work, cancelled, &random,
+                                                                     &totalNodes));
+                            }
                             value = Plus(value, Reflected(rho, irradiance));
                         }
                     }

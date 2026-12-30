@@ -97,13 +97,20 @@ bool BuildNativeStructures(const std::vector<const SceneGeometry*>& objects,
         {
             std::vector<MTLAxisAlignedBoundingBox> bounds;
             bounds.reserve(geometry->Spheres.size());
+            const float finiteLimit = std::numeric_limits<float>::max();
             for (const Sphere& sphere : geometry->Spheres)
             {
                 const Float3& c = sphere.Center;
-                const float r = sphere.Radius;
+                const double r = static_cast<double>(sphere.Radius);
                 MTLAxisAlignedBoundingBox box{};
-                box.min = MTLPackedFloat3Make(c.X - r, c.Y - r, c.Z - r);
-                box.max = MTLPackedFloat3Make(c.X + r, c.Y + r, c.Z + r);
+                box.min = MTLPackedFloat3Make(
+                    std::nextafter(static_cast<float>(static_cast<double>(c.X) - r), -finiteLimit),
+                    std::nextafter(static_cast<float>(static_cast<double>(c.Y) - r), -finiteLimit),
+                    std::nextafter(static_cast<float>(static_cast<double>(c.Z) - r), -finiteLimit));
+                box.max = MTLPackedFloat3Make(
+                    std::nextafter(static_cast<float>(static_cast<double>(c.X) + r), finiteLimit),
+                    std::nextafter(static_cast<float>(static_cast<double>(c.Y) + r), finiteLimit),
+                    std::nextafter(static_cast<float>(static_cast<double>(c.Z) + r), finiteLimit));
                 bounds.push_back(box);
             }
             if (!CreateVectorBuffer(spheres, bounds, "Metal RT bounds", error))

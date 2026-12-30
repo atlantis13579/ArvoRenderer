@@ -53,7 +53,7 @@ bool CudaRayTracingRHI::Impl::ReconstructTemporalNative(
         !Check(Api.MemsetD8Async(buffers[Errors].Pointer, 0, sizeof(failure), Stream),
                "Clearing CUDA temporal status", error))
         return false;
-    constexpr uint32_t Batch = 16384, Threads = 64;
+    constexpr uint32_t Batch = 262144, Threads = 64;
     for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
     {
         if (cancelled())
@@ -143,7 +143,7 @@ bool CudaRayTracingRHI::Impl::GeometryGuideStage(GeometryGuideData::Controls con
         !Check(Api.MemsetD8Async(storage.Errors.Pointer, 0, sizeof(failure), Stream),
                "Clearing CUDA geometry guide errors", error))
         return false;
-    constexpr uint32_t Threads = 64, Batch = 16384;
+    constexpr uint32_t Threads = 64, Batch = 262144;
     for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
     {
         if (cancelled())
@@ -201,7 +201,7 @@ bool CudaRayTracingRHI::Impl::AllocateDenoisedNative(const std::vector<AdaptiveR
     if (!UploadBuffer(storage.Input, input.data(), input.size() * sizeof(input.front()), cancellation, error) ||
         !AllocateBuffer(storage.Output, bytes, error))
         return false;
-    constexpr uint32_t Batch = 16384, Threads = 64;
+    constexpr uint32_t Batch = 262144, Threads = 64;
     const uint32_t pixels = uint32_t(input.size());
     for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
     {
@@ -318,7 +318,7 @@ bool CudaRayTracingRHI::Impl::ReconstructNative(const LinearFilm &film, const Re
                             options.RelativePlaneScale};
     if (guides)
         controls.Flags |= Data::GeometryGuidance;
-    constexpr uint32_t Batch = 16384, Threads = 64;
+    constexpr uint32_t Batch = 262144, Threads = 64;
     const uint32_t count = uint32_t(input.size());
     for (controls.Pass = 0; controls.Pass < options.Passes; ++controls.Pass)
     {

@@ -62,6 +62,48 @@ float ComputeRgbLargest(float3 value)
 {
     return max(abs(value.x), max(abs(value.y), abs(value.z)));
 }
+RgbSpectrum FitNonnegativeOpticalSpectrum(float3 rgb)
+{
+    RgbSpectrum fit;
+    fit.Quadratic = fit.Linear = fit.Offset = fit.Scale = fit.Constant = 0;
+    fit.Error = RgbUnknownError;
+    fit.Status = SpectrumFitInvalid;
+    fit.Iterations = 0;
+    if (!isfinite(rgb.x) || !isfinite(rgb.y) || !isfinite(rgb.z) || min(rgb.x, min(rgb.y, rgb.z)) < 0)
+        return fit;
+    if (rgb.x == rgb.y && rgb.y == rgb.z)
+    {
+        fit.Constant = rgb.x;
+        fit.Error = 0;
+        fit.Status = SpectrumFitConverged;
+        return fit;
+    }
+    const float peak = max(rgb.x, max(rgb.y, rgb.z));
+    const float scale = 1.25f * peak;
+    const float x0 = (460.0f - RgbCenterNm) / RgbRadiusNm;
+    const float x1 = (540.0f - RgbCenterNm) / RgbRadiusNm;
+    const float x2 = (615.0f - RgbCenterNm) / RgbRadiusNm;
+    const float u0 = clamp(rgb.z / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float u1 = clamp(rgb.y / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float u2 = clamp(rgb.x / scale, 1.0e-4f, 1.0f - 1.0e-4f);
+    const float p0 = (2.0f * u0 - 1.0f) / (2.0f * sqrt(u0 * (1.0f - u0)));
+    const float p1 = (2.0f * u1 - 1.0f) / (2.0f * sqrt(u1 * (1.0f - u1)));
+    const float p2 = (2.0f * u2 - 1.0f) / (2.0f * sqrt(u2 * (1.0f - u2)));
+    const float l0 = p0 / ((x0 - x1) * (x0 - x2));
+    const float l1 = p1 / ((x1 - x0) * (x1 - x2));
+    const float l2 = p2 / ((x2 - x0) * (x2 - x1));
+    fit.Quadratic = clamp(l0 + l1 + l2, -RgbCoefficientLimit, RgbCoefficientLimit);
+    fit.Linear = clamp(-(l0 * (x1 + x2) + l1 * (x0 + x2) + l2 * (x0 + x1)),
+                       -RgbCoefficientLimit, RgbCoefficientLimit);
+    fit.Offset = clamp(l0 * x1 * x2 + l1 * x0 * x2 + l2 * x0 * x1,
+                       -RgbCoefficientLimit, RgbCoefficientLimit);
+    fit.Scale = scale;
+    fit.Constant = 0;
+    fit.Error = 0;
+    fit.Status = SpectrumFitConverged;
+    fit.Iterations = 1;
+    return fit;
+}
 RgbSpectrum FitRgbReflectance(float3 rgb, StructuredBuffer<float4> response)
 {
     RgbSpectrum fit;
@@ -81,39 +123,42 @@ RgbSpectrum FitRgbReflectance(float3 rgb, StructuredBuffer<float4> response)
         fit.Status = SpectrumFitConverged;
         return fit;
     }
-    // Fit chromatic contrast on an RGB-cube edge, then restore the grey floor.
-    // This keeps dark/near-white inputs out of singular basins and bounds every
-    // wavelength by the original minimum and maximum RGB channels.
-    fit.Constant = min(rgb.x, min(rgb.y, rgb.z));
-    fit.Scale = max(rgb.x, max(rgb.y, rgb.z)) - fit.Constant;
-    float3 chromatic = (rgb - float3(fit.Constant, fit.Constant, fit.Constant)) / fit.Scale;
-    float3 coefficients = float3(0, 0, 0);
-    fit.Status = SpectrumFitUnconverged;
+    fit.Constant = 0;
+    fit.Scale = 1;
+    float meanTarget = clamp((rgb.x + rgb.y + rgb.z) / 3.0f, 1.0e-4f, 1.0f - 1.0e-4f);
+    float3 coefficients = float3(0, 0, (2.0f * meanTarget - 1.0f) / (2.0f * sqrt(meanTarget * (1.0f - meanTarget))));
+    fit.Status = SpectrumFitConverged;
     for (uint iteration = 0; iteration <= RgbNewtonLimit; ++iteration)
     {
         ComputeRgbIntegral integral = ComputeRgbIntegrate(coefficients, response);
-        float3 residual = integral.Value - chromatic;
+        float3 residual = integral.Value - rgb;
         fit.Quadratic = coefficients.x;
         fit.Linear = coefficients.y;
         fit.Offset = coefficients.z;
         fit.Error = ComputeRgbLargest(residual);
         fit.Iterations = iteration;
-        if (fit.Error <= RgbFitTolerance)
-        {
-            fit.Status = SpectrumFitConverged;
+        if (fit.Error <= RgbFitTolerance || iteration == RgbNewtonLimit)
             break;
-        }
-        if (iteration == RgbNewtonLimit)
-            break;
-        // Solve the three-column Jacobian with relative determinant guarding.
-        float3 yz = cross(integral.Linear, integral.Offset);
-        float determinant = dot(integral.Quadratic, yz);
-        float scale = ComputeRgbLargest(integral.Quadratic) * ComputeRgbLargest(integral.Linear) *
-                      ComputeRgbLargest(integral.Offset);
+        float3 col0 = integral.Quadratic;
+        float3 col1 = integral.Linear;
+        float3 col2 = integral.Offset;
+        float largest = max(ComputeRgbLargest(col0), max(ComputeRgbLargest(col1), ComputeRgbLargest(col2)));
+        float3 yz = cross(col1, col2);
+        float determinant = dot(col0, yz);
+        float scale = max(largest * largest * largest, 1.0e-18f);
         if (abs(determinant) <= RgbDeterminantTolerance * scale)
-            break;
-        float3 step = float3(dot(residual, yz), dot(integral.Quadratic, cross(residual, integral.Offset)),
-                             dot(integral.Quadratic, cross(integral.Linear, residual))) /
+        {
+            float ridge = 1.0e-3f * max(largest, 1.0e-6f);
+            col0.x += ridge;
+            col1.y += ridge;
+            col2.z += ridge;
+            yz = cross(col1, col2);
+            determinant = dot(col0, yz);
+            if (abs(determinant) <= RgbDeterminantTolerance * scale)
+                break;
+        }
+        float3 step = float3(dot(residual, yz), dot(col0, cross(residual, col2)),
+                             dot(col0, cross(col1, residual))) /
                       determinant;
         float fraction = 1;
         bool accepted = false;
@@ -123,7 +168,7 @@ RgbSpectrum FitRgbReflectance(float3 rgb, StructuredBuffer<float4> response)
             if (isfinite(trial.x) && isfinite(trial.y) && isfinite(trial.z) &&
                 ComputeRgbLargest(trial) <= RgbCoefficientLimit)
             {
-                float3 error = ComputeRgbIntegrate(trial, response).Value - chromatic;
+                float3 error = ComputeRgbIntegrate(trial, response).Value - rgb;
                 if (dot(error, error) < dot(residual, residual))
                 {
                     coefficients = trial;
@@ -131,7 +176,7 @@ RgbSpectrum FitRgbReflectance(float3 rgb, StructuredBuffer<float4> response)
                     break;
                 }
             }
-            fraction /= 2;
+            fraction *= 0.5f;
         }
         if (!accepted)
             break;
@@ -141,17 +186,28 @@ RgbSpectrum FitRgbReflectance(float3 rgb, StructuredBuffer<float4> response)
 RgbSpectrum FitRgbIlluminant(float3 rgb, StructuredBuffer<float4> response)
 {
     bool valid = isfinite(rgb.x) && isfinite(rgb.y) && isfinite(rgb.z) && min(rgb.x, min(rgb.y, rgb.z)) >= 0;
-    float scale = valid ? max(rgb.x, max(rgb.y, rgb.z)) : 0;
-    float3 normalized = scale > 0 ? rgb / scale : float3(0, 0, 0);
-    RgbSpectrum fit = FitRgbReflectance(normalized, response);
-    fit.Scale *= scale;
-    fit.Constant *= scale;
     if (!valid)
     {
-        fit.Status = SpectrumFitInvalid;
-        fit.Error = RgbUnknownError;
+        RgbSpectrum invalid;
+        invalid.Quadratic = invalid.Linear = invalid.Offset = invalid.Scale = invalid.Constant = 0;
+        invalid.Error = RgbUnknownError;
+        invalid.Status = SpectrumFitInvalid;
+        invalid.Iterations = 0;
+        return invalid;
     }
-    // The residual is for normalized chromatic contrast, before floor/exposure.
+    float scale = max(rgb.x, max(rgb.y, rgb.z)) * 2.0f;
+    if (!(scale > 0))
+    {
+        RgbSpectrum zeroFit;
+        zeroFit.Quadratic = zeroFit.Linear = zeroFit.Offset = zeroFit.Scale = zeroFit.Constant = 0;
+        zeroFit.Error = 0;
+        zeroFit.Status = SpectrumFitConverged;
+        zeroFit.Iterations = 0;
+        return zeroFit;
+    }
+    RgbSpectrum fit = FitRgbReflectance(rgb / scale, response);
+    fit.Scale *= scale;
+    fit.Constant *= scale;
     return fit;
 }
 float EvaluateRgbReflectance(RgbSpectrum fit, float wavelength)
@@ -172,8 +228,10 @@ RgbSpectrum FitSceneSpectrum(SpectralSource source, StructuredBuffer<float4> res
     const float3 rgb = float3(source.Red, source.Green, source.Blue);
     if (source.Kind == SpectrumRoleReflectance)
         return FitRgbReflectance(rgb, response);
-    if (source.Kind == SpectrumRoleIlluminant || source.Kind == SpectrumRoleNonnegative)
+    if (source.Kind == SpectrumRoleIlluminant)
         return FitRgbIlluminant(rgb, response);
+    if (source.Kind == SpectrumRoleNonnegative)
+        return FitNonnegativeOpticalSpectrum(rgb);
     RgbSpectrum invalid;
     invalid.Quadratic = invalid.Linear = invalid.Offset = invalid.Scale = invalid.Constant = 0;
     invalid.Error = RgbUnknownError;

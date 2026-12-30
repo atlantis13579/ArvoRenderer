@@ -30,49 +30,74 @@ cbuffer Reconstruction : register(b0)
     uint EncodeGamma;
     float NormalWidth, RelativePlaneWidth;
 };
-static const uint MaximumLevels = 5, UseDispersion = 1, UseGeometry = 2;
+static const uint MaximumLevels = 5, UseDispersion = 1, UseGeometry = 2, FinalPass = 4;
 static const uint BadDispatch = 1, BadValue = 2;
 static const int KernelRadius = 2;
 static const double RedLuminance = 0.2126, GreenLuminance = 0.7152, BlueLuminance = 0.0722;
-double3 Source(uint address)
-{
-    if (Level == 0)
-        return double3(Film[address].Radiance);
-    return double3(Prior[address].xyz);
-}
+static const double DemodulateFloor = 0.01;
 double PositiveRoot(double value)
 {
     if (value == 0)
+    {
         return 0;
+    }
     // Normalize the exponent before the native binary32 seed, then correct in
     // double arithmetic. All values derived from finite film moments are normal.
     static const int DoubleBias = 1023;
     static const uint MantissaHighBits = 20, MantissaHighMask = 0xfffff, ExponentMask = 0x7ff;
     static const uint Refinements = 2;
-    uint low, high; asuint(value, low, high);
+    uint low, high;
+    asuint(value, low, high);
     const int exponent = int((high >> MantissaHighBits) & ExponentMask) - DoubleBias;
     double mantissa = asdouble(low, (high & MantissaHighMask) | (uint(DoubleBias) << MantissaHighBits));
     if (exponent & 1)
+    {
         mantissa *= 2;
+    }
     const double scale = asdouble(0u, uint((exponent >> 1) + DoubleBias) << MantissaHighBits);
     double root = double(sqrt(float(mantissa))) * scale;
     for (uint correction = 0; correction < Refinements; ++correction)
+    {
         root = (root + value / root) / 2;
+    }
     return root;
 }
-double Deviation(uint address)
+double3 EffectiveAlbedoWide(float3 albedo)
 {
+    return max(double3(albedo), DemodulateFloor);
+}
+void ReadStateWide(uint address, out double3 color, out double noise)
+{
+    if (Level != 0)
+    {
+        const float4 value = Prior[address];
+        color = double3(value.xyz);
+        noise = double(value.w);
+        return;
+    }
     const RawPixel pixel = Film[address];
-    if (!(Features & UseDispersion) || pixel.Samples <= 1)
-        return 0;
-    return PositiveRoot(double(pixel.LuminanceM2) / double(pixel.Samples) / double(pixel.Samples - 1));
+    color = double3(pixel.Radiance);
+    noise = ((Features & UseDispersion) != 0 && pixel.Samples > 1)
+        ? PositiveRoot(double(pixel.LuminanceM2) / double(pixel.Samples) / double(pixel.Samples - 1))
+        : 0.0;
+    if ((Features & UseGeometry) != 0 && pixel.DiffuseAlbedo.x >= 0.0f)
+    {
+        const double3 albedo = EffectiveAlbedoWide(pixel.DiffuseAlbedo);
+        color /= albedo;
+        const double albedoLuma = albedo.x * RedLuminance + albedo.y * GreenLuminance + albedo.z * BlueLuminance;
+        noise /= albedoLuma;
+    }
 }
 double Kernel(int distance)
 {
     if (distance == 0)
+    {
         return 6;
+    }
     if (abs(distance) == 1)
+    {
         return 4;
+    }
     return 1;
 }
 double Similarity(double3 a, double3 b, double deviationA, double deviationB)
@@ -91,20 +116,32 @@ double Similarity(double3 a, double3 b, double deviationA, double deviationB)
         difference.x * difference.x + difference.y * difference.y + difference.z * difference.z;
     return double(exp(float(-square / (2 * sigma * sigma))));
 }
-double SurfaceAgreement(uint first, uint second)
+double SurfaceAgreement(uint first, uint second, double noiseA, double noiseB)
 {
     if ((Features & UseGeometry) == 0)
+    {
         return 1;
+    }
     const RawPixel a = Film[first], b = Film[second];
     static const uint SurfaceBit = 1;
     const bool surfaceA = (a.GuideFlags & SurfaceBit) != 0;
     const bool surfaceB = (b.GuideFlags & SurfaceBit) != 0;
     if (surfaceA != surfaceB)
+    {
         return 0;
+    }
     if (!surfaceA)
+    {
+        if (first != second && noiseA == 0.0 && noiseB == 0.0)
+        {
+            return 0;
+        }
         return 1;
+    }
     if (a.GuideMaterial != b.GuideMaterial)
+    {
         return 0;
+    }
     // Guide storage is binary32. Ordinary world coordinates need no binary64
     // divisions in every filter tap; retain the wide path for extreme scenes.
     const float3 offset = b.GuidePosition - a.GuidePosition;
@@ -139,8 +176,10 @@ uint PackDisplay(float3 rgb)
     {
         float value = saturate(rgb[channel]);
         if (EncodeGamma)
+        {
             value = value <= SrgbThreshold ? SrgbSlope * value
                                            : SrgbScale * pow(value, SrgbExponent) - SrgbOffset;
+        }
         packed |= uint(value * ByteScale + 0.5) << (channel * ChannelBits);
     }
     return packed;
@@ -152,21 +191,60 @@ bool OrdinaryRadiance(float3 value)
     const float3 magnitude = abs(value);
     return all(magnitude <= 1.0e10f) && all((magnitude == 0) | (magnitude >= 1.0e-10f));
 }
-bool FilterOrdinary(uint address, int x, int y, int stridePixels, out float3 radiance)
+void ReadStateOrdinary(uint address, out float3 color, out float noise, out bool ok)
+{
+    if (Level != 0)
+    {
+        const float4 prior = Prior[address];
+        color = prior.xyz;
+        noise = prior.w;
+        ok = OrdinaryRadiance(color) && isfinite(noise) && noise >= 0.0f && noise <= 1.0e10f;
+        return;
+    }
+    const RawPixel pixel = Film[address];
+    if (pixel.LuminanceM2 > 1.0e20f || !OrdinaryRadiance(pixel.Radiance))
+    {
+        color = 0;
+        noise = 0;
+        ok = false;
+        return;
+    }
+    color = pixel.Radiance;
+    const bool moments = (Features & UseDispersion) != 0;
+    noise = (moments && pixel.Samples > 1)
+        ? sqrt(pixel.LuminanceM2 / float(pixel.Samples) / float(pixel.Samples - 1))
+        : 0.0f;
+    if ((Features & UseGeometry) != 0 && pixel.DiffuseAlbedo.x >= 0.0f)
+    {
+        if (any(abs(pixel.DiffuseAlbedo) > 1.0e10f))
+        {
+            ok = false;
+            return;
+        }
+        const float3 albedo = max(pixel.DiffuseAlbedo, 0.01f);
+        color /= albedo;
+        const float albedoLuma = dot(albedo, float3(0.2126f, 0.7152f, 0.0722f));
+        noise /= albedoLuma;
+    }
+    ok = OrdinaryRadiance(color) && isfinite(noise) && noise <= 1.0e10f;
+}
+bool FilterOrdinary(uint address, int x, int y, int stridePixels, out float3 radiance, out float outNoise)
 {
     radiance = 0;
-    const float3 center = float3(Source(address));
-    const RawPixel centerPixel = Film[address];
-    if (!OrdinaryRadiance(center) || centerPixel.LuminanceM2 > 1.0e20f)
+    outNoise = 0;
+    float3 center;
+    float centerNoise;
+    bool centerOk;
+    ReadStateOrdinary(address, center, centerNoise, centerOk);
+    if (!centerOk)
     {
         return false;
     }
-    const bool moments = (Features & UseDispersion) != 0;
-    const bool diffuse = centerPixel.DiffuseAlbedo.x >= 0;
-    const float variance = moments && centerPixel.Samples > 1
-        ? centerPixel.LuminanceM2 / float(centerPixel.Samples) / float(centerPixel.Samples - 1) : 0;
-    float3 sum = 0, albedoSum = 0;
+    const RawPixel centerPixel = Film[address];
+    const bool diffuse = (Features & UseGeometry) != 0 && centerPixel.DiffuseAlbedo.x >= 0.0f;
+    float3 sum = 0;
     float normalization = 0;
+    float varianceSum = 0;
     for (int vertical = -KernelRadius; vertical <= KernelRadius; ++vertical)
     {
         for (int horizontal = -KernelRadius; horizontal <= KernelRadius; ++horizontal)
@@ -178,53 +256,64 @@ bool FilterOrdinary(uint address, int x, int y, int stridePixels, out float3 rad
             }
             const uint location = uint(sy) * FilmWidth + uint(sx);
             const RawPixel pixel = Film[location];
-            if (diffuse != (pixel.DiffuseAlbedo.x >= 0))
+            const bool neighborDiffuse = (Features & UseGeometry) != 0 && pixel.DiffuseAlbedo.x >= 0.0f;
+            if (diffuse != neighborDiffuse)
             {
                 continue;
             }
-            const float3 neighbor = float3(Source(location));
-            if (!OrdinaryRadiance(neighbor) || pixel.LuminanceM2 > 1.0e20f ||
-                any(abs(pixel.DiffuseAlbedo) > 1.0e10f))
+            float3 neighbor;
+            float otherNoise;
+            bool neighborOk;
+            ReadStateOrdinary(location, neighbor, otherNoise, neighborOk);
+            if (!neighborOk)
             {
                 return false;
             }
             const float maximum = max(AbsoluteWidth, max(max(max(abs(center.x), abs(center.y)),
                 abs(center.z)), max(max(abs(neighbor.x), abs(neighbor.y)), abs(neighbor.z))));
             const float3 a = center / maximum, b = neighbor / maximum;
-            const float otherVariance = moments && pixel.Samples > 1
-                ? pixel.LuminanceM2 / float(pixel.Samples) / float(pixel.Samples - 1) : 0;
+            const float na = centerNoise / maximum, nb = otherNoise / maximum;
             const float sigma = AbsoluteWidth / maximum +
                 RelativeWidth * max(abs(dot(a, float3(0.2126f, 0.7152f, 0.0722f))),
                                     abs(dot(b, float3(0.2126f, 0.7152f, 0.0722f)))) +
-                NoiseWidth * (sqrt(variance + otherVariance) / maximum);
+                NoiseWidth * sqrt(na * na + nb * nb);
             const float3 difference = a - b;
             const float weight = float(Kernel(vertical) * Kernel(horizontal)) *
                 exp(-dot(difference, difference) / (2 * sigma * sigma)) *
-                float(SurfaceAgreement(address, location));
+                float(SurfaceAgreement(address, location, double(centerNoise), double(otherNoise)));
             sum += weight * neighbor;
-            albedoSum += weight * pixel.DiffuseAlbedo;
+            const float weightedNoise = weight * otherNoise;
+            varianceSum += weightedNoise * weightedNoise;
             normalization += weight;
         }
     }
-    radiance = sum / normalization;
-    if (diffuse)
+    if (!(normalization > 0.0f))
     {
-        radiance *= (centerPixel.DiffuseAlbedo + 0.001f) / (albedoSum / normalization + 0.001f);
+        return false;
     }
-    return normalization > 0 && all(isfinite(radiance));
+    radiance = sum / normalization;
+    outNoise = sqrt(varianceSum) / normalization;
+    if ((Features & FinalPass) != 0 && diffuse)
+    {
+        radiance *= max(centerPixel.DiffuseAlbedo, 0.01f);
+    }
+    return all(isfinite(radiance)) && isfinite(outNoise);
 }
 [shader("raygeneration")]
-void SpatialDenoiseRayGen() {
+void SpatialDenoiseRayGen()
+{
     const uint lane = DispatchRaysIndex().x;
     if (lane >= Population)
+    {
         return;
+    }
     // Root SRVs carry an address, not a descriptor extent; the host validates
     // allocation lengths and this shader validates the complete dispatch domain.
     static const uint MaximumExtent = 16384;
     const uint available = FilmWidth * FilmHeight;
     if (!FilmWidth || !FilmHeight || FilmWidth > MaximumExtent || FilmHeight > MaximumExtent ||
         Level >= MaximumLevels || First > available ||
-        Population > available - First || (Features & ~(UseDispersion | UseGeometry)) || !(AbsoluteWidth > 0) ||
+        Population > available - First || (Features & ~(UseDispersion | UseGeometry | FinalPass)) || !(AbsoluteWidth > 0) ||
         ((Features & UseGeometry) && (!(NormalWidth > 0) || !(RelativePlaneWidth > 0))))
     {
         InterlockedOr(Failure[0], BadDispatch);
@@ -232,36 +321,52 @@ void SpatialDenoiseRayGen() {
     }
     const uint address = First + lane;
     const int x = int(address % FilmWidth), y = int(address / FilmWidth), stridePixels = int(1u << Level);
+    const bool finalPass = (Features & FinalPass) != 0;
     float3 ordinary;
-    if (FilterOrdinary(address, x, y, stridePixels, ordinary))
+    float ordinaryNoise;
+    if (FilterOrdinary(address, x, y, stridePixels, ordinary, ordinaryNoise))
     {
-        Filtered[address] = float4(ordinary, 0);
-        Display[address] = PackDisplay(ordinary);
+        Filtered[address] = float4(ordinary, ordinaryNoise);
+        if (finalPass)
+        {
+            Display[address] = PackDisplay(ordinary);
+        }
         return;
     }
-    const double3 center = Source(address);
-    const double noise = Deviation(address);
+    double3 center;
+    double noise;
+    ReadStateWide(address, center, noise);
     double3 average = 0;
-    const bool diffuse = Film[address].DiffuseAlbedo.x >= 0;
-    double3 albedoSum = 0;
+    const bool diffuse = (Features & UseGeometry) != 0 && Film[address].DiffuseAlbedo.x >= 0.0f;
     double normalization = 0;
+    double varianceSum = 0;
     for (int vertical = -KernelRadius; vertical <= KernelRadius; ++vertical)
+    {
         for (int horizontal = -KernelRadius; horizontal <= KernelRadius; ++horizontal)
         {
             const int sx = x + horizontal * stridePixels, sy = y + vertical * stridePixels;
             if (sx < 0 || sy < 0 || sx >= int(FilmWidth) || sy >= int(FilmHeight))
+            {
                 continue;
+            }
             const uint location = uint(sy) * FilmWidth + uint(sx);
-            if (diffuse != (Film[location].DiffuseAlbedo.x >= 0))
+            const bool neighborDiffuse = (Features & UseGeometry) != 0 && Film[location].DiffuseAlbedo.x >= 0.0f;
+            if (diffuse != neighborDiffuse)
+            {
                 continue;
-            const double3 neighbor = Source(location);
+            }
+            double3 neighbor;
+            double neighborNoise;
+            ReadStateWide(location, neighbor, neighborNoise);
             const double weight = Kernel(vertical) * Kernel(horizontal) *
-                                  Similarity(center, neighbor, noise, Deviation(location)) *
-                                  SurfaceAgreement(address, location);
+                                  Similarity(center, neighbor, noise, neighborNoise) *
+                                  SurfaceAgreement(address, location, noise, neighborNoise);
             if (!(weight > 0))
+            {
                 continue;
-            if (diffuse)
-                albedoSum += weight * double3(Film[location].DiffuseAlbedo);
+            }
+            const double weightedNoise = weight * neighborNoise;
+            varianceSum += weightedNoise * weightedNoise;
             const double preceding = normalization;
             normalization += weight;
             // Keep the small weight directly; 1 - a nearly unit blend loses
@@ -270,15 +375,18 @@ void SpatialDenoiseRayGen() {
                 ? neighbor + (average - neighbor) * (preceding / normalization)
                 : average + (neighbor - average) * (weight / normalization);
         }
-    if (diffuse && normalization > 0)
+    }
+    if (finalPass && diffuse && normalization > 0)
     {
-        static const double AlbedoFloor = 0.001;
-        const double3 ratio = (double3(Film[address].DiffuseAlbedo) + AlbedoFloor) /
-                              (albedoSum / normalization + AlbedoFloor);
-        const double3 adjusted = average * ratio;
+        const double3 albedo = EffectiveAlbedoWide(Film[address].DiffuseAlbedo);
+        const double3 adjusted = average * albedo;
         for (uint channel = 0; channel < 3; ++channel)
+        {
             if (isfinite(float(adjusted[channel])))
+            {
                 average[channel] = adjusted[channel];
+            }
+        }
     }
     const float3 radiance = float3(average);
     if (normalization <= 0 || any(!isfinite(radiance)))
@@ -286,6 +394,10 @@ void SpatialDenoiseRayGen() {
         InterlockedOr(Failure[0], BadValue);
         return;
     }
-    Filtered[address] = float4(radiance, 0);
-    Display[address] = PackDisplay(radiance);
+    const float nextNoise = float(PositiveRoot(varianceSum) / normalization);
+    Filtered[address] = float4(radiance, nextNoise);
+    if (finalPass)
+    {
+        Display[address] = PackDisplay(radiance);
+    }
 }

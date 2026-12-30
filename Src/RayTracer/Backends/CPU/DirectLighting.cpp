@@ -5,8 +5,11 @@
 #include "RayTracer/Backends/CPU/InteriorAbsorption.h"
 #include "RayTracer/Backends/CPU/HomogeneousMedium.h"
 #include "RayTracer/Backends/CPU/SpectralTransport.h"
+#include "RayTracer/Backends/CPU/RectLightIntersection.h"
+#include "RayTracer/Backends/CPU/GeometricDirectLighting.h"
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace Arvo::RayTracing::Cpu
 {
@@ -31,9 +34,11 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
     Float3 direct = material.Emission
         + Multiply(surface, material.AmbientColor)
             * (lambertian ? 0.0f : std::max(0.0f, scene.AmbientIntensity));
+    const Float3 outwardGeometric = hit.FrontFace ? hit.GeometricNormal : -hit.GeometricNormal;
     struct AccumulateLightSampleCallable
     {
         const SurfaceHit& hit;
+        const Float3& outwardGeometric;
         Float3& direct;
         const Float3& diffuse;
         const bool& lambertian;
@@ -53,6 +58,10 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
             }
             const Float3 direction =
                 lightDirection / std::sqrt(directionLengthSquared);
+            if (Dot(outwardGeometric, direction) <= 0.0f)
+            {
+                return;
+            }
             const float normalToLight =
                 std::max(0.0f, Dot(hit.Normal, direction));
             if (normalToLight <= 0.0f)
@@ -74,11 +83,13 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
                     * (lambertian ? 0.0f : specularAmount);
         }
     };
-    const AccumulateLightSampleCallable accumulateLightSample{hit, direct, diffuse, lambertian, viewDirection, material};
+    const AccumulateLightSampleCallable accumulateLightSample{hit, outwardGeometric, direct, diffuse, lambertian, viewDirection, material};
     struct AccumulateFiniteLightCallable
     {
+        const Scene& scene;
         const Float3& position;
         const SurfaceHit& hit;
+        const Float3& outwardGeometric;
         const RenderSettings& settings;
         AtomicStatistics& statistics;
         const SceneAccelerator& accelerator;
@@ -132,7 +143,7 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
                 settings.ShadowStrength > 0.0f && castShadows)
             {
                 Ray shadowRay;
-                shadowRay.Origin = position + hit.Normal * RayEpsilon;
+                shadowRay.Origin = position + outwardGeometric * RayEpsilon;
                 const Float3 shadowOffset = lightPosition - shadowRay.Origin;
                 const float shadowDistance = std::sqrt(LengthSquared(shadowOffset));
                 shadowRay.MinDistance = RayEpsilon;
@@ -146,7 +157,8 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
                     statistics.ShadowRays.fetch_add(
                         1,
                         std::memory_order_relaxed);
-                    if (accelerator.OccludedAtTime(shadowRay, shadowTests, samples.SceneTime))
+                    if (accelerator.OccludedAtTime(shadowRay, shadowTests, samples.SceneTime) ||
+                        OccludedRectLights(scene, shadowRay, shadowTests))
                     {
                         visibility = occludedVisibility;
                     }
@@ -164,30 +176,28 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
                 visibility);
         }
     };
-    const AccumulateFiniteLightCallable accumulateFiniteLight{position, hit, settings, statistics, accelerator, samples, occludedVisibility, accumulateLightSample, medium};
+    const AccumulateFiniteLightCallable accumulateFiniteLight{scene, position, hit, outwardGeometric, settings, statistics, accelerator, samples, occludedVisibility, accumulateLightSample, medium};
     for (const DirectionalLight& light : scene.DirectionalLights)
     {
         const Float3 lightColor = spectral ? spectral->DirectionalColor(scene, light) : light.Color;
         const Float3 directionToLight = Normalize(light.DirectionToLight);
         const float cosine = std::max(0.0f, Dot(hit.Normal, directionToLight));
-        if (cosine <= 0.0f || light.Intensity <= 0.0f)
+        if (cosine <= 0.0f || Dot(outwardGeometric, directionToLight) <= 0.0f || light.Intensity <= 0.0f)
+        {
             continue;
+        }
         float visibility = 1.0f;
         if (settings.ShadowsEnabled &&
             settings.ShadowStrength > 0.0f && light.CastShadows)
         {
             Ray shadowRay;
-            const Float3 shadowNormal =
-                Dot(hit.Normal, directionToLight) >= 0.0f
-                    ? hit.Normal
-                    : -hit.Normal;
-            shadowRay.Origin =
-                position + shadowNormal * RayEpsilon;
+            shadowRay.Origin = position + outwardGeometric * RayEpsilon;
             shadowRay.Direction = directionToLight;
             shadowRay.MinDistance = RayEpsilon;
             uint64_t shadowTests = 0;
             statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
-            if (accelerator.OccludedAtTime(shadowRay, shadowTests, samples.SceneTime))
+            if (accelerator.OccludedAtTime(shadowRay, shadowTests, samples.SceneTime) ||
+                OccludedRectLights(scene, shadowRay, shadowTests))
             {
                 visibility = occludedVisibility;
             }
@@ -320,17 +330,18 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
                 pdf = DiffusePdf(Dot(hit.Normal, direction), settings.Transport.ImportanceSampling);
                 weight = nee ? MultipleImportance(pdf, EnvironmentPdf(environment, direction), settings.Transport.Mis) : 1;
             }
-            if (!(pdf > 0) || Dot(hit.Normal, direction) <= 0)
+            if (!(pdf > 0) || Dot(hit.Normal, direction) <= 0 || Dot(outwardGeometric, direction) <= 0)
             {
                 continue;
             }
-            const Ray shadow{position + hit.Normal * RayEpsilon, direction, RayEpsilon, MaximumRayDistance};
+            const Ray shadow{position + outwardGeometric * RayEpsilon, direction, RayEpsilon, MaximumRayDistance};
             float visibility = 1;
             if (settings.ShadowsEnabled && settings.ShadowStrength > 0)
             {
                 uint64_t tests = 0;
                 statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
-                if (accelerator.OccludedAtTime(shadow, tests, samples.SceneTime))
+                if (accelerator.OccludedAtTime(shadow, tests, samples.SceneTime) ||
+                    OccludedRectLights(scene, shadow, tests))
                 {
                     visibility = occludedVisibility;
                 }
@@ -339,6 +350,107 @@ Float3 DirectLighting(const Scene& scene, const SceneAccelerator& accelerator, c
             const Float3 emitted = spectral ? spectral->Environment(scene, shadow) : EnvironmentRadiance(scene.Environment, direction);
             const Float3 beam = MediumTransmittance(medium, Ray{position, direction, 0, MaximumRayDistance}, MaximumRayDistance);
             accumulateLightSample(direction, Multiply(emitted, beam) * (weight / pdf), visibility);
+        }
+    }
+
+    const UnregisteredGeometricCatalog geomCatalog =
+        InspectUnregisteredGeometricEmitters(scene, samples.Emitters);
+    if (geomCatalog.Count > 0 && (!lambertian || settings.Transport.NextEventEstimation))
+    {
+        const bool canContinueToGeometry =
+            lambertian && settings.Integrator == Algorithm::PathTracing && bounce < settings.MaxReflectionBounces;
+        const uint32_t geomDomain = (bounce + 1u) * BounceSeedMultiplier ^ 0x47454f4du;
+        const std::function<void(const PackedEmitter&, double, uint32_t)> evaluateSource =
+            [&](const PackedEmitter& source, double selectionProb, uint32_t salt)
+        {
+            if (source.Primitive == hit.PrimitiveIndex)
+            {
+                return;
+            }
+            Float2 posVariates{0.375f, 0.625f};
+            if (lambertian || stochasticLights)
+            {
+                posVariates = Sample2D(samples, geomDomain ^ ((salt + 1u) * LightSampleSeedMultiplier));
+            }
+            const GeometricDirectSample geomSample = EvaluateGeometricEmitterProposal(
+                scene, source, selectionProb, posVariates, position, spectral);
+            if (!geomSample.Valid)
+            {
+                return;
+            }
+            const Float3 toEmitter = geomSample.Position - position;
+            const float dist = std::sqrt(LengthSquared(toEmitter));
+            const Float3 dir = toEmitter / dist;
+            if (Dot(outwardGeometric, dir) <= 0.0f || Dot(hit.Normal, dir) <= 0.0f)
+            {
+                return;
+            }
+            float mis = 1.0f;
+            if (canContinueToGeometry && settings.Transport.Mis != MisHeuristic::None)
+            {
+                const float bsdfPdf = DiffusePdf(Dot(hit.Normal, dir), settings.Transport.ImportanceSampling);
+                mis = MultipleImportance(geomSample.SolidAnglePdf, bsdfPdf, settings.Transport.Mis);
+            }
+            float vis = 1.0f;
+            if (settings.ShadowsEnabled && settings.ShadowStrength > 0.0f && geomSample.CastsShadows)
+            {
+                Ray shadowRay;
+                shadowRay.Origin = position + outwardGeometric * RayEpsilon;
+                const Float3 shadowOffset = geomSample.Position - shadowRay.Origin;
+                const float shadowDist = std::sqrt(LengthSquared(shadowOffset));
+                shadowRay.MinDistance = RayEpsilon;
+                shadowRay.MaxDistance = shadowDist - RayEpsilon;
+                if (shadowRay.MaxDistance > shadowRay.MinDistance)
+                {
+                    shadowRay.Direction = shadowOffset / shadowDist;
+                    uint64_t shadowTests = 0;
+                    statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
+                    if (accelerator.OccludedAtTime(shadowRay, shadowTests, samples.SceneTime) ||
+                        OccludedRectLights(scene, shadowRay, shadowTests))
+                    {
+                        vis = occludedVisibility;
+                    }
+                    statistics.PrimitiveTests.fetch_add(shadowTests, std::memory_order_relaxed);
+                }
+            }
+            const Float3 beam = MediumTransmittance(medium, Ray{position, dir, 0.0f, dist}, dist);
+            accumulateLightSample(dir, Multiply(geomSample.Radiance, beam) * (mis / geomSample.SolidAnglePdf), vis);
+        };
+        if (geomCatalog.Count <= 4u)
+        {
+            uint32_t slot = 0;
+            for (size_t i = geomCatalog.Begin; i < samples.Emitters->Sources.size(); ++i)
+            {
+                const PackedEmitter& source = samples.Emitters->Sources[i];
+                if (IsUnregisteredGeometricEmitter(scene, source) && source.SelectionProbability > 0.0f)
+                {
+                    evaluateSource(source, 1.0, slot++);
+                }
+            }
+        }
+        else
+        {
+            const float pickVariate = (lambertian || stochasticLights)
+                ? Sample2D(samples, geomDomain ^ 0x53454c31u).X
+                : 0.5f;
+            const double targetMass = static_cast<double>(pickVariate) * geomCatalog.TotalSelectionProbability;
+            double cumulative = 0.0;
+            for (size_t i = geomCatalog.Begin; i < samples.Emitters->Sources.size(); ++i)
+            {
+                const PackedEmitter& source = samples.Emitters->Sources[i];
+                if (!IsUnregisteredGeometricEmitter(scene, source) || !(source.SelectionProbability > 0.0f))
+                {
+                    continue;
+                }
+                cumulative += static_cast<double>(source.SelectionProbability);
+                if (targetMass <= cumulative || i + 1 == samples.Emitters->Sources.size())
+                {
+                    evaluateSource(source,
+                                   static_cast<double>(source.SelectionProbability) / geomCatalog.TotalSelectionProbability,
+                                   static_cast<uint32_t>(i));
+                    break;
+                }
+            }
         }
     }
     return direct;
@@ -369,12 +481,13 @@ Float3 PhysicalDirectLighting(const Scene& scene, const SceneAccelerator& accele
         Float3 operator()(Float3 direction, const Float3* endpoint) const
         {
             const float distance = endpoint ? std::sqrt(Dot(*endpoint - position, *endpoint - position)) : MaximumRayDistance;
+            const float solidDistance = endpoint ? distance : 0.0f;
             const float interior = bsdf.ConnectionMeanFreePath(direction, interiorMeanFreePath);
             const Float3 absorption = bsdf.ConnectionAbsorption(direction, interiorAbsorption);
-            const Float3 beer = InteriorTransmittance(absorption, distance);
+            const Float3 beer = InteriorTransmittance(absorption, solidDistance);
             if (interior > 0)
             {
-                const float transmission = std::exp(-distance / interior);
+                const float transmission = solidDistance > 0.0f ? std::exp(-solidDistance / interior) : 1.0f;
                 return beer * transmission;
             }
             return Multiply(beer, MediumTransmittance(medium, Ray{position, direction, 0, distance}, distance));
@@ -383,6 +496,7 @@ Float3 PhysicalDirectLighting(const Scene& scene, const SceneAccelerator& accele
     const BeamCallable beam{position, bsdf, interiorMeanFreePath, interiorAbsorption, medium};
     struct VisibilityCallable
     {
+        const Scene& scene;
         const RenderSettings& settings;
         const SurfaceBsdf& bsdf;
         Float3& position;
@@ -393,7 +507,9 @@ Float3 PhysicalDirectLighting(const Scene& scene, const SceneAccelerator& accele
         float operator()(Float3 direction, const Float3* endpoint, bool shadows) const
         {
             if (!shadows || !settings.ShadowsEnabled || settings.ShadowStrength <= 0)
+            {
                 return 1.0f;
+            }
             Ray shadow;
             shadow.Origin = bsdf.Offset(position, direction);
             shadow.Direction = direction;
@@ -405,17 +521,20 @@ Float3 PhysicalDirectLighting(const Scene& scene, const SceneAccelerator& accele
                 const float distance = std::sqrt(Dot(segment, segment));
                 shadow.MaxDistance = distance - RayEpsilon;
                 if (shadow.MaxDistance <= shadow.MinDistance)
+                {
                     return 1.0f;
+                }
                 shadow.Direction = segment / distance;
             }
             uint64_t tests = 0;
             statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
-            const bool blocked = accelerator.OccludedAtTime(shadow, tests, samples.SceneTime);
+            const bool blocked = accelerator.OccludedAtTime(shadow, tests, samples.SceneTime) ||
+                                 OccludedRectLights(scene, shadow, tests);
             statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
             return blocked ? 1 - std::clamp(settings.ShadowStrength, 0.0f, 1.0f) : 1.0f;
         }
     };
-    const VisibilityCallable visibility{settings, bsdf, position, statistics, accelerator, samples};
+    const VisibilityCallable visibility{scene, settings, bsdf, position, statistics, accelerator, samples};
     struct AccumulateCallable
     {
         const SurfaceBsdf& bsdf;
@@ -548,6 +667,76 @@ Float3 PhysicalDirectLighting(const Scene& scene, const SceneAccelerator& accele
                                                : EnvironmentRadiance(scene.Environment, sample.Direction);
                 result = result + Multiply(Multiply(sample.Weight, emitted), beam(sample.Direction, nullptr)) *
                     (weight * visibility(sample.Direction, nullptr, true));
+            }
+        }
+    }
+    const UnregisteredGeometricCatalog geomCatalog =
+        InspectUnregisteredGeometricEmitters(scene, samples.Emitters);
+    if (geomCatalog.Count > 0 && settings.Transport.NextEventEstimation && !bsdf.IsDelta())
+    {
+        const bool canContinueToGeometry =
+            (settings.Integrator == Algorithm::PathTracing && bounce < settings.MaxReflectionBounces) ||
+            (settings.Integrator == Algorithm::DistributedRayTracing &&
+             bounce < settings.MaxReflectionBounces &&
+             !bsdf.IsDelta());
+        const uint32_t geomDomain = (bounce + 1u) * BounceSeedMultiplier ^ 0x5047454fu;
+        const std::function<void(const PackedEmitter&, double, uint32_t)> evaluateSource =
+            [&](const PackedEmitter& source, double selectionProb, uint32_t salt)
+        {
+            const Float2 posVariates = Sample2D(samples, geomDomain ^ ((salt + 1u) * LightSampleSeedMultiplier));
+            const GeometricDirectSample geomSample = EvaluateGeometricEmitterProposal(
+                scene, source, selectionProb, posVariates, position, spectral);
+            if (!geomSample.Valid)
+            {
+                return;
+            }
+            const Float3 toEmitter = geomSample.Position - position;
+            const Float3 dir = Normalize(toEmitter);
+            const SurfaceEvaluation evaluation = bsdf.Evaluate(dir, importance);
+            if (evaluation.Value.X == 0.0f && evaluation.Value.Y == 0.0f && evaluation.Value.Z == 0.0f)
+            {
+                return;
+            }
+            float mis = 1.0f;
+            if (canContinueToGeometry && settings.Transport.Mis != MisHeuristic::None)
+            {
+                mis = MultipleImportance(geomSample.SolidAnglePdf, evaluation.Pdf, settings.Transport.Mis);
+            }
+            accumulate(dir, geomSample.Radiance, &geomSample.Position, geomSample.CastsShadows,
+                       mis / geomSample.SolidAnglePdf);
+        };
+        if (geomCatalog.Count <= 4u)
+        {
+            uint32_t slot = 0;
+            for (size_t i = geomCatalog.Begin; i < samples.Emitters->Sources.size(); ++i)
+            {
+                const PackedEmitter& source = samples.Emitters->Sources[i];
+                if (IsUnregisteredGeometricEmitter(scene, source) && source.SelectionProbability > 0.0f)
+                {
+                    evaluateSource(source, 1.0, slot++);
+                }
+            }
+        }
+        else
+        {
+            const float pickVariate = Sample2D(samples, geomDomain ^ 0x53454c32u).X;
+            const double targetMass = static_cast<double>(pickVariate) * geomCatalog.TotalSelectionProbability;
+            double cumulative = 0.0;
+            for (size_t i = geomCatalog.Begin; i < samples.Emitters->Sources.size(); ++i)
+            {
+                const PackedEmitter& source = samples.Emitters->Sources[i];
+                if (!IsUnregisteredGeometricEmitter(scene, source) || !(source.SelectionProbability > 0.0f))
+                {
+                    continue;
+                }
+                cumulative += static_cast<double>(source.SelectionProbability);
+                if (targetMass <= cumulative || i + 1 == samples.Emitters->Sources.size())
+                {
+                    evaluateSource(source,
+                                   static_cast<double>(source.SelectionProbability) / geomCatalog.TotalSelectionProbability,
+                                   static_cast<uint32_t>(i));
+                    break;
+                }
             }
         }
     }

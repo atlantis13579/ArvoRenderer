@@ -1,12 +1,13 @@
 #include "Renderer/MicropolygonPreparation.h"
 #include "Renderer/MicropolygonStitching.h"
 #include "Renderer/GeometryGuides.h"
+#include "RayTracer/HostBuilders/HostBuilders.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <map>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace Arvo::RayTracing
 {
@@ -204,6 +205,32 @@ class Fingerprint
         return Value;
     }
 };
+struct CornerKeyHash
+{
+    std::size_t operator()(const std::array<uint32_t, 4>& key) const noexcept
+    {
+        std::uint64_t h = 14695981039346656037ull;
+        for (std::size_t index = 0; index < key.size(); ++index)
+        {
+            h ^= static_cast<std::uint64_t>(key[index]);
+            h *= 1099511628211ull;
+        }
+        return static_cast<std::size_t>(h);
+    }
+};
+
+struct EdgeKeyHash
+{
+    std::size_t operator()(const std::pair<uint32_t, uint32_t>& key) const noexcept
+    {
+        std::uint64_t h = (static_cast<std::uint64_t>(key.first) << 32u) | static_cast<std::uint64_t>(key.second);
+        h ^= h >> 33u;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33u;
+        return static_cast<std::size_t>(h);
+    }
+};
+
 bool Stopped(const Detail::CancellationProbe& cancelled)
 {
     return cancelled && cancelled();
@@ -294,7 +321,20 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 return result;
             const Arvo::RayTracing::SceneGeometry* geometry = scene.Geometries[instance.GeometryIndex].get();
             population += geometry->Triangles.size();
-            groups.push_back({geometry, instance, Affine(instance.ObjectToWorld), false,
+            std::array<float, 12> referenceWorld = instance.ObjectToWorld;
+            if (instance.Motion.Enabled)
+            {
+                const MotionData::Pose midpointPose =
+                    HostBuilders::InterpolateRigidMotion(instance.Motion.Transform, 0.5f);
+                if (!HostBuilders::TryComposeAffineFloatWithRigidPose(
+                    instance.ObjectToWorld,
+                    midpointPose,
+                    referenceWorld))
+                {
+                    throw std::invalid_argument("Dicing moving instance transform exceeds float range");
+                }
+            }
+            groups.push_back({geometry, instance, Affine(referenceWorld), false,
                               instance.Motion.Enabled ? uint32_t(groups.size()) : 0});
             if (population > options.TriangleBudget)
                 throw std::length_error("Source triangles exceed the micropolygon budget");
@@ -305,7 +345,8 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         patches.reserve(population);
         // Corner identity crosses shading/UV/material seams but never joins
         // separate moving instances merely because they overlap at frame zero.
-        std::map<std::array<uint32_t, 4>, uint32_t> corners;
+        std::unordered_map<std::array<uint32_t, 4>, uint32_t, CornerKeyHash> corners;
+        corners.reserve(population * 2u + 16u);
         bool selected = false;
         for (uint32_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex)
         {
@@ -366,7 +407,8 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
         Components connectivity(patches.size());
         M::EdgeLevels levels;
         levels.EdgeIds.reserve(3 * patches.size());
-        std::map<std::pair<uint32_t, uint32_t>, uint32_t> edges;
+        std::unordered_map<std::pair<uint32_t, uint32_t>, uint32_t, EdgeKeyHash> edges;
+        edges.reserve(patches.size() * 2u + 16u);
         for (uint32_t index = 0; index < patches.size(); ++index)
         {
             if (Stopped(cancelled))
@@ -591,7 +633,33 @@ MicropolygonResult PrepareMicropolygons(const Scene& scene, const Camera& camera
                 Arvo::RayTracing::GeometryInstance instance = group.Instance;
                 instance.GeometryIndex = uint32_t(prepared->Geometries.size());
                 if (!instance.Motion.Enabled)
+                {
                     instance.ObjectToWorld = Identity;
+                }
+                else
+                {
+                    // TriangleAppender transformed vertices back by (A * M(0.5))^-1 = M(0.5)^-1 * A^-1.
+                    // Restore M(0.5) into object vertices so runtime A * M(t) * p matches the midpoint pose!
+                    const MotionData::Pose midpointPose =
+                        HostBuilders::InterpolateRigidMotion(instance.Motion.Transform, 0.5f);
+                    std::array<float, 12> midMatrix{};
+                    if (!HostBuilders::TryComposeAffineFloatWithRigidPose(Identity, midpointPose, midMatrix))
+                    {
+                        throw std::runtime_error("Dicing moving instance local restoration failed");
+                    }
+                    const Affine midAffine(midMatrix);
+                    std::vector<Triangle>& tris = outputGroups[groupIndex]->Triangles;
+                    for (std::size_t ti = 0; ti < tris.size(); ++ti)
+                    {
+                        Triangle& t = tris[ti];
+                        t.Position0 = Affine::Point(midAffine.Forward, t.Position0);
+                        t.Position1 = Affine::Point(midAffine.Forward, t.Position1);
+                        t.Position2 = Affine::Point(midAffine.Forward, t.Position2);
+                        t.Normal0 = Affine::Normal(midAffine.Inverse, t.Normal0);
+                        t.Normal1 = Affine::Normal(midAffine.Inverse, t.Normal1);
+                        t.Normal2 = Affine::Normal(midAffine.Inverse, t.Normal2);
+                    }
+                }
                 prepared->Geometries.push_back(outputGroups[groupIndex]);
                 prepared->Instances.push_back(instance);
                 result.InstanceSources.push_back(groupIndex - 1);

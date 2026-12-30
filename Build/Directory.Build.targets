@@ -1,5 +1,6 @@
 <Project>
-  <PropertyGroup>
+  <!-- CMake WINDOWS_EXPORT_ALL_SYMBOLS expects object files in the generator IntDir. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' != 'ArvoEngine'">
     <IntDir>$(MSBuildThisFileDirectory)..\Intermediate\VS2022\$(MSBuildProjectName)\$(Configuration)\</IntDir>
     <IntDirFullPath>$([System.IO.Path]::GetFullPath('$(IntDir)'))</IntDirFullPath>
     <DesktopDeployRecipeFile>$(IntDirFullPath)$(TargetName)$(TargetExt).recipe</DesktopDeployRecipeFile>

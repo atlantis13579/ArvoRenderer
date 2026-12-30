@@ -258,44 +258,19 @@ namespace Arvo::Renderer
                         if (FAILED(result))
                             return Fail(HResultMessage("ID3D11Device::CreateTexture2D(color staging)", result));
 
-                        colorDesc.Usage = D3D11_USAGE_DEFAULT;
-			colorDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
-			colorDesc.CPUAccessFlags = 0;
-			colorDesc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
-			ComPtr<ID3D11Texture2D> outlineMaskTexture;
-			ComPtr<ID3D11RenderTargetView> outlineMaskTarget;
-			ComPtr<ID3D11Texture2D> outlineMaskStaging;
-			result = Device->CreateTexture2D(&colorDesc, nullptr, outlineMaskTexture.GetAddressOf());
-                        if (FAILED(result))
-                            return Fail(HResultMessage("ID3D11Device::CreateTexture2D(outline mask)", result));
-                        result = Device->CreateRenderTargetView(
-				outlineMaskTexture.Get(), nullptr, outlineMaskTarget.GetAddressOf());
-                        if (FAILED(result))
-                            return Fail(HResultMessage(
-                                "ID3D11Device::CreateRenderTargetView(outline mask)", result));
-                        colorDesc.Usage = D3D11_USAGE_STAGING;
-			colorDesc.BindFlags = 0;
-			colorDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-			result = Device->CreateTexture2D(
-				&colorDesc, nullptr, outlineMaskStaging.GetAddressOf());
-                        if (FAILED(result))
-                            return Fail(HResultMessage(
-                                "ID3D11Device::CreateTexture2D(outline mask staging)", result));
-
                         ComPtr<ID3D11Texture2D> depthTexture;
 			ComPtr<ID3D11DepthStencilView> depthTarget;
 			ComPtr<ID3D11Texture2D> depthStaging;
 			ComPtr<ID3D11ShaderResourceView> unusedShaderView;
 			if (!CreateDepthTexture(width, height, false, depthTexture, depthTarget,
 				unusedShaderView, &depthStaging))
+			{
 				return false;
+			}
 
 			ColorTexture = std::move(colorTexture);
 			ColorTarget = std::move(colorTarget);
 			ColorStaging = std::move(colorStaging);
-			OutlineMaskTexture = std::move(outlineMaskTexture);
-			OutlineMaskTarget = std::move(outlineMaskTarget);
-			OutlineMaskStaging = std::move(outlineMaskStaging);
 			DepthTexture = std::move(depthTexture);
 			DepthTarget = std::move(depthTarget);
 			DepthStaging = std::move(depthStaging);
@@ -528,177 +503,6 @@ namespace Arvo::Renderer
 			return true;
 		}
 
-		bool ReadOutlineMask(std::vector<std::uint16_t>& output)
-		{
-			Context->CopyResource(OutlineMaskStaging.Get(), OutlineMaskTexture.Get());
-			D3D11_MAPPED_SUBRESOURCE mapped = {};
-			const HRESULT result = Context->Map(
-				OutlineMaskStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-                        if (FAILED(result))
-                            return Fail(HResultMessage(
-                                "ID3D11DeviceContext::Map(outline mask)", result));
-                        output.resize(static_cast<std::size_t>(CreateInfo.Width) * CreateInfo.Height * 4);
-			const std::size_t rowSize =
-				static_cast<std::size_t>(CreateInfo.Width) * 4 * sizeof(std::uint16_t);
-			for (int row = 0; row < CreateInfo.Height; ++row)
-			{
-				std::memcpy(
-					reinterpret_cast<std::uint8_t*>(output.data())
-						+ static_cast<std::size_t>(row) * rowSize,
-					static_cast<const std::uint8_t*>(mapped.pData)
-						+ static_cast<std::size_t>(row) * mapped.RowPitch,
-					rowSize);
-			}
-			Context->Unmap(OutlineMaskStaging.Get(), 0);
-			return true;
-		}
-
-		void ApplyOutline(
-			const std::vector<std::uint16_t>& mask,
-			std::vector<std::uint8_t>& color) const
-		{
-			const int width = CreateInfo.Width;
-			const int height = CreateInfo.Height;
-			const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
-			if (width <= 0 || height <= 0
-				|| mask.size() != pixelCount * 4
-				|| color.size() != pixelCount * 4)
-			{
-				return;
-			}
-
-			std::vector<std::uint32_t> bestDistance(
-				pixelCount, std::numeric_limits<std::uint32_t>::max());
-			std::vector<std::uint32_t> bestSource(
-				pixelCount, std::numeric_limits<std::uint32_t>::max());
-			struct RadiusAtCallable
-			{
-				const std::vector<std::uint16_t>& mask;
-
-				int operator()(std::size_t pixel) const
-				{
-					return static_cast<int>(mask[pixel * 4 + 3] >> 8);
-				}
-			};
-			const RadiusAtCallable radiusAt{mask};
-			for (int sourceY = 0; sourceY < height; ++sourceY)
-			{
-				for (int sourceX = 0; sourceX < width; ++sourceX)
-				{
-					const std::size_t sourcePixel =
-						static_cast<std::size_t>(sourceY) * width + sourceX;
-					const int radius = radiusAt(sourcePixel);
-					if (radius <= 0)
-					{
-						continue;
-					}
-
-					bool boundary = false;
-					for (int neighborY = -1; neighborY <= 1 && !boundary; ++neighborY)
-					{
-						for (int neighborX = -1; neighborX <= 1; ++neighborX)
-						{
-							if (neighborX == 0 && neighborY == 0)
-							{
-								continue;
-							}
-							const int x = sourceX + neighborX;
-							const int y = sourceY + neighborY;
-							if (x < 0 || x >= width || y < 0 || y >= height
-								|| radiusAt(static_cast<std::size_t>(y) * width + x) == 0)
-							{
-								boundary = true;
-								break;
-							}
-						}
-					}
-					if (!boundary)
-					{
-						continue;
-					}
-
-					const int minimumX = std::max(0, sourceX - radius);
-					const int maximumX = std::min(width - 1, sourceX + radius);
-					const int minimumY = std::max(0, sourceY - radius);
-					const int maximumY = std::min(height - 1, sourceY + radius);
-					const std::uint32_t radiusSquared =
-						static_cast<std::uint32_t>(radius * radius);
-					for (int targetY = minimumY; targetY <= maximumY; ++targetY)
-					{
-						for (int targetX = minimumX; targetX <= maximumX; ++targetX)
-						{
-							const int deltaX = targetX - sourceX;
-							const int deltaY = targetY - sourceY;
-							const std::uint32_t distance =
-								static_cast<std::uint32_t>(
-									deltaX * deltaX + deltaY * deltaY);
-							if (distance > radiusSquared)
-							{
-								continue;
-							}
-							const std::size_t targetPixel =
-								static_cast<std::size_t>(targetY) * width + targetX;
-							if (radiusAt(targetPixel) != 0
-								|| distance >= bestDistance[targetPixel])
-							{
-								continue;
-							}
-							bestDistance[targetPixel] = distance;
-							bestSource[targetPixel] =
-								static_cast<std::uint32_t>(sourcePixel);
-						}
-					}
-				}
-			}
-
-			for (std::size_t targetPixel = 0;
-				targetPixel < pixelCount;
-				++targetPixel)
-			{
-				if (bestSource[targetPixel] ==
-					std::numeric_limits<std::uint32_t>::max())
-				{
-					continue;
-				}
-				const std::size_t sourcePixel = bestSource[targetPixel];
-				const std::uint16_t packedOutline =
-					mask[sourcePixel * 4 + 3];
-				const float opacity =
-					static_cast<float>(packedOutline & 0xffu) / 255.0f;
-				if (opacity <= 0.0f)
-				{
-					continue;
-				}
-				for (std::size_t channel = 0; channel < 3; ++channel)
-				{
-					const float sourceSRGB =
-						static_cast<float>(mask[sourcePixel * 4 + channel])
-						/ 65535.0f;
-					const float destinationSRGB =
-						static_cast<float>(color[targetPixel * 4 + channel])
-						/ 255.0f;
-					const float blendedLinear =
-						SRGBToLinearChannel(sourceSRGB) * opacity +
-						SRGBToLinearChannel(destinationSRGB) *
-							(1.0f - opacity);
-					color[targetPixel * 4 + channel] =
-						static_cast<std::uint8_t>(std::lround(
-							std::clamp(
-								LinearToSRGBChannel(blendedLinear),
-								0.0f,
-								1.0f) * 255.0f));
-				}
-				const float destinationAlpha =
-					static_cast<float>(color[targetPixel * 4 + 3]) / 255.0f;
-				color[targetPixel * 4 + 3] =
-					static_cast<std::uint8_t>(std::lround(
-						std::clamp(
-							opacity + destinationAlpha * (1.0f - opacity),
-							0.0f,
-							1.0f) * 255.0f));
-			}
-		}
-
 		bool ReadDepth(ID3D11Texture2D* source, ID3D11Texture2D* staging,
 			int width, int height, std::vector<float>& output)
 		{
@@ -764,9 +568,6 @@ namespace Arvo::Renderer
 		ComPtr<ID3D11Texture2D> ColorStaging;
 		ComPtr<ID3D11Texture2D> RefractionTexture;
 		ComPtr<ID3D11ShaderResourceView> RefractionView;
-		ComPtr<ID3D11Texture2D> OutlineMaskTexture;
-		ComPtr<ID3D11RenderTargetView> OutlineMaskTarget;
-		ComPtr<ID3D11Texture2D> OutlineMaskStaging;
 		ComPtr<ID3D11Texture2D> DepthTexture;
 		ComPtr<ID3D11DepthStencilView> DepthTarget;
 		ComPtr<ID3D11Texture2D> DepthStaging;
@@ -813,7 +614,6 @@ namespace Arvo::Renderer
 		bool WorldBound = false;
 		bool ViewProjectionBound = false;
 		bool LightViewProjectionBound = false;
-		bool HasOutlineMaskThisFrame = false;
 	};
 
 	DX11RHI::DX11RHI() : m_Impl(std::make_unique<Impl>()) {}
@@ -893,9 +693,6 @@ namespace Arvo::Renderer
             m_Impl->ColorStaging.Reset();
             m_Impl->RefractionView.Reset();
             m_Impl->RefractionTexture.Reset();
-            m_Impl->OutlineMaskTexture.Reset();
-            m_Impl->OutlineMaskTarget.Reset();
-            m_Impl->OutlineMaskStaging.Reset();
             m_Impl->DepthTexture.Reset();
             m_Impl->DepthTarget.Reset();
             m_Impl->DepthStaging.Reset();
@@ -923,7 +720,6 @@ namespace Arvo::Renderer
             m_Impl->Initialized = false;
             m_Impl->FrameOpen = false;
             m_Impl->PassOpen = false;
-            m_Impl->HasOutlineMaskThisFrame = false;
             m_Impl->LastShadowTexture = {};
             m_Impl->OwnerThread = {};
 	}
@@ -967,19 +763,21 @@ namespace Arvo::Renderer
 	bool DX11RHI::Resize(int width, int height)
 	{
 		if (!m_Impl->CheckThread("Resize") || m_Impl->FrameOpen || width <= 0 || height <= 0)
+		{
 			return m_Impl->Fail("DX11 cannot resize in its current state");
+		}
 		if (width == m_Impl->CreateInfo.Width && height == m_Impl->CreateInfo.Height
 			&& m_Impl->ColorTexture && m_Impl->ColorTarget && m_Impl->ColorStaging
-			&& m_Impl->OutlineMaskTexture && m_Impl->OutlineMaskTarget
-			&& m_Impl->OutlineMaskStaging && m_Impl->DepthTexture
-			&& m_Impl->DepthTarget && m_Impl->DepthStaging)
+			&& m_Impl->DepthTexture && m_Impl->DepthTarget && m_Impl->DepthStaging)
 		{
 			m_Impl->LastError.clear();
 			return true;
 		}
-                if (!m_Impl->CreateOffscreenTargets(width, height))
-                    return false;
-                m_Impl->CreateInfo.Width = width;
+		if (!m_Impl->CreateOffscreenTargets(width, height))
+		{
+			return false;
+		}
+		m_Impl->CreateInfo.Width = width;
 		m_Impl->CreateInfo.Height = height;
 		return true;
 	}
@@ -1170,7 +968,6 @@ namespace Arvo::Renderer
 		m_Impl->PendingFrame.Backend = RHIBackend::DX11;
 		m_Impl->PendingFrame.Statistics.FrameNumber = m_Impl->FrameNumber + 1;
 		m_Impl->FrameOpen = true;
-		m_Impl->HasOutlineMaskThisFrame = false;
 		m_Impl->LastShadowTexture = {};
 		m_Impl->LastError.clear();
 		return true;
@@ -1203,7 +1000,6 @@ namespace Arvo::Renderer
 		m_Impl->WorldBound = false;
 		m_Impl->ViewProjectionBound = false;
 		m_Impl->LightViewProjectionBound = false;
-		m_Impl->HasOutlineMaskThisFrame = false;
 	}
 
 	bool DX11RHI::BeginPass(const PassDesc& desc)
@@ -1218,17 +1014,7 @@ namespace Arvo::Renderer
 		int height = m_Impl->CreateInfo.Height;
 		if (desc.Type == PassType::Outline)
 		{
-			if (desc.Target)
-			{
-				return m_Impl->Fail("DX11 outline passes use the internal visibility mask");
-			}
-			renderTarget = m_Impl->OutlineMaskTarget.Get();
-			if (!m_Impl->HasOutlineMaskThisFrame)
-			{
-				const float clearMask[] = { 0.0f, 0.0f, 0.0f, 0.0f };
-				m_Impl->Context->ClearRenderTargetView(renderTarget, clearMask);
-			}
-			m_Impl->HasOutlineMaskThisFrame = true;
+			return m_Impl->Fail("DX11 outlines are composited on the captured frame without a GPU outline mask target");
 		}
 		else if (desc.Target)
 		{
@@ -1641,21 +1427,17 @@ namespace Arvo::Renderer
 		m_Impl->PendingFrame.Statistics.PassCount = static_cast<std::uint32_t>(m_Impl->PendingFrame.Passes.size());
 		m_Impl->PendingFrame.Width = static_cast<std::uint32_t>(m_Impl->CreateInfo.Width);
 		m_Impl->PendingFrame.Height = static_cast<std::uint32_t>(m_Impl->CreateInfo.Height);
-		const bool captureDepth = IsDepthCaptureRequired() ||
-			m_Impl->PendingFrame.Statistics.OutlineDrawCallCount > 0;
-                if (!m_Impl->ReadColor(m_Impl->PendingFrame.ColorRGBA8))
-                    return false;
-                if (captureDepth &&
+		const bool captureDepth = IsDepthCaptureRequired();
+		if (!m_Impl->ReadColor(m_Impl->PendingFrame.ColorRGBA8))
+		{
+			return false;
+		}
+		if (captureDepth &&
 			!m_Impl->ReadDepth(m_Impl->DepthTexture.Get(), m_Impl->DepthStaging.Get(),
 				m_Impl->CreateInfo.Width, m_Impl->CreateInfo.Height,
 				m_Impl->PendingFrame.Depth32))
-                    return false;
-		if (m_Impl->HasOutlineMaskThisFrame)
 		{
-			std::vector<std::uint16_t> outlineMask;
-                        if (!m_Impl->ReadOutlineMask(outlineMask))
-                            return false;
-                        m_Impl->ApplyOutline(outlineMask, m_Impl->PendingFrame.ColorRGBA8);
+			return false;
 		}
 		m_Impl->LastFrame = std::move(m_Impl->PendingFrame);
 		m_Impl->FrameNumber = m_Impl->LastFrame.Statistics.FrameNumber;

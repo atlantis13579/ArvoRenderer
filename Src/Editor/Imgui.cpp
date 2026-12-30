@@ -682,6 +682,15 @@ bool imguiSlider(const char* text, float* val, float vmin, float vmax, float vin
 				u = 1;
 			*val = vmin + u*(vmax-vmin);
 			*val = floorf(*val/vinc+0.5f)*vinc; // Snap to vinc
+			if (*val < vmin)
+			{
+				*val = vmin;
+			}
+			if (*val > vmax)
+			{
+				*val = vmax;
+			}
+			u = (*val - vmin) / (vmax - vmin);
 			m = (int)(u * range);
 			valChanged = true;
 		}

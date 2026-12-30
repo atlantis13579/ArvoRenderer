@@ -99,6 +99,7 @@ struct PreparedEmissionScene
         uint32_t MaterialIndex, Next;
     };
     std::vector<InteriorLink> Enclosing;
+    std::vector<uint32_t> EmitterEnclosingMaterial;
 
     // Indexing and selection always use Sources.size(). Only the photon
     // upload contains the optional links following the last emitter.

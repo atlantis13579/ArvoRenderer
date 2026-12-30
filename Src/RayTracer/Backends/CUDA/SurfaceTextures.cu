@@ -91,10 +91,14 @@ __device__ bool SurfaceCovered(const FrameConstants& scene, unsigned index, floa
     {
         return false;
     }
-    const float values[7] = {ray.Origin.X, ray.Origin.Y, ray.Origin.Z,
-                             ray.Direction.X, ray.Direction.Y, ray.Direction.Z, distance};
+    const float values[5] = {
+        floorf((ray.Origin.X + ray.Direction.X * distance) * 65536.0f + 0.5f),
+        floorf((ray.Origin.Y + ray.Direction.Y * distance) * 65536.0f + 0.5f),
+        floorf((ray.Origin.Z + ray.Direction.Z * distance) * 65536.0f + 0.5f),
+        floorf(uv.x * 1048576.0f + 0.5f),
+        floorf(uv.y * 1048576.0f + 0.5f)};
     unsigned hash = 2166136261u;
-    for (unsigned component = 0; component < 7; ++component)
+    for (unsigned component = 0; component < 5; ++component)
     {
         const unsigned bits = values[component] == 0 ? 0u : __float_as_uint(values[component]);
         hash = (hash ^ bits) * 16777619u;

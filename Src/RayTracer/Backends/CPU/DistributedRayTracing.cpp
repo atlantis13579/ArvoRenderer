@@ -4,6 +4,7 @@
 #include "RayTracer/Backends/CPU/SubsurfaceScattering.h"
 #include "RayTracer/Backends/CPU/VolumeLighting.h"
 #include "RayTracer/Backends/CPU/InteriorAbsorption.h"
+#include "RayTracer/Backends/CPU/GeometricDirectLighting.h"
 #include "RectLightIntersection.h"
 
 #include <algorithm>
@@ -47,24 +48,32 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
     Float3 radiance;
     Float3 throughput(1.0f, 1.0f, 1.0f);
     bool includeRegisteredEmission = true;
+    bool previousGlossyPhysical = false;
+    float previousContinuationPdf = 0.0f;
+    Float3 previousOrigin = ray.Origin;
     InteriorLayers layers;
     uint32_t parentLayer = 0;
     uint32_t interiorMaterial = samples.CameraInterior;
     for (uint32_t bounce = 0; bounce <= settings.MaxReflectionBounces; ++bounce)
     {
         if (cancellation && cancellation())
+        {
             break;
+        }
         SurfaceHit hit;
         uint64_t tests = 0;
         // One shutter observation is retained by every continuation and light
         // connection; resampling time at a bounce would join different scenes.
         const bool found = accelerator.IntersectAtTime(ray, hit, tests, samples.SceneTime);
         float segmentEnd = found ? hit.Distance : ray.MaxDistance;
-        const RectAreaLight* rectangle = IntersectRectLights(scene, ray, segmentEnd);
+        bool rectangleFront = false;
+        const RectAreaLight* rectangle = IntersectRectLights(scene, ray, segmentEnd, &rectangleFront);
         statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         if (interiorMaterial == ~0u && found && !hit.FrontFace &&
             HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
+        {
             interiorMaterial = hit.MaterialIndex;
+        }
         if (interiorMaterial != InvalidRayPrimitiveIndex)
         {
             constexpr uint32_t FreeFlightScramble = 0x7a4d2e91u, PhaseScramble = 0x3c6ef372u;
@@ -81,21 +90,31 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
             }
             else
             {
-                flight.Distance = segmentEnd;
+                flight.Distance = (found || rectangle != nullptr) ? segmentEnd : 0.0f;
             }
-            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, flight.Distance));
+            const float solidDistance = flight.Scattered ? flight.Distance :
+                ((found || rectangle != nullptr) ? segmentEnd : 0.0f);
+            throughput = Multiply(throughput, InteriorTransmittance(interior.InteriorAbsorption, solidDistance));
             if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
+            {
                 break;
+            }
             if (flight.Scattered)
             {
                 const Float3 position = ray.Origin + ray.Direction * flight.Distance;
-                radiance = radiance + Multiply(throughput, VolumeDirectLighting(scene, accelerator, position,
-                    ray.Direction, settings, statistics, cancellation, samples, bounce, nullptr, &medium));
+                if (HasSubmergedEmitter(samples.Emitters, interiorMaterial))
+                {
+                    radiance = radiance + Multiply(throughput, VolumeDirectLighting(scene, accelerator, position,
+                        ray.Direction, settings, statistics, cancellation, samples, bounce, nullptr, &medium));
+                }
                 if (bounce == settings.MaxReflectionBounces)
+                {
                     break;
+                }
                 const Arvo::RayTracing::Cpu::SubsurfaceDirection phase = SampleSubsurfaceDirection(ray.Direction, medium.Anisotropy,
                     Sample2D(samples, domain ^ PhaseScramble), settings.Transport.ImportanceSampling);
                 throughput = throughput * phase.Weight;
+                previousGlossyPhysical = false;
                 ray = {position, phase.Direction, RayEpsilon, MaximumRayDistance};
                 includeRegisteredEmission = false;
                 statistics.ReflectionRays.fetch_add(1, std::memory_order_relaxed);
@@ -104,7 +123,7 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         }
         if (rectangle)
         {
-            if (includeRegisteredEmission)
+            if (rectangleFront && includeRegisteredEmission)
             {
                 const Float3 color = rectangle->Color;
                 const float scale = rectangle->Intensity / (rectangle->Size.X * rectangle->Size.Y);
@@ -128,13 +147,27 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         const Float3 position = ray.Origin + ray.Direction * hit.Distance;
         if (material.Model != MaterialModel::Legacy)
         {
+            float unregisteredEmissionWeight = 1.0f;
+            if (!material.SampledEmitter && previousGlossyPhysical && settings.Transport.NextEventEstimation &&
+                (material.Emission.X > 0.0f || material.Emission.Y > 0.0f || material.Emission.Z > 0.0f))
+            {
+                const float lightPdf = EffectiveGeometricEmitterSolidAnglePdf(
+                    scene, samples.Emitters, hit.PrimitiveIndex, hit.GeometricNormal, previousOrigin, position);
+                if (lightPdf > 0.0f)
+                {
+                    unregisteredEmissionWeight = settings.Transport.Mis == MisHeuristic::None
+                        ? 0.0f
+                        : MultipleImportance(previousContinuationPdf, lightPdf, settings.Transport.Mis);
+                }
+            }
             const uint32_t exterior = material.Model == MaterialModel::Dielectric && !hit.FrontFace ?
                 CameraParent(layers, parentLayer, samples.CameraParents) : interiorMaterial;
             const Float3 exteriorAbsorption = exterior == ~0u ? Float3{} :
                 scene.Materials[exterior].InteriorAbsorption;
             const SurfaceBsdf bsdf(scene, material, hit, -ray.Direction, surface);
-            const Float3 emission =
-                includeRegisteredEmission || !material.SampledEmitter ? material.Emission : Float3();
+            const Float3 emission = material.SampledEmitter
+                ? (includeRegisteredEmission ? material.Emission : Float3())
+                : (material.Emission * unregisteredEmissionWeight);
             radiance = radiance +
                        Multiply(throughput, emission + PhysicalDirectLighting(scene, accelerator, position,
                                                                               bsdf, settings, statistics,
@@ -143,7 +176,9 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
                                                                               ? 0 : scene.Materials[interiorMaterial].SubsurfaceMeanFreePath,
                                                                               exteriorAbsorption));
             if (material.Model == MaterialModel::Diffuse || bounce == settings.MaxReflectionBounces)
+            {
                 break;
+            }
             // One visible-normal/Fresnel event continues each glossy or ideal ray.
             // Null samples retain their probability. No diffuse bounce or roulette
             // is hidden in this estimator; its available transport policy is fixed.
@@ -151,10 +186,17 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
             const SurfaceSample continuation = bsdf.Sample(
                 Sample2D(samples, dimension), Sample2D(samples, dimension ^ LobeSelectionScramble).X, true);
             if (continuation.Event == ScatteringNone || continuation.Pdf <= 0)
+            {
                 break;
+            }
             throughput = Multiply(throughput, continuation.Weight);
             if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0)
+            {
                 break;
+            }
+            previousOrigin = position;
+            previousContinuationPdf = continuation.Pdf;
+            previousGlossyPhysical = (continuation.Event & ScatteringDelta) == 0u;
             ray.Origin = bsdf.Offset(position, continuation.Direction);
             ray.Direction = continuation.Direction;
             ray.MinDistance = RayEpsilon;
@@ -174,11 +216,15 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
             DirectLighting(scene, accelerator, ray, hit, surface, settings, statistics, cancellation, samples,
                            bounce, DirectLightingModel::LegacyBlinnPhong, true);
         if (!includeRegisteredEmission && material.SampledEmitter)
+        {
             direct = direct - material.Emission;
+        }
         const float reflectivity = std::clamp(material.Reflectivity, 0.0f, 1.0f);
         radiance = radiance + Multiply(throughput, direct) * (1.0f - reflectivity);
         if (reflectivity <= 0.0f || bounce == settings.MaxReflectionBounces)
+        {
             break;
+        }
 
         const float exponent = std::max(material.Shininess, 1.0f);
         const Float2 variates = Sample2D(samples, (bounce + 1u) * BounceSeedMultiplier);
@@ -186,18 +232,21 @@ Float3 DistributedRayTracing(const Scene &scene, const SceneAccelerator &acceler
         const float lobeSine = std::sqrt(std::max(0.0f, 1.0f - lobeCosine * lobeCosine));
         const float azimuth = 2.0f * Pi * variates.Y;
         const Float3 reflection = Normalize(Reflect(ray.Direction, hit.Normal));
-        const Float3 helper = std::fabs(reflection.Y) < BasisParallelThreshold ? Float3(0.0f, 1.0f, 0.0f)
-                                                                               : Float3(1.0f, 0.0f, 0.0f);
-        const Float3 tangent = Normalize(Cross(helper, reflection));
-        const Float3 bitangent = Cross(reflection, tangent);
+        Float3 tangent;
+        Float3 bitangent;
+        BuildOrthonormalBasis(reflection, tangent, bitangent);
         const Float3 outgoing =
             Normalize(tangent * (lobeSine * std::cos(azimuth)) + bitangent * (lobeSine * std::sin(azimuth)) +
                       reflection * lobeCosine);
+        const Float3 outwardGeometric = hit.FrontFace ? hit.GeometricNormal : -hit.GeometricNormal;
         const float surfaceCosine = std::max(0.0f, Dot(hit.Normal, outgoing));
-        if (surfaceCosine <= 0.0f)
+        if (surfaceCosine <= 0.0f || Dot(outwardGeometric, outgoing) <= 0.0f)
+        {
             break;
+        }
         throughput = throughput * (reflectivity * (exponent + 2.0f) / (exponent + 1.0f) * surfaceCosine);
-        ray.Origin = position + hit.Normal * RayEpsilon;
+        previousGlossyPhysical = false;
+        ray.Origin = position + outwardGeometric * RayEpsilon;
         ray.Direction = outgoing;
         ray.MinDistance = RayEpsilon;
         ray.MaxDistance = MaximumRayDistance;

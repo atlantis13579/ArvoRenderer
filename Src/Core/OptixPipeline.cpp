@@ -2,10 +2,12 @@
 #    define NOMINMAX
 #endif
 #include "Core/OptixPipeline.h"
+#include "Core/ShaderCompression.h"
 #include <optix_function_table_definition.h>
 #include <optix_stack_size.h>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <string>
 
 namespace Arvo::Optix
@@ -73,13 +75,23 @@ bool Pipeline::Create(OptixDeviceContext context, const unsigned char* source, c
     static_cast<void>(parameterSize);
 #endif
     OptixModuleCompileOptions moduleOptions{};
-    const char* ptx = reinterpret_cast<const char*>(source);
+    std::string decodedPtx;
+    try
+    {
+        decodedPtx = Arvo::Core::DecodeEmbeddedText(source);
+    }
+    catch (const std::exception& exception)
+    {
+        std::fprintf(stderr, "OptiX %s decompression failed: %s\n", entry, exception.what());
+        return false;
+    }
     char log[4096]{};
     size_t length = sizeof(log);
-    if (optixModuleCreate(context, &moduleOptions, &options, ptx, std::strlen(ptx), log,
+    if (optixModuleCreate(context, &moduleOptions, &options, decodedPtx.c_str(), decodedPtx.size(), log,
                           &length, &Module) != OPTIX_SUCCESS)
     {
         std::fprintf(stderr, "OptiX %s compilation failed: %.*s\n", entry, int(sizeof(log)), log);
+        Release();
         return false;
     }
 
@@ -89,6 +101,11 @@ bool Pipeline::Create(OptixDeviceContext context, const unsigned char* source, c
     desc[0].raygen.module = Module;
     desc[0].raygen.entryFunctionName = raygen.c_str();
     desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    if (fullTransport)
+    {
+        desc[1].miss.module = Module;
+        desc[1].miss.entryFunctionName = "__miss__ray";
+    }
     desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     desc[2].hitgroup.moduleAH = Module;
     desc[2].hitgroup.entryFunctionNameAH = "__anyhit__triangle";
@@ -112,6 +129,7 @@ bool Pipeline::Create(OptixDeviceContext context, const unsigned char* source, c
     if (optixProgramGroupCreate(context, desc, count, &groupOptions, log, &length, Groups) != OPTIX_SUCCESS)
     {
         std::fprintf(stderr, "OptiX %s compilation failed: %.*s\n", entry, int(sizeof(log)), log);
+        Release();
         return false;
     }
     length = sizeof(log);
@@ -119,6 +137,7 @@ bool Pipeline::Create(OptixDeviceContext context, const unsigned char* source, c
                             &Handle) != OPTIX_SUCCESS)
     {
         std::fprintf(stderr, "OptiX %s compilation failed: %.*s\n", entry, int(sizeof(log)), log);
+        Release();
         return false;
     }
     OptixStackSizes stack{};
@@ -127,13 +146,21 @@ bool Pipeline::Create(OptixDeviceContext context, const unsigned char* source, c
         if (optixUtilAccumulateStackSizes(Groups[i], &stack, Handle) != OPTIX_SUCCESS
             || optixSbtRecordPackHeader(Groups[i], &records[i]) != OPTIX_SUCCESS)
         {
+            Release();
             return false;
         }
     }
-    unsigned traversal = 0, state = 0, continuation = 0;
-    return optixUtilComputeStackSizes(&stack, 1, fullTransport ? 1 : 0, 0, &traversal, &state,
-                                      &continuation) == OPTIX_SUCCESS
-        && optixPipelineSetStackSize(Handle, traversal, state, continuation, fullTransport ? 2 : 1) == OPTIX_SUCCESS;
+    unsigned traversal = 0;
+    unsigned state = 0;
+    unsigned continuation = 0;
+    if (optixUtilComputeStackSizes(&stack, 1, fullTransport ? 1 : 0, 0, &traversal, &state,
+                                   &continuation) != OPTIX_SUCCESS
+        || optixPipelineSetStackSize(Handle, traversal, state, continuation, fullTransport ? 2 : 1) != OPTIX_SUCCESS)
+    {
+        Release();
+        return false;
+    }
+    return true;
 }
 
 void Pipeline::BindRecords(CUdeviceptr address)

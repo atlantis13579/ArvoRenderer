@@ -45,8 +45,25 @@ bool Nonzero(Float3 value)
 SurfaceHit Orient(const VcmVertex& vertex, Float3 view)
 {
     Arvo::RayTracing::Cpu::SurfaceHit hit = vertex.Hit;
-    hit.Normal = Dot(hit.Normal, view) < 0 ? -hit.Normal : hit.Normal;
     hit.FrontFace = Dot(hit.GeometricNormal, view) > 0;
+    const Float3 outwardGeometric = hit.FrontFace ? hit.GeometricNormal : -hit.GeometricNormal;
+    if (Dot(hit.Normal, outwardGeometric) < 0.0f)
+    {
+        hit.Normal = -hit.Normal;
+    }
+    const Float3 unitView = Normalize(view);
+    const float viewCosine = Dot(hit.Normal, unitView);
+    if (viewCosine <= 0.0f)
+    {
+        const Float3 bent = hit.Normal - unitView * (viewCosine - 1.0e-4f);
+        hit.Normal = LengthSquared(bent) > MinimumDirectionLengthSquared
+            ? Normalize(bent)
+            : outwardGeometric;
+        if (Dot(hit.Normal, outwardGeometric) <= 0.0f)
+        {
+            hit.Normal = outwardGeometric;
+        }
+    }
     return hit;
 }
 Float3 Depart(const VcmVertex& vertex, Float3 outgoing)
@@ -59,13 +76,25 @@ Float3 Depart(const VcmVertex& vertex, Float3 outgoing)
 uint32_t SegmentInterior(const Scene& scene, const VcmVertex& source, const VcmVertex& target)
 {
     if (source.Kind == VcmVertexKind::Volume)
+    {
         return source.Hit.MaterialIndex;
+    }
     if (target.Kind == VcmVertexKind::Volume)
+    {
         return target.Hit.MaterialIndex;
-    if (source.Kind == VcmVertexKind::Light && source.EnclosingMaterial != InvalidRayPrimitiveIndex)
+    }
+    if ((source.Kind == VcmVertexKind::Light || source.Kind == VcmVertexKind::Camera) &&
+        source.EnclosingMaterial < scene.Materials.size() &&
+        scene.Materials[source.EnclosingMaterial].SubsurfaceMeanFreePath > 0)
+    {
         return source.EnclosingMaterial;
-    if (target.Kind == VcmVertexKind::Light && target.EnclosingMaterial != InvalidRayPrimitiveIndex)
+    }
+    if ((target.Kind == VcmVertexKind::Light || target.Kind == VcmVertexKind::Camera) &&
+        target.EnclosingMaterial < scene.Materials.size() &&
+        scene.Materials[target.EnclosingMaterial].SubsurfaceMeanFreePath > 0)
+    {
         return target.EnclosingMaterial;
+    }
     const Float3 displacement = target.Position - source.Position;
     if (source.Kind == VcmVertexKind::Surface &&
         scene.Materials[source.Hit.MaterialIndex].SubsurfaceMeanFreePath > 0 &&
@@ -364,6 +393,7 @@ VcmSubpath TraceVcmCameraPath(const Scene& scene, const SceneAccelerator& accele
     Arvo::RayTracing::Cpu::VcmVertex& root = path.Vertices[path.Count++];
     root.Kind = VcmVertexKind::Camera;
     root.Position = path.Camera.Origin;
+    root.EnclosingMaterial = frame.CameraInterior;
     root.Hit.GeometricNormal = frame.Forward;
     root.Throughput = Float3(1, 1, 1) * path.Camera.Weight;
     root.Arrival = MakeVcmDensity(path.Camera.PositionPdf);
@@ -398,6 +428,16 @@ VcmSubpath TraceVcmLightPath(const Scene& scene, const SceneAccelerator& acceler
     root.Kind = VcmVertexKind::Light;
     root.Position = emitted.Origin;
     root.Emitter = path.Light.EmitterIndex;
+    if (path.Light.EmitterIndex < emitters.EmitterEnclosingMaterial.size())
+    {
+        root.EnclosingMaterial = emitters.EmitterEnclosingMaterial[path.Light.EmitterIndex];
+    }
+    else if (path.Light.EmitterIndex < emitters.Sources.size() &&
+             (emitters.Sources[path.Light.EmitterIndex].Kind == EmitterKind::Point ||
+              emitters.Sources[path.Light.EmitterIndex].Kind == EmitterKind::Rectangle))
+    {
+        root.EnclosingMaterial = emitters.Sources[path.Light.EmitterIndex].MaterialIndex;
+    }
     root.Hit.GeometricNormal = root.Hit.Normal = emitted.Normal;
     root.Hit.PrimitiveIndex = path.Light.Primitive;
     const float endpointDensity =
@@ -825,8 +865,10 @@ VcmContribution MergeVcmSubpaths(const Scene& scene, const PreparedEmissionScene
     const VcmDensity measure = volume ? VcmMergeVolume(radius) : VcmMergeArea(radius);
     const double kernelDensity = std::exp2(-measure.Log2Value) / options.MergingSamples;
     // Divide collision density by extinction before merging two volume vertices.
-    const double areaCorrection = volume ? scene.Materials[eye.Hit.MaterialIndex].SubsurfaceMeanFreePath :
-        std::abs(Dot(eye.Hit.Normal, photon.ToPrevious)) / projectedArea;
+    // Cap the finite-radius shading-normal adjoint ratio to prevent grazing firefly disks.
+    const double areaCorrection = volume
+        ? scene.Materials[eye.Hit.MaterialIndex].SubsurfaceMeanFreePath
+        : std::min(16.0, std::abs(Dot(eye.Hit.Normal, photon.ToPrevious)) / projectedArea);
     result.Raster = camera.Camera.Raster;
     Resolve(result,
             Product({photon.Throughput, eye.Throughput, scattering.Value}, kernelDensity * areaCorrection),

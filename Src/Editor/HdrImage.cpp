@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -192,6 +193,7 @@ std::uint32_t AxisCoordinate(const std::string& axis, std::uint32_t value, std::
 void ReadRadiance(ImageReader& reader, ImageAsset& image)
 {
     bool complete = false;
+    double cumulativeExposure = 1.0;
     for (unsigned line = 0; line < 1024; ++line)
     {
         const std::string text = reader.Line();
@@ -204,10 +206,35 @@ void ReadRadiance(ImageReader& reader, ImageAsset& image)
         {
             reader.Fail("Unsupported Radiance pixel format");
         }
+        if (text.compare(0, 9, "EXPOSURE=") == 0)
+        {
+            const std::string exposureText = text.substr(9);
+            char* end = nullptr;
+            const double parsedExposure = std::strtod(exposureText.c_str(), &end);
+            while (end != nullptr && (*end == ' ' || *end == '\t'))
+            {
+                ++end;
+            }
+            if (end != exposureText.c_str() && end != nullptr && *end == '\0' &&
+                std::isfinite(parsedExposure) && parsedExposure > 0.0)
+            {
+                cumulativeExposure *= parsedExposure;
+            }
+        }
     }
     if (!complete)
     {
         reader.Fail("Radiance header is too long");
+    }
+    float exposureScale = 1.0f;
+    if (std::isfinite(cumulativeExposure) && cumulativeExposure > 0.0)
+    {
+        const double invExposure = 1.0 / cumulativeExposure;
+        if (std::isfinite(invExposure) && invExposure > 0.0 &&
+            invExposure <= static_cast<double>(std::numeric_limits<float>::max()))
+        {
+            exposureScale = static_cast<float>(invExposure);
+        }
     }
     std::istringstream resolution(reader.Line());
     std::string major, minor, trailing;
@@ -231,7 +258,9 @@ void ReadRadiance(ImageReader& reader, ImageAsset& image)
             const std::uint32_t y = rows ? majorCoordinate : minorCoordinate;
             const std::size_t destination = (static_cast<std::size_t>(y) * image.Width + x) * 4;
             const Rgbe encoded = scanline[pixel];
-            const float scale = encoded[3] == 0 ? 0.f : std::ldexp(1.f, static_cast<int>(encoded[3]) - 136);
+            const float scale = encoded[3] == 0
+                ? 0.0f
+                : std::ldexp(1.0f, static_cast<int>(encoded[3]) - 136) * exposureScale;
             for (unsigned channel = 0; channel < 3; ++channel)
             {
                 image.PixelsRGBA32F[destination + channel] = encoded[channel] * scale;

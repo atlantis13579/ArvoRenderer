@@ -11,7 +11,7 @@ struct OptixProgram
 
 OptixDeviceContext OptixContext = nullptr;
 mutable std::deque<OptixProgram> OptixPrograms;
-mutable DeviceBuffer OptixParameters, OptixObjects;
+mutable DeviceBuffer OptixParameters, OptixObjects, OptixOpaqueObjects;
 mutable std::vector<DeviceBuffer> OptixStorage;
 mutable OptixTraversableHandle OptixTopLevel = 0;
 mutable bool UsedOptix = false;
@@ -20,6 +20,7 @@ void ReleaseOptixScene() const
 {
     OptixTopLevel = 0;
     FreeBuffer(OptixObjects);
+    FreeBuffer(OptixOpaqueObjects);
     for (DeviceBuffer& buffer : OptixStorage)
     {
         FreeBuffer(buffer);
@@ -60,11 +61,18 @@ bool BuildOptixGeometry(const SceneGeometry& object, bool spheres, OptixTraversa
     {
         std::vector<OptixAabb> bounds;
         bounds.reserve(count);
+        const float finiteLimit = std::numeric_limits<float>::max();
         for (const Sphere& sphere : object.Spheres)
         {
             const Float3& c = sphere.Center;
-            const float r = sphere.Radius;
-            bounds.push_back({ c.X - r, c.Y - r, c.Z - r, c.X + r, c.Y + r, c.Z + r });
+            const double r = static_cast<double>(sphere.Radius);
+            bounds.push_back({
+                std::nextafter(static_cast<float>(static_cast<double>(c.X) - r), -finiteLimit),
+                std::nextafter(static_cast<float>(static_cast<double>(c.Y) - r), -finiteLimit),
+                std::nextafter(static_cast<float>(static_cast<double>(c.Z) - r), -finiteLimit),
+                std::nextafter(static_cast<float>(static_cast<double>(c.X) + r), finiteLimit),
+                std::nextafter(static_cast<float>(static_cast<double>(c.Y) + r), finiteLimit),
+                std::nextafter(static_cast<float>(static_cast<double>(c.Z) + r), finiteLimit)});
         }
         input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
         input.customPrimitiveArray.aabbBuffers = &data.Pointer;
@@ -185,9 +193,24 @@ void BuildOptixScene(const Scene& scene, const PackedScene& packed,
         return;
     }
     std::vector<CudaOptix::Geometry> handles(objects.size());
+    std::vector<unsigned char> opaqueFlags(objects.size(), 1u);
     std::string error;
     for (size_t i = 0; i < objects.size(); ++i)
     {
+        for (const Triangle& triangle : objects[i]->Triangles)
+        {
+            if (triangle.MaterialIndex >= scene.Materials.size())
+            {
+                opaqueFlags[i] = 0u;
+                break;
+            }
+            const Material& material = scene.Materials[triangle.MaterialIndex];
+            if (material.Opacity < 1.0f || material.OpacityTextureIndex != InvalidRayTextureIndex)
+            {
+                opaqueFlags[i] = 0u;
+                break;
+            }
+        }
         if (!BuildOptixGeometry(*objects[i], false, handles[i].Triangles, cancelled, error)
             || !BuildOptixGeometry(*objects[i], true, handles[i].Spheres, cancelled, error))
         {
@@ -196,7 +219,8 @@ void BuildOptixScene(const Scene& scene, const PackedScene& packed,
         }
     }
     BuildOptixInstances(scene, packed.Instances, handles, cancelled);
-    if (!UploadBuffer(OptixObjects, handles.data(), handles.size() * sizeof(CudaOptix::Geometry), cancelled, error))
+    if (!UploadBuffer(OptixObjects, handles.data(), handles.size() * sizeof(CudaOptix::Geometry), cancelled, error)
+        || !UploadBuffer(OptixOpaqueObjects, opaqueFlags.data(), opaqueFlags.size(), cancelled, error))
     {
         ReleaseOptixScene();
     }
@@ -248,6 +272,10 @@ bool LaunchOptix(OptixProgram& program, unsigned groups, unsigned threads, Kerne
     for (size_t i = 0; i < arguments.Count; ++i)
     {
         std::memcpy(&params.Pointers[i], arguments.Values[i], sizeof(CUdeviceptr));
+    }
+    if (arguments.Count <= 22)
+    {
+        params.Pointers[22] = OptixOpaqueObjects.Pointer;
     }
     if (program.Ptx == Detail::OptixPathTracingPtx)
     {

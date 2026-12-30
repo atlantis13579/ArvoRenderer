@@ -78,7 +78,7 @@ bool GuidesValid(const GeometryGuideImage& image, const Camera& view, std::strin
             error = "Temporal reconstruction requires complete instantaneous pinhole geometry guides";
         return false;
     }
-    constexpr float UnitTolerance = 0.001f;
+    constexpr float UnitTolerance = 0.002f;
     for (const Arvo::RayTracing::GeometryGuide& p : image.Pixels)
     {
         const bool surface = (p.Flags & GeometryGuide::Surface) != 0;

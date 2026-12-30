@@ -3,6 +3,7 @@
 #include "EnvironmentMap.h"
 #include "RayTracer/Backends/CPU/SurfaceScattering.h"
 #include "RayTracer/Backends/CPU/InteriorAbsorption.h"
+#include "RayTracer/Backends/CPU/GeometricDirectLighting.h"
 #include "RectLightIntersection.h"
 #include <algorithm>
 #include <cmath>
@@ -28,6 +29,7 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
     Float3 result;
     struct VisibleCallable
     {
+        const Scene& scene;
         const RenderSettings& settings;
         const SurfaceBsdf& bsdf;
         Float3& position;
@@ -37,7 +39,9 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
         float operator()(Float3 direction, const Float3 *endpoint, bool shadows) const
         {
             if (!shadows || !settings.ShadowsEnabled || settings.ShadowStrength <= 0)
+            {
                 return 1.0f;
+            }
             Ray shadow;
             shadow.Origin = bsdf.Offset(position, direction);
             shadow.Direction = direction;
@@ -49,17 +53,20 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
                 const float distance = std::sqrt(Dot(offset, offset));
                 shadow.MaxDistance = distance - RayEpsilon;
                 if (shadow.MaxDistance <= shadow.MinDistance)
+                {
                     return 1.0f;
+                }
                 shadow.Direction = offset / distance;
             }
             uint64_t tests = 0;
-            const bool blocked = accelerator.Occluded(shadow, tests);
+            const bool blocked = accelerator.Occluded(shadow, tests) ||
+                                 OccludedRectLights(scene, shadow, tests);
             statistics.ShadowRays.fetch_add(1, std::memory_order_relaxed);
             statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
             return blocked ? 1 - std::clamp(settings.ShadowStrength, 0.0f, 1.0f) : 1;
         }
     };
-    const VisibleCallable visible{settings, bsdf, position, accelerator, statistics};
+    const VisibleCallable visible{scene, settings, bsdf, position, accelerator, statistics};
     struct AccumulateCallable
     {
         const SurfaceBsdf& bsdf;
@@ -73,11 +80,14 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
         {
             const Arvo::RayTracing::Cpu::SurfaceEvaluation evaluation = bsdf.Evaluate(direction, true);
             if (IsBlack(evaluation.Value))
+            {
                 return;
-            const float distance = endpoint ? std::sqrt(Dot(*endpoint - position, *endpoint - position)) :
-                MaximumRayDistance;
+            }
+            const float solidDistance = endpoint
+                ? std::sqrt(Dot(*endpoint - position, *endpoint - position))
+                : 0.0f;
             radiance = Multiply(radiance, InteriorTransmittance(
-                bsdf.ConnectionAbsorption(direction, currentAbsorption), distance));
+                bsdf.ConnectionAbsorption(direction, currentAbsorption), solidDistance));
             result = result + Multiply(evaluation.Value, radiance) *
                                   (bsdf.Cosine(direction) * weight * visible(direction, endpoint, shadows));
         }
@@ -161,10 +171,8 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
             {
                 if (branch.Event != ScatteringNone && branch.Pdf > 0)
                 {
-                    const Float3 beam = InteriorTransmittance(
-                        bsdf.ConnectionAbsorption(branch.Direction, currentAbsorption), MaximumRayDistance);
                     result = result + Multiply(branch.Weight,
-                        Multiply(EnvironmentRadiance(scene.Environment, branch.Direction), beam)) *
+                        EnvironmentRadiance(scene.Environment, branch.Direction)) *
                         (branch.Pdf * visible(branch.Direction, nullptr, true));
                 }
             }
@@ -177,6 +185,39 @@ Float3 PhysicalDirect(const Scene &scene, const SceneAccelerator &accelerator, F
             if (pdf > 0)
             {
                 accumulate(direction, EnvironmentRadiance(scene.Environment, direction), nullptr, true, 1 / pdf);
+            }
+        }
+    }
+    if (!bsdf.IsDelta())
+    {
+        const UnregisteredGeometricCatalog geomCatalog =
+            InspectUnregisteredGeometricEmitters(scene, samples.Emitters);
+        if (geomCatalog.Count > 0)
+        {
+            for (size_t i = geomCatalog.Begin; i < samples.Emitters->Sources.size(); ++i)
+            {
+                const PackedEmitter& source = samples.Emitters->Sources[i];
+                if (!IsUnregisteredGeometricEmitter(scene, source) || !(source.SelectionProbability > 0.0f))
+                {
+                    continue;
+                }
+                const uint32_t quadratureCount = geomCatalog.Count <= 4u ? AreaLightSamples : 1u;
+                for (uint32_t s = 0; s < quadratureCount; ++s)
+                {
+                    const Float2 uv = quadratureCount > 1u
+                        ? Float2((float(s % AreaLightStrataPerAxis) + 0.5f) / AreaLightStrataPerAxis,
+                                 (float(s / AreaLightStrataPerAxis) + 0.5f) / AreaLightStrataPerAxis)
+                        : Float2(0.375f, 0.625f);
+                    const GeometricDirectSample geomSample =
+                        EvaluateGeometricEmitterProposal(scene, source, 1.0, uv, position, nullptr);
+                    if (!geomSample.Valid)
+                    {
+                        continue;
+                    }
+                    const Float3 dir = Normalize(geomSample.Position - position);
+                    accumulate(dir, geomSample.Radiance, &geomSample.Position, geomSample.CastsShadows,
+                               1.0f / (static_cast<float>(quadratureCount) * geomSample.SolidAnglePdf));
+                }
             }
         }
     }
@@ -217,7 +258,8 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         uint64_t tests = 0;
         const bool found = accelerator.Intersect(ray, hit, tests);
         float segmentEnd = found ? hit.Distance : ray.MaxDistance;
-        const RectAreaLight* rectangle = IntersectRectLights(scene, ray, segmentEnd);
+        bool rectangleFront = false;
+        const RectAreaLight* rectangle = IntersectRectLights(scene, ray, segmentEnd, &rectangleFront);
         statistics.PrimitiveTests.fetch_add(tests, std::memory_order_relaxed);
         uint32_t interiorMaterial = branch.InteriorMaterial;
         if (interiorMaterial == ~0u && found && !hit.FrontFace && HasMaterialInterior(scene.Materials[hit.MaterialIndex]))
@@ -226,11 +268,12 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         }
         const Float3 currentAbsorption = interiorMaterial == InvalidRayPrimitiveIndex ? Float3() :
             scene.Materials[interiorMaterial].InteriorAbsorption;
+        const float solidSegment = (found || rectangle != nullptr) ? segmentEnd : 0.0f;
         const Float3 throughput = Multiply(branch.Throughput,
-            InteriorTransmittance(currentAbsorption, segmentEnd));
+            InteriorTransmittance(currentAbsorption, solidSegment));
         if (rectangle)
         {
-            if (branch.IncludeRegisteredEmission)
+            if (rectangleFront && branch.IncludeRegisteredEmission)
             {
                 const Float3 color = rectangle->Color;
                 const float scale = rectangle->Intensity / (rectangle->Size.X * rectangle->Size.Y);
@@ -303,9 +346,13 @@ Float3 Whitted(const Scene &scene, const SceneAccelerator &accelerator, Ray ray,
         radiance = radiance + Multiply(throughput, direct) * (1 - reflectivity);
         if (reflectivity <= 0 || branch.Depth == settings.MaxReflectionBounces)
             continue;
+        const Float3 outwardGeometric = hit.FrontFace ? hit.GeometricNormal : -hit.GeometricNormal;
         ray.Direction = Normalize(Reflect(ray.Direction, hit.Normal));
-        const Float3 offsetNormal = Dot(hit.Normal, ray.Direction) >= 0 ? hit.Normal : -hit.Normal;
-        ray.Origin = position + offsetNormal * RayEpsilon;
+        if (Dot(ray.Direction, outwardGeometric) <= 0.0f)
+        {
+            continue;
+        }
+        ray.Origin = position + outwardGeometric * RayEpsilon;
         ray.MinDistance = RayEpsilon;
         ray.MaxDistance = MaximumRayDistance;
         pending.push_back({ray, throughput * reflectivity, branch.Depth + 1, true, interiorMaterial, branch.ParentLayer});

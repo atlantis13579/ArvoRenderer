@@ -24,14 +24,14 @@ uint32_t ReverseBits(uint32_t value)
 
 uint32_t Scramble(uint32_t value, uint32_t seed)
 {
-    uint32_t result = 0, prefix = 0;
-    for (uint32_t bit = LeadingBit; bit >= (1u << DiscardedBits); bit >>= 1u)
-    {
-        const bool swap = (Hash(seed ^ prefix ^ bit) & 1u) != 0u;
-        result |= (value & bit) ^ (swap ? bit : 0u);
-        prefix |= value & bit;
-    }
-    return result;
+    // Laine & Karras (2011) / Burley (2020) fast bijective nested-uniform Owen scramble.
+    uint32_t reversed = ReverseBits(value);
+    reversed ^= reversed * 0x3d20adeaU;
+    reversed += seed;
+    reversed *= (seed >> 16u) | 1u;
+    reversed ^= reversed * 0x05526c56U;
+    reversed ^= reversed * 0x53a22864U;
+    return ReverseBits(reversed);
 }
 
 uint32_t PermuteDigit(uint32_t digit, uint32_t rank)
@@ -80,7 +80,7 @@ Float2 BlueNoiseSample(const SampleContext& context, uint32_t dimension)
     }
     const uint64_t original = (morton << sampleBits) | context.SampleIndex;
     uint64_t ordered = 0;
-    const uint32_t seed = Hash(dimension ^ DimensionScramble ^ context.SamplingSeed);
+    const uint32_t seed = Hash(dimension ^ DimensionScramble ^ context.SamplingSeed ^ (sampleBits * 0x9e3779b9u));
     const uint32_t oddBit = sampleBits & 1u;
     const uint32_t levels = PixelCoordinateBits + sampleBits / 2u;
     for (uint32_t level = 0; level < levels; ++level)

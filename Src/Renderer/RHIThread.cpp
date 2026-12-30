@@ -25,7 +25,15 @@ namespace Arvo::Renderer
 		m_StopRequested = false;
 		m_DrainOnStop = true;
 		m_Running = true;
-		m_Thread = std::thread(&RHIThread::ThreadMain, this);
+		try
+		{
+			m_Thread = std::thread(&RHIThread::ThreadMain, this);
+		}
+		catch (...)
+		{
+			m_Running = false;
+			throw;
+		}
 		return true;
 	}
 
@@ -74,9 +82,32 @@ namespace Arvo::Renderer
 
 	std::future<bool> RHIThread::EnqueueFrame()
 	{
+		struct FramePromiseGuard
+		{
+			std::shared_ptr<std::promise<bool>> Promise;
+			bool Fulfilled = false;
+
+			~FramePromiseGuard()
+			{
+				if (Promise && !Fulfilled)
+				{
+					try
+					{
+						Promise->set_value(false);
+					}
+					catch (...)
+					{
+						// Promise was already satisfied.
+					}
+				}
+			}
+		};
+
 		std::shared_ptr<std::promise<bool>> result = std::make_shared<std::promise<bool>>();
 		std::future<bool> future = result->get_future();
-		if (!Enqueue([result](Renderer& renderer) {
+		std::shared_ptr<FramePromiseGuard> guard = std::make_shared<FramePromiseGuard>();
+		guard->Promise = result;
+		if (!Enqueue([guard](Renderer& renderer) {
 			bool succeeded = false;
 			try
 			{
@@ -86,9 +117,11 @@ namespace Arvo::Renderer
 			{
 				// The producer receives a failed frame instead of an unresolved future.
 			}
-			result->set_value(succeeded);
+			guard->Fulfilled = true;
+			guard->Promise->set_value(succeeded);
 		}))
 		{
+			guard->Fulfilled = true;
 			result->set_value(false);
 		}
 		return future;
@@ -100,9 +133,35 @@ namespace Arvo::Renderer
 		{
 			return;
 		}
+		struct BarrierPromiseGuard
+		{
+			std::shared_ptr<std::promise<void>> Promise;
+			bool Fulfilled = false;
+
+			~BarrierPromiseGuard()
+			{
+				if (Promise && !Fulfilled)
+				{
+					try
+					{
+						Promise->set_value();
+					}
+					catch (...)
+					{
+						// Barrier was already satisfied.
+					}
+				}
+			}
+		};
+
 		std::shared_ptr<std::promise<void>> barrier = std::make_shared<std::promise<void>>();
 		std::future<void> completed = barrier->get_future();
-		if (Enqueue([barrier](Renderer&) { barrier->set_value(); }))
+		std::shared_ptr<BarrierPromiseGuard> guard = std::make_shared<BarrierPromiseGuard>();
+		guard->Promise = barrier;
+		if (Enqueue([guard](Renderer&) {
+			guard->Fulfilled = true;
+			guard->Promise->set_value();
+		}))
 		{
 			completed.wait();
 		}

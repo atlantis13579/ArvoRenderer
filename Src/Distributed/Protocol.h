@@ -4,13 +4,15 @@
 #include "Distributed/Distributed.h"
 #include "Renderer/RayTracing.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
-#include <algorithm>
-#include <locale>
 
 namespace Arvo::Distributed::Protocol
 {
@@ -48,10 +50,12 @@ namespace Arvo::Distributed::Protocol
 // Version 33 carries wavelength-dependent dielectric indices on both sides of a boundary.
 // Version 34 carries dielectric interior absorption per world unit.
 // Version 37 identifies the per-patch dicing plan and transport batch bounds.
-inline constexpr const char *Version = "37";
+inline constexpr const char* Version = "37";
+
 std::string EncodeInstanceMotions(std::vector<InstanceMotionOverride>);
 std::vector<InstanceMotionOverride> ParseInstanceMotions(const std::string&);
 void ApplyInstanceMotions(RayTracing::Scene&, const std::vector<InstanceMotionOverride>&);
+
 inline std::string Number(double value)
 {
     std::ostringstream text;
@@ -65,19 +69,42 @@ inline std::uint32_t UInt(const std::map<std::string, std::string>& fields,
 {
     const std::string& text = fields.at(name);
     if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
+    {
         throw std::runtime_error("Invalid numeric field: " + name);
+    }
     const unsigned long long value = std::stoull(text);
     if (value < minimum || value > maximum)
+    {
         throw std::runtime_error("Protocol field out of range: " + name);
+    }
     return static_cast<std::uint32_t>(value);
 }
 
 inline float Float(const std::map<std::string, std::string>& fields, const std::string& name)
 {
-    std::size_t used = 0;
-    const float value = std::stof(fields.at(name), &used);
-    if (used != fields.at(name).size() || !std::isfinite(value) || std::fabs(value) > 1000000.0f)
+    // Parse through double under the classic "C" locale so non-English OS locales
+    // never reject '.' decimals and IEEE-754 float subnormals never throw ERANGE.
+    const std::string& text = fields.at(name);
+    if (text.empty() ||
+        std::isspace(static_cast<unsigned char>(text.front())) != 0 ||
+        std::isspace(static_cast<unsigned char>(text.back())) != 0)
+    {
         throw std::runtime_error("Invalid finite floating-point field: " + name);
+    }
+    std::istringstream stream(text);
+    stream.imbue(std::locale::classic());
+    double parsed = 0.0;
+    stream >> parsed;
+    if (!stream || stream.peek() != std::char_traits<char>::eof() || !std::isfinite(parsed) ||
+        std::fabs(parsed) > static_cast<double>(std::numeric_limits<float>::max()))
+    {
+        throw std::runtime_error("Invalid finite floating-point field: " + name);
+    }
+    const float value = static_cast<float>(parsed);
+    if (!std::isfinite(value))
+    {
+        throw std::runtime_error("Invalid finite floating-point field: " + name);
+    }
     return value;
 }
 
@@ -87,32 +114,45 @@ inline float ReadNextFloat(const std::map<std::string, std::string>& fields, std
 }
 
 inline constexpr size_t MaximumMaterialOverrides = 4096;
+
 inline std::string VectorText(RayTracing::Float3 value)
 {
     return Number(value.X) + ',' + Number(value.Y) + ',' + Number(value.Z);
 }
+
 inline RayTracing::Float3 Vector(const std::string& text)
 {
     const std::string::size_type first = text.find(',');
     const std::string::size_type second = first == std::string::npos ? std::string::npos : text.find(',', first + 1);
     if (second == std::string::npos || text.find(',', second + 1) != std::string::npos)
+    {
         throw std::runtime_error("Expected three comma-separated medium components");
-    const std::map<std::string, std::string> parts{{"x", text.substr(0, first)},
-        {"y", text.substr(first + 1, second - first - 1)}, {"z", text.substr(second + 1)}};
+    }
+    const std::map<std::string, std::string> parts{
+        {"x", text.substr(0, first)},
+        {"y", text.substr(first + 1, second - first - 1)},
+        {"z", text.substr(second + 1)}
+    };
     return {Float(parts, "x"), Float(parts, "y"), Float(parts, "z")};
 }
+
 inline std::string EncodeCameraExposure(const RayTracing::MotionData::Exposure& exposure)
 {
     std::string error;
     if (!RayTracing::ValidateCameraMotion(exposure, error))
+    {
         throw std::runtime_error(error);
+    }
     std::string text = std::to_string(exposure.Enabled) + ',' + Number(exposure.Interval.Open) + ',' +
                        Number(exposure.Interval.Close);
     for (const Arvo::RayTracing::MotionData::Pose& pose : {exposure.Motion.Start, exposure.Motion.End})
+    {
         text += ',' + Number(pose.Rotation.X) + ',' + Number(pose.Rotation.Y) + ',' +
                 Number(pose.Rotation.Z) + ',' + Number(pose.Rotation.W) + ',' + VectorText(pose.Translation);
+    }
     return text;
 }
+
 inline RayTracing::MotionData::Exposure ParseCameraExposure(const std::string& text)
 {
     constexpr size_t FieldCount = 17;
@@ -122,7 +162,9 @@ inline RayTracing::MotionData::Exposure ParseCameraExposure(const std::string& t
     {
         const size_t end = text.find(',', begin);
         if ((i + 1 < FieldCount) == (end == std::string::npos))
+        {
             throw std::runtime_error("Incomplete camera exposure record");
+        }
         fields[std::to_string(i)] = text.substr(begin, end == std::string::npos ? end : end - begin);
         begin = end == std::string::npos ? text.size() : end + 1;
     }
@@ -139,42 +181,62 @@ inline RayTracing::MotionData::Exposure ParseCameraExposure(const std::string& t
     }
     std::string error;
     if (!RayTracing::ValidateCameraMotion(result, error))
+    {
         throw std::runtime_error(error);
+    }
     return result;
 }
+
 inline std::string EncodeMaterials(std::vector<MaterialOverride> materials)
 {
     if (materials.size() > MaximumMaterialOverrides)
+    {
         throw std::runtime_error("Too many material overrides");
-    std::sort(materials.begin(), materials.end(), [](const MaterialOverride& a, const MaterialOverride& b) { return a.Index < b.Index; });
+    }
+    std::sort(materials.begin(), materials.end(), [](const MaterialOverride& a, const MaterialOverride& b)
+    {
+        return a.Index < b.Index;
+    });
     std::string result;
     uint32_t previous = 0;
     bool first = true;
     for (const Arvo::Distributed::MaterialOverride& entry : materials)
     {
         if (!first && entry.Index == previous)
+        {
             throw std::runtime_error("Duplicate material override");
+        }
         std::string error;
         if (!RayTracing::ValidateMaterialScattering(entry.Scattering, error))
+        {
             throw std::runtime_error(error);
+        }
         if (!first)
+        {
             result += ';';
+        }
         first = false;
         previous = entry.Index;
         const Arvo::RayTracing::MaterialScattering& value = entry.Scattering;
         result += std::to_string(entry.Index) + ',' + RayTracing::MaterialModelKey(value.Model);
         for (float scalar : {value.MicrofacetSlope, value.ExteriorIndex, value.InteriorIndex,
-            value.ConductorIndex.X, value.ConductorIndex.Y, value.ConductorIndex.Z,
-            value.ConductorExtinction.X, value.ConductorExtinction.Y, value.ConductorExtinction.Z})
+                             value.ConductorIndex.X, value.ConductorIndex.Y, value.ConductorIndex.Z,
+                             value.ConductorExtinction.X, value.ConductorExtinction.Y, value.ConductorExtinction.Z})
+        {
             result += ',' + Number(scalar);
+        }
         // Optional trailing fields preserve the legacy material form. Older
         // workers reject these extra columns rather than silently dropping SSS.
         const bool absorbing = value.InteriorAbsorption.X != 0 || value.InteriorAbsorption.Y != 0 ||
                                value.InteriorAbsorption.Z != 0;
         if (value.SubsurfaceMeanFreePath != 0 || value.SubsurfaceAlbedoScale != 1 || value.SubsurfaceAnisotropy != 0 ||
             value.ExteriorAbbeNumber != 0 || value.InteriorAbbeNumber != 0 || absorbing)
+        {
             for (float scalar : {value.SubsurfaceMeanFreePath, value.SubsurfaceAlbedoScale, value.SubsurfaceAnisotropy})
+            {
                 result += ',' + Number(scalar);
+            }
+        }
         if (value.ExteriorAbbeNumber != 0 || value.InteriorAbbeNumber != 0 || absorbing)
         {
             result += ',' + Number(value.ExteriorAbbeNumber) + ',' + Number(value.InteriorAbbeNumber);
@@ -187,44 +249,59 @@ inline std::string EncodeMaterials(std::vector<MaterialOverride> materials)
     }
     return result;
 }
+
 inline std::vector<MaterialOverride> ParseMaterials(const std::string& text)
 {
     // Rows are semicolon-separated. Decimal floats round-trip exactly; no scene
     // assets, resource names or native struct bytes travel in this field.
     constexpr const char* columns[] = {"index", "model", "slope", "exterior", "interior",
-        "eta_r", "eta_g", "eta_b", "k_r", "k_g", "k_b"};
+                                       "eta_r", "eta_g", "eta_b", "k_r", "k_g", "k_b"};
     std::vector<MaterialOverride> result;
     if (text.empty())
+    {
         return result;
+    }
     if (text.back() == ';')
+    {
         throw std::runtime_error("Empty material override row");
+    }
     std::istringstream rows(text);
     std::string row;
     while (std::getline(rows, row, ';'))
     {
         if (result.size() == MaximumMaterialOverrides)
+        {
             throw std::runtime_error("Too many material overrides");
+        }
         if (row.empty() || row.back() == ',')
+        {
             throw std::runtime_error("Malformed material override row");
+        }
         std::istringstream values(row);
         std::map<std::string, std::string> fields;
         std::string value;
         for (const char* column : columns)
         {
             if (!std::getline(values, value, ',') || value.empty())
+            {
                 throw std::runtime_error("Missing material field");
+            }
             fields.emplace(column, value);
         }
-        const bool subsurface = bool(std::getline(values, value, ','));
+        const bool subsurface = static_cast<bool>(std::getline(values, value, ','));
         if (subsurface)
         {
             if (value.empty())
+            {
                 throw std::runtime_error("Missing subsurface mean free path");
+            }
             fields.emplace("sss_distance", value);
             for (const char* column : {"sss_albedo", "sss_g"})
             {
                 if (!std::getline(values, value, ',') || value.empty())
+                {
                     throw std::runtime_error("Missing subsurface material field");
+                }
                 fields.emplace(column, value);
             }
             if (std::getline(values, value, ','))
@@ -265,7 +342,9 @@ inline std::vector<MaterialOverride> ParseMaterials(const std::string& text)
         entry.Index = UInt(fields, "index", 0, UINT32_MAX);
         Arvo::RayTracing::MaterialScattering& scattering = entry.Scattering;
         if (!RayTracing::ParseMaterialModel(fields.at("model"), scattering.Model))
+        {
             throw std::runtime_error("Unknown material model");
+        }
         scattering.MicrofacetSlope = Float(fields, "slope");
         scattering.ExteriorIndex = Float(fields, "exterior");
         scattering.InteriorIndex = Float(fields, "interior");
@@ -292,45 +371,64 @@ inline std::vector<MaterialOverride> ParseMaterials(const std::string& text)
     (void)EncodeMaterials(result); // Validate ranges and duplicate indices before accepting any record.
     return result;
 }
+
 inline void ApplyMaterials(RayTracing::Scene& scene, const std::vector<MaterialOverride>& materials)
 {
     (void)EncodeMaterials(materials);
     for (const Arvo::Distributed::MaterialOverride& entry : materials)
+    {
         if (entry.Index >= scene.Materials.size())
+        {
             throw std::runtime_error("Material override index exceeds scene");
+        }
+    }
     for (const Arvo::Distributed::MaterialOverride& entry : materials)
+    {
         static_cast<RayTracing::MaterialScattering&>(scene.Materials[entry.Index]) = entry.Scattering;
+    }
 }
 
 inline void Append32(Http::Bytes& bytes, std::uint32_t value)
 {
     for (int shift = 0; shift != 32; shift += 8)
+    {
         bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+    }
 }
 
 inline void Append64(Http::Bytes& bytes, std::uint64_t value)
 {
     for (int shift = 0; shift != 64; shift += 8)
+    {
         bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+    }
 }
 
 inline std::uint32_t Read32(const Http::Bytes& bytes, std::size_t at)
 {
     if (at + 4 > bytes.size())
+    {
         throw std::runtime_error("Truncated tile response");
+    }
     std::uint32_t value = 0;
     for (int index = 0; index != 4; ++index)
-        value |= std::uint32_t(bytes[at + index]) << (index * 8);
+    {
+        value |= static_cast<std::uint32_t>(bytes[at + index]) << (index * 8);
+    }
     return value;
 }
 
 inline std::uint64_t Read64(const Http::Bytes& bytes, std::size_t at)
 {
     if (at + 8 > bytes.size())
+    {
         throw std::runtime_error("Truncated tile response");
+    }
     std::uint64_t value = 0;
     for (int index = 0; index != 8; ++index)
-        value |= std::uint64_t(bytes[at + index]) << (index * 8);
+    {
+        value |= static_cast<std::uint64_t>(bytes[at + index]) << (index * 8);
+    }
     return value;
 }
 
@@ -364,6 +462,10 @@ inline std::uint64_t SceneHash(const RayTracing::Scene& scene)
         void Scalar(float value)
         {
             static_assert(sizeof(float) == sizeof(std::uint32_t), "Scene hashes require 32-bit floats");
+            if (value == 0.0f)
+            {
+                value = 0.0f;
+            }
             std::uint32_t bits = 0;
             std::memcpy(&bits, &value, sizeof(bits));
             Integer(bits, 4);
@@ -382,15 +484,19 @@ inline std::uint64_t SceneHash(const RayTracing::Scene& scene)
             Scalar(value.Y);
         }
     };
+
     SceneHasher hash;
     constexpr char Schema[] = "arvo-render-scene-v4";
     hash.Bytes(Schema, sizeof(Schema));
     hash.Integer(scene.Materials.size(), 8);
     for (const Arvo::RayTracing::Material& material : scene.Materials)
     {
-        hash.Vector(material.Albedo); hash.Vector(material.AmbientColor);
-        hash.Vector(material.SpecularColor); hash.Vector(material.Emission);
-        hash.Scalar(material.Shininess); hash.Scalar(material.Reflectivity);
+        hash.Vector(material.Albedo);
+        hash.Vector(material.AmbientColor);
+        hash.Vector(material.SpecularColor);
+        hash.Vector(material.Emission);
+        hash.Scalar(material.Shininess);
+        hash.Scalar(material.Reflectivity);
         hash.Integer(material.DiffuseTextureIndex, 4);
         hash.Integer(material.RoughnessTextureIndex, 4);
         hash.Integer(material.EmissionTextureIndex, 4);
@@ -402,15 +508,19 @@ inline std::uint64_t SceneHash(const RayTracing::Scene& scene)
         hash.Integer(material.SampledEmitter ? 1 : 0, 1);
         hash.Integer(static_cast<uint32_t>(material.Model), 4);
         hash.Scalar(material.MicrofacetSlope);
-        hash.Scalar(material.ExteriorIndex); hash.Scalar(material.InteriorIndex);
-        hash.Scalar(material.ExteriorAbbeNumber); hash.Scalar(material.InteriorAbbeNumber);
+        hash.Scalar(material.ExteriorIndex);
+        hash.Scalar(material.InteriorIndex);
+        hash.Scalar(material.ExteriorAbbeNumber);
+        hash.Scalar(material.InteriorAbbeNumber);
         hash.Vector(material.InteriorAbsorption);
-        hash.Vector(material.ConductorIndex); hash.Vector(material.ConductorExtinction);
+        hash.Vector(material.ConductorIndex);
+        hash.Vector(material.ConductorExtinction);
     }
     hash.Integer(scene.Textures.size(), 8);
     for (const Arvo::RayTracing::RayTexture& texture : scene.Textures)
     {
-        hash.Integer(texture.Width, 4); hash.Integer(texture.Height, 4);
+        hash.Integer(texture.Width, 4);
+        hash.Integer(texture.Height, 4);
         hash.Integer(texture.PixelsRGBA32F ? 1 : 0, 1);
         if (texture.PixelsRGBA32F)
         {
@@ -431,7 +541,8 @@ inline std::uint64_t SceneHash(const RayTracing::Scene& scene)
     hash.Scalar(scene.Environment.RotationRadians);
     {
         const RayTracing::RayTexture& texture = scene.Environment.Image;
-        hash.Integer(texture.Width, 4); hash.Integer(texture.Height, 4);
+        hash.Integer(texture.Width, 4);
+        hash.Integer(texture.Height, 4);
         hash.Integer(texture.PixelsRGBA32F ? 1 : 0, 1);
         if (texture.PixelsRGBA32F)
         {
@@ -451,39 +562,56 @@ inline std::uint64_t SceneHash(const RayTracing::Scene& scene)
     hash.Integer(scene.Triangles.size(), 8);
     for (const Arvo::RayTracing::Triangle& triangle : scene.Triangles)
     {
-        hash.Vector(triangle.Position0); hash.Vector(triangle.Position1); hash.Vector(triangle.Position2);
-        hash.Vector(triangle.Normal0); hash.Vector(triangle.Normal1); hash.Vector(triangle.Normal2);
-        hash.Vector(triangle.Color0); hash.Vector(triangle.Color1); hash.Vector(triangle.Color2);
-        hash.TexCoord(triangle.TexCoord0); hash.TexCoord(triangle.TexCoord1); hash.TexCoord(triangle.TexCoord2);
+        hash.Vector(triangle.Position0);
+        hash.Vector(triangle.Position1);
+        hash.Vector(triangle.Position2);
+        hash.Vector(triangle.Normal0);
+        hash.Vector(triangle.Normal1);
+        hash.Vector(triangle.Normal2);
+        hash.Vector(triangle.Color0);
+        hash.Vector(triangle.Color1);
+        hash.Vector(triangle.Color2);
+        hash.TexCoord(triangle.TexCoord0);
+        hash.TexCoord(triangle.TexCoord1);
+        hash.TexCoord(triangle.TexCoord2);
         hash.Integer(triangle.MaterialIndex, 4);
         hash.Integer(triangle.SmoothNormals ? 1 : 0, 1);
     }
     hash.Integer(scene.Spheres.size(), 8);
     for (const Arvo::RayTracing::Sphere& sphere : scene.Spheres)
     {
-        hash.Vector(sphere.Center); hash.Scalar(sphere.Radius);
+        hash.Vector(sphere.Center);
+        hash.Scalar(sphere.Radius);
         hash.Integer(sphere.MaterialIndex, 4);
     }
     hash.Integer(scene.DirectionalLights.size(), 8);
     for (const Arvo::RayTracing::DirectionalLight& light : scene.DirectionalLights)
     {
-        hash.Vector(light.DirectionToLight); hash.Vector(light.Color); hash.Scalar(light.Intensity);
+        hash.Vector(light.DirectionToLight);
+        hash.Vector(light.Color);
+        hash.Scalar(light.Intensity);
         hash.Integer(light.CastShadows ? 1 : 0, 1);
     }
     hash.Integer(scene.PointLights.size(), 8);
     for (const Arvo::RayTracing::PointLight& light : scene.PointLights)
     {
-        hash.Vector(light.Position); hash.Vector(light.Color); hash.Scalar(light.Intensity);
+        hash.Vector(light.Position);
+        hash.Vector(light.Color);
+        hash.Scalar(light.Intensity);
         hash.Integer(light.CastShadows ? 1 : 0, 1);
     }
     hash.Integer(scene.RectAreaLights.size(), 8);
     for (const Arvo::RayTracing::RectAreaLight& light : scene.RectAreaLights)
     {
-        hash.Vector(light.Position); hash.Vector(light.Direction); hash.Vector(light.Color);
-        hash.Scalar(light.Intensity); hash.TexCoord(light.Size);
+        hash.Vector(light.Position);
+        hash.Vector(light.Direction);
+        hash.Vector(light.Color);
+        hash.Scalar(light.Intensity);
+        hash.TexCoord(light.Size);
         hash.Integer(light.CastShadows ? 1 : 0, 1);
     }
-    hash.Vector(scene.BackgroundTop); hash.Vector(scene.BackgroundBottom);
+    hash.Vector(scene.BackgroundTop);
+    hash.Vector(scene.BackgroundBottom);
     hash.Scalar(scene.AmbientIntensity);
     if (!scene.Geometries.empty() || !scene.Instances.empty())
     {
@@ -497,21 +625,32 @@ inline std::uint64_t SceneHash(const RayTracing::Scene& scene)
         {
             hash.Integer(geometry ? 1 : 0, 1);
             if (!geometry)
+            {
                 continue;
+            }
             hash.Integer(geometry->Triangles.size(), 8);
             for (const Arvo::RayTracing::Triangle& triangle : geometry->Triangles)
             {
-                hash.Vector(triangle.Position0); hash.Vector(triangle.Position1); hash.Vector(triangle.Position2);
-                hash.Vector(triangle.Normal0); hash.Vector(triangle.Normal1); hash.Vector(triangle.Normal2);
-                hash.Vector(triangle.Color0); hash.Vector(triangle.Color1); hash.Vector(triangle.Color2);
-                hash.TexCoord(triangle.TexCoord0); hash.TexCoord(triangle.TexCoord1); hash.TexCoord(triangle.TexCoord2);
+                hash.Vector(triangle.Position0);
+                hash.Vector(triangle.Position1);
+                hash.Vector(triangle.Position2);
+                hash.Vector(triangle.Normal0);
+                hash.Vector(triangle.Normal1);
+                hash.Vector(triangle.Normal2);
+                hash.Vector(triangle.Color0);
+                hash.Vector(triangle.Color1);
+                hash.Vector(triangle.Color2);
+                hash.TexCoord(triangle.TexCoord0);
+                hash.TexCoord(triangle.TexCoord1);
+                hash.TexCoord(triangle.TexCoord2);
                 hash.Integer(triangle.MaterialIndex, 4);
                 hash.Integer(triangle.SmoothNormals ? 1 : 0, 1);
             }
             hash.Integer(geometry->Spheres.size(), 8);
             for (const Arvo::RayTracing::Sphere& sphere : geometry->Spheres)
             {
-                hash.Vector(sphere.Center); hash.Scalar(sphere.Radius);
+                hash.Vector(sphere.Center);
+                hash.Scalar(sphere.Radius);
                 hash.Integer(sphere.MaterialIndex, 4);
             }
         }
@@ -520,34 +659,47 @@ inline std::uint64_t SceneHash(const RayTracing::Scene& scene)
         {
             hash.Integer(instance.GeometryIndex, 4);
             for (float value : instance.ObjectToWorld)
+            {
                 hash.Scalar(value);
+            }
         }
     }
     if (RayTracing::HasSceneMotion(scene))
     {
         constexpr char MotionSchema[] = "arvo-rigid-instance-motion-v1";
         for (char byte : MotionSchema)
+        {
             hash.Integer(static_cast<unsigned char>(byte), 1);
+        }
         for (const Arvo::RayTracing::GeometryInstance& instance : scene.Instances)
         {
             hash.Integer(instance.Motion.Enabled, 4);
             if (!instance.Motion.Enabled)
+            {
                 continue;
+            }
             for (const Arvo::RayTracing::MotionData::Pose& pose : {instance.Motion.Transform.Start, instance.Motion.Transform.End})
             {
-                hash.Scalar(pose.Rotation.X); hash.Scalar(pose.Rotation.Y);
-                hash.Scalar(pose.Rotation.Z); hash.Scalar(pose.Rotation.W);
+                hash.Scalar(pose.Rotation.X);
+                hash.Scalar(pose.Rotation.Y);
+                hash.Scalar(pose.Rotation.Z);
+                hash.Scalar(pose.Rotation.W);
                 hash.Vector(pose.Translation);
             }
         }
     }
     const bool subsurface = std::any_of(scene.Materials.begin(), scene.Materials.end(),
-        [](const RayTracing::Material& material) { return material.SubsurfaceMeanFreePath > 0; });
+        [](const RayTracing::Material& material)
+        {
+            return material.SubsurfaceMeanFreePath > 0;
+        });
     if (subsurface)
     {
         constexpr char SubsurfaceSchema[] = "arvo-subsurface-materials-v1";
         for (char byte : SubsurfaceSchema)
+        {
             hash.Integer(static_cast<unsigned char>(byte), 1);
+        }
         for (const Arvo::RayTracing::Material& material : scene.Materials)
         {
             hash.Scalar(material.SubsurfaceMeanFreePath);

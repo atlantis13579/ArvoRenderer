@@ -141,11 +141,46 @@ namespace RayTracing
                 });
         }
 
+        static bool HasVertexTint(const SceneGeometry& geometry)
+        {
+            for (const Triangle& triangle : geometry.Triangles)
+            {
+                for (const Float3 color : {triangle.Color0, triangle.Color1, triangle.Color2})
+                {
+                    if (color.X != 1.0f || color.Y != 1.0f || color.Z != 1.0f)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         GeometryGuideResult CaptureGuidesNative(const Scene &scene, const Camera &camera,
                                                 const RenderSettings &settings,
                                                 const Detail::CancellationProbe &stopped, bool spatialAlbedo = false,
                                                 Detail::CpuScenePreparation* shared = nullptr) const
         {
+            if (spatialAlbedo)
+            {
+                // Material IDs already stop the geometry filter at boundaries.
+                // Subpixel albedo rays only carry information when color varies
+                // within a material; constant untextured tints need no halo split.
+                bool varying = HasVertexTint(scene) ||
+                    std::any_of(scene.Materials.begin(), scene.Materials.end(),
+                                [](const Material& material)
+                                {
+                                    return material.DiffuseTextureIndex != InvalidRayTextureIndex;
+                                });
+                for (const std::shared_ptr<const SceneGeometry>& geometry : scene.Geometries)
+                {
+                    if (geometry && HasVertexTint(*geometry))
+                    {
+                        varying = true;
+                    }
+                }
+                spatialAlbedo = varying;
+            }
             Detail::CpuScenePreparation local;
             Detail::CpuScenePreparation& preparation = shared ? *shared : local;
             return Detail::CaptureGeometryGuides(

@@ -476,7 +476,7 @@ namespace Detail
             default:
                 break;
             }
-            if (renderFrame && !preparation.Emitters)
+            if (!preparation.Emitters)
             {
                 preparation.Emitters = std::make_shared<PreparedEmissionScene>(
                     Cpu::PrepareEmitters(scene, preparation.Environment));
@@ -514,60 +514,117 @@ namespace Detail
             default: return MakeFailedResult("The CPU integrator has no implementation");
             }
             const bool sceneMotion = HasSceneMotion(scene);
-            const PixelFunction renderPixel = [&](uint32_t x, uint32_t y)
+            std::vector<uint32_t> dilatedBudgets;
+            if (!settings.ProductionBudgets && settings.Adaptive.Enabled)
             {
-                uint32_t productionSamples = settings.SamplesPerPixel;
-                if (settings.ProductionBudgets)
-                    productionSamples = settings.ProductionBudgets->Counts[size_t(y) * settings.Width + x];
-                else if (settings.Adaptive.Enabled)
+                const size_t totalPixels = static_cast<size_t>(settings.Width) * settings.Height;
+                std::vector<uint32_t> rawBudgets(totalPixels, settings.SamplesPerPixel);
+                const PixelFunction renderPilot = [&](uint32_t x, uint32_t y)
                 {
                     FilmPixel pilot;
                     for (uint32_t sample = 0; sample < settings.Adaptive.PilotSamples; ++sample)
                     {
                         if (cancellation && cancellation())
+                        {
                             return;
+                        }
                         SampleContext samples = MakePilotSampleContext(settings, x, y, sample);
                         samples.SpectralFrame = spectral;
                         samples.Environment = &environment;
+                        samples.Emitters = preparation.Emitters.get();
                         samples.CameraInterior = cameraFrame.CameraInterior;
                         samples.CameraParents = cameraFrame.CameraParents;
                         Ray ray = MakeCameraRay(cameraFrame, settings, samples);
                         if (cameraFrame.Lens.Radius > 0)
+                        {
                             ApplyThinLens(ray, cameraFrame, Sample2D(samples, LensSampleDimension));
+                        }
                         if (cameraFrame.Motion.Enabled || sceneMotion)
-                            ray = SampleCameraMotion(ray, cameraFrame.Position, cameraFrame.Motion,
-                                                     cameraFrame.Motion.Interval.Open ==
-                                                             cameraFrame.Motion.Interval.Close
-                                                         ? 0
-                                                         : Sample2D(samples, TimeSampleDimension).X,
-                                                     &samples.SceneTime, sceneMotion);
+                        {
+                            ray = SampleCameraMotion(
+                                ray, cameraFrame.Position, cameraFrame.Motion,
+                                cameraFrame.Motion.Interval.Open == cameraFrame.Motion.Interval.Close
+                                    ? 0
+                                    : Sample2D(samples, TimeSampleDimension).X,
+                                &samples.SceneTime, sceneMotion);
+                        }
                         statistics.PrimaryRays.fetch_add(1, std::memory_order_relaxed);
                         statistics.PilotRays.fetch_add(1, std::memory_order_relaxed);
-                        AccumulateFilmSample(pilot, integrate(scene, traversal, ray, settings, statistics, cancellation, samples));
+                        AccumulateFilmSample(
+                            pilot, integrate(scene, traversal, ray, settings, statistics, cancellation, samples));
                     }
-                    productionSamples = AdaptiveSampleCount(pilot, settings);
+                    rawBudgets[static_cast<size_t>(y) * settings.Width + x] = AdaptiveSampleCount(pilot, settings);
+                };
+                dispatch(renderPilot);
+                if (cancellation && cancellation())
+                {
+                    const std::chrono::steady_clock::time_point renderEnd = std::chrono::steady_clock::now();
+                    result.Statistics = statistics.Resolve(
+                        std::chrono::duration<double, std::milli>(buildEnd - buildBegin).count(),
+                        std::chrono::duration<double, std::milli>(renderEnd - renderBegin).count());
+                    result.Status = RenderStatus::Cancelled;
+                    return result;
+                }
+                dilatedBudgets.resize(totalPixels, settings.Adaptive.MinimumSamples);
+                for (uint32_t y = 0; y < settings.Height; ++y)
+                {
+                    const uint32_t minY = y > 0 ? y - 1 : 0;
+                    const uint32_t maxY = std::min(settings.Height - 1, y + 1);
+                    for (uint32_t x = 0; x < settings.Width; ++x)
+                    {
+                        const uint32_t minX = x > 0 ? x - 1 : 0;
+                        const uint32_t maxX = std::min(settings.Width - 1, x + 1);
+                        uint32_t best = rawBudgets[static_cast<size_t>(y) * settings.Width + x];
+                        for (uint32_t ny = minY; ny <= maxY; ++ny)
+                        {
+                            for (uint32_t nx = minX; nx <= maxX; ++nx)
+                            {
+                                best = std::max(best, rawBudgets[static_cast<size_t>(ny) * settings.Width + nx]);
+                            }
+                        }
+                        dilatedBudgets[static_cast<size_t>(y) * settings.Width + x] = best;
+                    }
+                }
+            }
+            const PixelFunction renderPixel = [&](uint32_t x, uint32_t y)
+            {
+                uint32_t productionSamples = settings.SamplesPerPixel;
+                if (settings.ProductionBudgets)
+                {
+                    productionSamples = settings.ProductionBudgets->Counts[size_t(y) * settings.Width + x];
+                }
+                else if (settings.Adaptive.Enabled)
+                {
+                    productionSamples = dilatedBudgets[static_cast<size_t>(y) * settings.Width + x];
                 }
                 FilmPixel film;
                 for (uint32_t sample = 0; sample < productionSamples; ++sample)
                 {
                     if (cancellation && cancellation())
+                    {
                         return;
+                    }
                     SampleContext samples = MakeSampleContext(settings, x, y, sample);
                     samples.SpectralFrame = spectral;
                     samples.Environment = &environment;
+                    samples.Emitters = preparation.Emitters.get();
                     samples.CameraInterior = cameraFrame.CameraInterior;
                     samples.CameraParents = cameraFrame.CameraParents;
                     samples.SampleCount = productionSamples;
                     Ray ray = MakeCameraRay(cameraFrame, settings, samples);
                     if (cameraFrame.Lens.Radius > 0)
+                    {
                         ApplyThinLens(ray, cameraFrame, Sample2D(samples, LensSampleDimension));
+                    }
                     if (cameraFrame.Motion.Enabled || sceneMotion)
+                    {
                         ray = SampleCameraMotion(ray, cameraFrame.Position, cameraFrame.Motion,
                                                  cameraFrame.Motion.Interval.Open ==
                                                          cameraFrame.Motion.Interval.Close
                                                      ? 0
                                                      : Sample2D(samples, TimeSampleDimension).X,
                                                      &samples.SceneTime, sceneMotion);
+                    }
                     statistics.PrimaryRays.fetch_add(1, std::memory_order_relaxed);
                     AccumulateFilmSample(film, integrate(scene, traversal, ray, settings, statistics, cancellation, samples));
                 }

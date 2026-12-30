@@ -33,8 +33,8 @@ uint AdaptiveFilteredBudget(AdaptivePilotPair p, AdaptiveFilterControls c)
     const double fa = AdaptiveLuminance(p.FilteredA), fb = AdaptiveLuminance(p.FilteredB);
     const double noise = (fa - fb) * (fa - fb) / 2;
     const double bias = max(0.0, (fa - a) * (fb - b));
-    const double residual = clamp(double(p.SamplesA) * (noise + bias),
-                                  variance * double(c.MinimumVarianceFraction), variance);
+    const double residual = max(variance * double(c.MinimumVarianceFraction),
+                                double(p.SamplesA) * (noise + bias));
     const double threshold = double(c.AbsoluteError) + double(c.RelativeError) * (a + b) / 2;
     const double estimate = residual / (threshold * threshold);
     if (estimate != estimate)

@@ -639,10 +639,14 @@ bool MetalRayTracingRHI::Impl::RenderVcm(const Scene& scene, const FrameConstant
             return false;
         }
         result.Film.Pixels[pixel] = {mean, 0, film[pixel].Samples};
+        const Float3 displayMean = mean * Maths::DisplayLinearScale(mean);
+        const float displayChannels[3] = {displayMean.X, displayMean.Y, displayMean.Z};
         for (size_t channel = 0; channel < Channels - 1; ++channel)
+        {
             rgba[size_t(pixel) * Channels + channel] =
-                settings.GammaCorrection ? Maths::LinearToSRGB8(film[pixel].Mean[channel])
-                                         : Maths::LinearToUNorm8(film[pixel].Mean[channel]);
+                settings.GammaCorrection ? Maths::LinearToSRGB8(displayChannels[channel])
+                                         : Maths::LinearToUNorm8(displayChannels[channel]);
+        }
         rgba[size_t(pixel) * Channels + Channels - 1] = Opaque;
         ++result.Statistics.CompletedPixels;
     }

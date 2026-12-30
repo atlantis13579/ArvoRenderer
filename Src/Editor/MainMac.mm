@@ -225,14 +225,20 @@ void ArvoLog(const char* format, ...)
         // Metal presents the editor UI on macOS. Scene transport is offline-only;
         // the DX11/DXR realtime preview choices require Windows.
         const Arvo::Editor::Rect viewport = EditorViewportBounds(ClientWidth_, ClientHeight_);
+        const CGFloat backingScale = [self window] != nil
+            ? std::max<CGFloat>(1.0, [[self window] backingScaleFactor])
+            : 1.0;
         editor->ResizeViewport(
-            static_cast<std::uint32_t>(std::max(viewport.Width, 1.0f)),
-            static_cast<std::uint32_t>(std::max(viewport.Height, 1.0f)));
+            static_cast<std::uint32_t>(std::max(std::round(viewport.Width * backingScale), 1.0)),
+            static_cast<std::uint32_t>(std::max(std::round(viewport.Height * backingScale), 1.0)));
 
         Presenter_ = std::move(presenter);
         Editor_ = std::move(editor);
         RenderPanel_.SetModelFilePicker([] { return ChooseModelFile(); });
-        RenderPanel_.StartLocalWorkers();
+        if (Arvo::Distributed::LocalWorkers::IsExternalModeEnabled())
+        {
+            RenderPanel_.StartLocalWorkers();
+        }
         PresentationError_.clear();
         LastTick_ = std::chrono::steady_clock::now();
         Running_ = YES;
@@ -313,9 +319,12 @@ void ArvoLog(const char* format, ...)
     if (Editor_ != nullptr)
     {
         const Arvo::Editor::Rect viewport = EditorViewportBounds(ClientWidth_, ClientHeight_);
+        const CGFloat backingScale = [self window] != nil
+            ? std::max<CGFloat>(1.0, [[self window] backingScaleFactor])
+            : 1.0;
         Editor_->ResizeViewport(
-            static_cast<std::uint32_t>(std::max(viewport.Width, 1.0f)),
-            static_cast<std::uint32_t>(std::max(viewport.Height, 1.0f)));
+            static_cast<std::uint32_t>(std::max(std::round(viewport.Width * backingScale), 1.0)),
+            static_cast<std::uint32_t>(std::max(std::round(viewport.Height * backingScale), 1.0)));
     }
 }
 

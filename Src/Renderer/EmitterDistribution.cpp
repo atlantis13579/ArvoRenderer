@@ -97,11 +97,13 @@ const std::vector<PackedEmitter>& PreparedEmissionScene::PhotonRows(std::vector<
 void PrepareEmitterDistribution(const Scene& scene, PreparedEmissionScene& prepared)
 {
     prepared.Enclosing.clear();
+    prepared.EmitterEnclosingMaterial.clear();
     const size_t count = prepared.Sources.size();
     if (count == 0)
     {
         return;
     }
+    prepared.EmitterEnclosingMaterial.assign(count, InvalidRayPrimitiveIndex);
     // An exact binary32 CDF grid gives every source at least one interval,
     // including sources underestimated by RGB power or by area quadrature.
     constexpr uint32_t Slots = 1u << 24;
@@ -116,12 +118,14 @@ void PrepareEmitterDistribution(const Scene& scene, PreparedEmissionScene& prepa
     double environmentIntegral = -1;
     std::vector<Vector> textureMeans(scene.Textures.size(), Vector{-1, 0, 0});
     const bool classify = HasAttenuatingInterior(scene);
-    for (PackedEmitter& source : prepared.Sources)
+    for (size_t sourceIdx = 0; sourceIdx < count; ++sourceIdx)
     {
+        PackedEmitter& source = prepared.Sources[sourceIdx];
         if (classify && (source.Kind == EmitterKind::Point || source.Kind == EmitterKind::Rectangle))
         {
             const InteriorStack layers = InitialInterior(scene, source.Origin);
             source.MaterialIndex = layers.front();
+            prepared.EmitterEnclosingMaterial[sourceIdx] = layers.front();
             source.Instance = InvalidEmitterIndex;
             for (size_t layer = layers.size(); layer > 1; --layer)
             {
@@ -137,6 +141,25 @@ void PrepareEmitterDistribution(const Scene& scene, PreparedEmissionScene& prepa
                 prepared.Enclosing.push_back({layers[layer - 1], source.Instance});
                 source.Instance = uint32_t(index);
             }
+        }
+        else if (classify && (source.Kind == EmitterKind::Triangle || source.Kind == EmitterKind::Sphere))
+        {
+            Float3 probePoint = source.Origin;
+            if (source.Kind == EmitterKind::Triangle)
+            {
+                const Float3 centroid = source.Origin + (source.AxisX + source.AxisY) * (1.0f / 3.0f);
+                const Float3 rawNormal = Cross(source.AxisX, source.AxisY);
+                const float normalLenSq = Dot(rawNormal, rawNormal);
+                probePoint = normalLenSq > 1.0e-20f
+                    ? centroid + (rawNormal / std::sqrt(normalLenSq)) * 2.0e-4f
+                    : centroid;
+            }
+            else
+            {
+                probePoint = source.Origin + source.AxisX * 1.001f;
+            }
+            const InteriorStack layers = InitialInterior(scene, probePoint);
+            prepared.EmitterEnclosingMaterial[sourceIdx] = layers.front();
         }
         double intensity = Luminance(source.Strength);
         if ((source.Kind == EmitterKind::Triangle || source.Kind == EmitterKind::Sphere) &&

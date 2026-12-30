@@ -83,18 +83,31 @@ __device__ float ClampUnit(float x)
 {
     return fminf(1, fmaxf(0, x));
 }
-__device__ bool SameSurface(TemporalGuide a, TemporalGuide b, float depth, TemporalControls c)
+__device__ bool SameSurface(TemporalGuide a, TemporalGuide b, float depth, TemporalControls c,
+                            bool checkAxialDepth)
 {
     if (a.Flags & Background)
+    {
         return (b.Flags & Background) != 0;
-    if (!(b.Flags & Surface) || a.Flags != b.Flags || a.Primitive != b.Primitive ||
+    }
+    if (!(b.Flags & Surface) || a.Flags != b.Flags ||
         a.Material != b.Material || DotTemporal(a.Normal, b.Normal) < c.NormalCosine)
+    {
         return false;
+    }
     const float tolerance = c.DepthAbsolute + c.DepthRelative * fmaxf(depth, b.Depth);
     const float3 difference = Minus(b.Point, a.Point);
     const float plane =
         fmaxf(fabsf(DotTemporal(difference, a.Normal)), fabsf(DotTemporal(difference, b.Normal)));
-    return isfinite(plane) && fabsf(b.Depth - depth) <= tolerance && plane <= tolerance;
+    if (!isfinite(plane) || plane > tolerance)
+    {
+        return false;
+    }
+    if (checkAxialDepth && fabsf(b.Depth - depth) > tolerance)
+    {
+        return false;
+    }
+    return true;
 }
 __device__ unsigned EncodeTemporal(float3 value, unsigned gamma)
 {
@@ -162,8 +175,10 @@ extern "C" __global__ void ArvoTemporalDenoise(const TemporalColor* current, con
                 if (!(w > 0) || sx < 0 || sy < 0 || sx >= int(c.Width) || sy >= int(c.Height))
                     continue;
                 const unsigned source = unsigned(sy) * c.Width + unsigned(sx);
-                if (!SameSurface(guide, oldGeometry[source], z, c))
+                if (!SameSurface(guide, oldGeometry[source], z, c, true))
+                {
                     continue;
+                }
                 weights[tap] = w;
                 colors[tap] = previous[source].Rgb;
                 historyScale = fmaxf(historyScale, Magnitude(colors[tap]));
@@ -194,8 +209,10 @@ extern "C" __global__ void ArvoTemporalDenoise(const TemporalColor* current, con
                         if (sx < 0 || sy < 0 || sx >= int(c.Width) || sy >= int(c.Height))
                             continue;
                         const unsigned source = unsigned(sy) * c.Width + unsigned(sx);
-                        if (!SameSurface(guide, geometry[source], guide.Depth, c))
+                        if (!SameSurface(guide, geometry[source], guide.Depth, c, false))
+                        {
                             continue;
+                        }
                         const float3 value = current[source].Rgb;
                         low =
                             make_float3(fminf(low.x, value.x), fminf(low.y, value.y), fminf(low.z, value.z));

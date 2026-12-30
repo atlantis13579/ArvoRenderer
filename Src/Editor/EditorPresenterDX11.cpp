@@ -231,9 +231,18 @@ VSOutput VS(VSInput input)
     return output;
 }
 
+float3 LinearToSrgb(float3 linearRgb)
+{
+    float3 clamped = saturate(linearRgb);
+    float3 low = clamped * 12.92f;
+    float3 high = 1.055f * pow(clamped, 1.0f / 2.4f) - 0.055f;
+    return (clamped <= 0.0031308f) ? low : high;
+}
+
 float4 PS(VSOutput input) : SV_TARGET
 {
-    return ViewportTexture.Sample(ViewportSampler, input.TexCoord);
+    float4 linearColor = ViewportTexture.Sample(ViewportSampler, input.TexCoord);
+    return float4(LinearToSrgb(linearColor.rgb), linearColor.a);
 }
 )HLSL";
 
@@ -402,7 +411,7 @@ float4 PS(VSOutput input) : SV_TARGET
         desc.Height = image.Height;
         desc.MipLevels = 1;
         desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DYNAMIC;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;

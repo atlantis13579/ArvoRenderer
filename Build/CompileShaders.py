@@ -1,14 +1,161 @@
-"""Compile handwritten native shaders and embed bytecode; never translate algorithms."""
+"""Compile handwritten native shaders and embed compressed bytecode; never translate algorithms."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import struct
 import hashlib
 import json
 import os
-import re
-import time
 from pathlib import Path
+import re
+import struct
 import subprocess
+import time
+
+
+def lz4_compress_block(source: bytes) -> bytes:
+    """Compress bytes into a raw LZ4 block compatible with Arvo::Core::DecompressLz4Block."""
+    length = len(source)
+    if length == 0:
+        return b''
+    output = bytearray()
+    if length < 16:
+        token = length << 4
+        output.append(token)
+        output.extend(source)
+        return bytes(output)
+
+    table = [-1] * 65536
+    anchor = 0
+    ip = 0
+    match_limit = length - 5
+    search_limit = length - 12
+
+    while ip <= search_limit:
+        word = (source[ip]
+                | (source[ip + 1] << 8)
+                | (source[ip + 2] << 16)
+                | (source[ip + 3] << 24))
+        slot = ((word * 2654435761) >> 16) & 0xFFFF
+        ref = table[slot]
+        table[slot] = ip
+
+        if ref < 0 or (ip - ref) > 65535 or source[ref:ref + 4] != source[ip:ip + 4]:
+            ip += 1 + ((ip - anchor) >> 5)
+            continue
+
+        while ip > anchor and ref > 0 and source[ip - 1] == source[ref - 1]:
+            ip -= 1
+            ref -= 1
+
+        lit_len = ip - anchor
+        match_len = 4
+        max_match = match_limit - ip
+        while match_len < max_match and source[ref + match_len] == source[ip + match_len]:
+            match_len += 1
+
+        ml_code = match_len - 4
+        output.append((min(lit_len, 15) << 4) | min(ml_code, 15))
+        if lit_len >= 15:
+            rem = lit_len - 15
+            while rem >= 255:
+                output.append(255)
+                rem -= 255
+            output.append(rem)
+        output.extend(source[anchor:ip])
+
+        offset = ip - ref
+        output.append(offset & 0xFF)
+        output.append((offset >> 8) & 0xFF)
+        if ml_code >= 15:
+            rem = ml_code - 15
+            while rem >= 255:
+                output.append(255)
+                rem -= 255
+            output.append(rem)
+
+        ip += match_len
+        anchor = ip
+        if ip <= search_limit:
+            prev = ip - 2
+            pword = (source[prev]
+                     | (source[prev + 1] << 8)
+                     | (source[prev + 2] << 16)
+                     | (source[prev + 3] << 24))
+            table[((pword * 2654435761) >> 16) & 0xFFFF] = prev
+
+    lit_len = length - anchor
+    output.append(min(lit_len, 15) << 4)
+    if lit_len >= 15:
+        rem = lit_len - 15
+        while rem >= 255:
+            output.append(255)
+            rem -= 255
+        output.append(rem)
+    output.extend(source[anchor:length])
+    return bytes(output)
+
+
+def lz4_decompress_verify(compressed: bytes, expected_size: int) -> bytes:
+    """Verify exact round-trip decoding matching Arvo::Core::DecompressLz4Block."""
+    src_offset = 0
+    src_len = len(compressed)
+    out = bytearray()
+    while src_offset < src_len:
+        token = compressed[src_offset]
+        src_offset += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                extra = compressed[src_offset]
+                src_offset += 1
+                lit_len += extra
+                if extra != 255:
+                    break
+        out.extend(compressed[src_offset:src_offset + lit_len])
+        src_offset += lit_len
+        if src_offset >= src_len:
+            break
+        match_offset = compressed[src_offset] | (compressed[src_offset + 1] << 8)
+        src_offset += 2
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                extra = compressed[src_offset]
+                src_offset += 1
+                match_len += extra
+                if extra != 255:
+                    break
+        for _ in range(match_len):
+            out.append(out[-match_offset])
+    if len(out) != expected_size:
+        raise RuntimeError('Compressed shader round-trip size mismatch')
+    return bytes(out)
+
+
+def encode_arvz(payload: bytes, fallback_null_terminated: bool = False) -> bytes:
+    """Pack payload into an ARVZ LZ4 container when smaller than raw storage."""
+    if len(payload) >= 64:
+        compressed = lz4_compress_block(payload)
+        if 12 + len(compressed) < len(payload):
+            if lz4_decompress_verify(compressed, len(payload)) != payload:
+                raise RuntimeError('ARVZ shader compression verification failed')
+            return b'ARVZ' + struct.pack('<II', len(compressed), len(payload)) + compressed
+    return payload + (b'\0' if fallback_null_terminated else b'')
+
+
+def select_cuda_architecture(nvcc: Path, optix: bool) -> str:
+    """Select the lowest supported PTX virtual architecture for compatibility."""
+    if optix:
+        return 'compute_75'
+    try:
+        completed = subprocess.run([str(nvcc), '--list-gpu-arch'],
+                                   capture_output=True, text=True, check=True)
+        supported = {line.strip() for line in completed.stdout.splitlines() if line.strip()}
+        for candidate in ('compute_60', 'compute_70', 'compute_75'):
+            if candidate in supported:
+                return candidate
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 'compute_75'
 
 
 class ShaderCache:
@@ -17,9 +164,6 @@ class ShaderCache:
     def __init__(self, args):
         self.digests = {}
         compiler = (args.nvcc if args.backend == 'cuda' else args.dxc).resolve()
-        # Commands, compiler binaries and transitive source dependencies fully
-        # describe native bytecode. Adding a DXR program to this script must not
-        # invalidate unrelated Compute/CUDA programs with identical commands.
         tools = {compiler}
         names = ('dxcompiler.dll', 'dxil.dll') if args.backend != 'cuda' else ('cudafe++.exe', 'ptxas.exe')
         for name in names:
@@ -43,8 +187,6 @@ class ShaderCache:
         self.identity = {
             'tools': {str(path): self.digest(path) for path in sorted(tools)},
             'environment': {name: os.environ.get(name, '') for name in environment_names},
-            # These commands search the native source folder and compiler includes.
-            # New local headers can shadow an SDK include; unrelated C++ files cannot.
             'source_names': sorted(str(path.relative_to(args.root)) for path in shader_sources.rglob('*')
                                    if path.is_file()),
         }
@@ -63,8 +205,6 @@ class ShaderCache:
 
     @staticmethod
     def dependencies(path):
-        # Both DXC and NVCC write make-style dependencies. Preserve native
-        # Windows separators while decoding escaped whitespace and continuations.
         text = re.sub(r'\\\r?\n', ' ', path.read_text(encoding='utf-8-sig'))
         separator = re.search(r':\s', text)
         if separator is None:
@@ -101,21 +241,14 @@ class ShaderCache:
     def matches(self, binary, command):
         try:
             manifest = json.loads(binary.with_suffix(binary.suffix + '.json').read_text(encoding='utf-8'))
-            # Migrate manifests that also hashed this orchestration script. All
-            # compiler/source/command/output checks below still apply.
             manifest['identity']['tools'].pop(str(Path(__file__).resolve()), None)
             if manifest['identity'] != self.identity or manifest['command'] != command:
                 return False
             paths = [Path(name) for name in manifest['dependencies']]
-            # Removed non-dependency files cannot shadow a resolved include.
-            # Additions still invalidate; a removed actual dependency fails its
-            # digest check below. This avoids rebuilding after temporary headers.
             directories = self.directories(paths)
             unchanged_search = all(set(names).issubset(manifest['directories'][folder])
                                    for folder, names in directories.items())
             if unchanged_search and directories != manifest['directories']:
-                # Presence tests can observe an unlisted, never-included header.
-                # Retain the conservative check for sources using those probes.
                 for path in paths:
                     source = path.read_bytes()
                     if b'__has_include' in source or b'__has_embed' in source:
@@ -139,7 +272,6 @@ class ShaderCache:
             temporary.write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
             temporary.replace(destination)
         except (OSError, ValueError):
-            # A missing/unreadable dependency disables reuse, never compilation.
             try:
                 binary.with_suffix(binary.suffix + '.json').unlink(missing_ok=True)
             except OSError:
@@ -147,31 +279,36 @@ class ShaderCache:
 
 
 def embed(output, machine, programs):
-    """Emit one read-only COFF section and C declarations for the Windows linker."""
+    """Emit one read-only COFF section with LZ4-compressed shader payloads."""
     architectures = {'x64': 0x8664, 'arm64': 0xaa64, 'x86': 0x14c}
     header = ['#pragma once', '// Generated by Build/CompileShaders.py.',
               'namespace Arvo::RayTracing::Detail', '{']
     data, symbols, names = bytearray(), bytearray(), bytearray()
+    raw_total = 0
+    packed_total = 0
     for symbol, binary in programs:
-        payload = binary.read_bytes()
+        raw_payload = binary.read_bytes()
+        raw_total += len(raw_payload)
         if binary.suffix == '.ptx':
-            # The CUDA driver consumes a terminated PTX string.
-            payload += b'\0'
+            payload = encode_arvz(raw_payload, fallback_null_terminated=True)
+        elif symbol.endswith('RootSignature'):
+            payload = raw_payload
+        else:
+            payload = encode_arvz(raw_payload, fallback_null_terminated=False)
+        packed_total += len(payload)
         header.append(f'extern "C" const unsigned char {symbol}[{len(payload)}];')
         data.extend(bytes(-len(data) % 16))
-        # IMAGE_SYMBOL: long name, value, section 1, untyped external, no auxiliaries.
         symbols.extend(struct.pack('<IIIhHBB', 0, 4 + len(names), len(data), 1, 0, 2, 0))
         names.extend((('_' if machine == 'x86' else '') + symbol).encode('ascii') + b'\0')
         data.extend(payload)
     header.append('}')
-    # IMAGE_FILE_HEADER followed by IMAGE_SECTION_HEADER. No relocations or timestamps.
     begin = 20 + 40
     obj = output.with_suffix('.obj')
     with obj.with_suffix('.obj.tmp').open('wb') as stream:
         stream.write(struct.pack('<HHIIIHH', architectures[machine], 1, 0,
                                  begin + len(data), len(programs), 0, 0))
         stream.write(struct.pack('<8sIIIIIIHHI', b'.rdata', 0, 0, len(data), begin,
-                                 0, 0, 0, 0, 0x40500040))  # Readable, aligned to 16, initialized data.
+                                 0, 0, 0, 0, 0x40500040))
         stream.write(data)
         stream.write(symbols)
         stream.write(struct.pack('<I', 4 + len(names)))
@@ -180,6 +317,8 @@ def embed(output, machine, programs):
     temporary.write_text('\n'.join(header) + '\n', encoding='utf-8')
     obj.with_suffix('.obj.tmp').replace(obj)
     temporary.replace(output)
+    print(f'Embedded {len(programs)} shader blobs into {output.name}: '
+          f'{raw_total / 1024:.1f} KiB -> {packed_total / 1024:.1f} KiB', flush=True)
 
 
 def main():
@@ -321,6 +460,8 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if (cuda and args.nvcc is None) or (not cuda and args.dxc is None):
         parser.error('--nvcc is required for CUDA; --dxc is required for HLSL')
+    cuda_arch = select_cuda_architecture(args.nvcc, False) if cuda else ''
+    optix_arch = select_cuda_architecture(args.nvcc, True) if cuda else ''
     cache = ShaderCache(args)
 
     def compile_one(program):
@@ -337,37 +478,33 @@ def main():
             if entry:
                 command += ['-E', entry]
             if filename == 'VertexConnectionMerging.hlsl':
-                # Preserve cancellation of common log-density factors in VCM MIS.
                 command += ['-Gis', '-WX']
         else:
             if args.nvcc is None:
                 parser.error('--nvcc is required for CUDA kernels')
+            is_optix = symbol.startswith('Optix')
+            arch = optix_arch if is_optix else cuda_arch
             command = [str(args.nvcc), '--ptx', '--std=c++17', '-O3',
-                       '--gpu-architecture=compute_75', '-o', str(binary), str(shader_root / filename)]
-            if symbol.startswith('Optix'):
+                       f'--gpu-architecture={arch}', '-o', str(binary), str(shader_root / filename)]
+            if is_optix:
                 command += ['-DARVO_OPTIX', '--keep-device-functions', '-I', str(args.optix_include)]
             if args.host_compiler:
                 command += ['--compiler-bindir', str(args.host_compiler.parent)]
         dependency_file = binary.with_suffix(binary.suffix + '.d')
         dependency_command = command + ['-MD', '-MF', str(dependency_file)]
         if cuda:
-            # NVCC's -MD compiles and emits dependencies in the same invocation.
             command = dependency_command
         reused = cache.matches(binary, command)
         started = time.time_ns()
         print(('Reusing ' if reused else 'Compiling ') + symbol, flush=True)
         if not reused:
-            # A dependency-only invocation must never accept an old bytecode file.
             binary.unlink(missing_ok=True)
             subprocess.run(command, check=True)
             if not binary.is_file():
                 raise RuntimeError('Compiler did not create bytecode: ' + symbol)
             if not cuda:
-                # DXC's -MD emits only dependencies, so run it after compilation.
                 subprocess.run(dependency_command, check=True)
         if args.backend == 'compute' and not filename.endswith('RootSignature.hlsl'):
-            # Verify the exact production binding blob without creating a device.
-            # HLSL compilation alone does not catch an oversized/incompatible root.
             signature = {
                 'MicropolygonDicing.hlsl': 'ComputeMicropolygonRootSignature.dxil',
                 'SpectralPrepare.hlsl': 'ComputeSpectralRootSignature.dxil',
@@ -388,7 +525,6 @@ def main():
             cache.remember(binary, command, dependency_file, started)
         return symbol, binary
 
-    # Compute verification reads the freshly compiled root signatures.
     signatures = [p for p in programs if p[1].endswith('RootSignature.hlsl')]
     shaders = [p for p in programs if not p[1].endswith('RootSignature.hlsl')]
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:

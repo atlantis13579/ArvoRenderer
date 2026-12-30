@@ -27,22 +27,33 @@ Float3 Unit(Float3 v)
     return v / std::sqrt(Dot(v, v));
 }
 bool Compatible(const GeometryGuide& center, const GeometryGuide& other, float expectedDepth,
-                const TemporalData::Controls& c)
+                const TemporalData::Controls& c, bool checkAxialDepth)
 {
     if (center.Flags & GeometryGuide::Background)
+    {
         return (other.Flags & GeometryGuide::Background) != 0;
-    if (!(other.Flags & GeometryGuide::Surface) || center.PrimitiveIndex != other.PrimitiveIndex ||
+    }
+    if (!(other.Flags & GeometryGuide::Surface) ||
         center.MaterialIndex != other.MaterialIndex || center.Flags != other.Flags ||
         Dot(center.GeometricNormal, other.GeometricNormal) < c.MinimumNormalCosine)
+    {
         return false;
+    }
     const double tolerance =
         c.AbsoluteDepthTolerance +
         double(c.RelativeDepthTolerance) * std::max(double(expectedDepth), double(other.CameraDepth));
     const Float3 delta = other.Position - center.Position;
     const double plane = std::max(std::abs(double(Dot(delta, center.GeometricNormal))),
                                   std::abs(double(Dot(delta, other.GeometricNormal))));
-    return std::isfinite(plane) && std::abs(double(other.CameraDepth) - expectedDepth) <= tolerance &&
-           plane <= tolerance;
+    if (!std::isfinite(plane) || plane > tolerance)
+    {
+        return false;
+    }
+    if (checkAxialDepth && std::abs(double(other.CameraDepth) - expectedDepth) > tolerance)
+    {
+        return false;
+    }
+    return true;
 }
 bool Project(const GeometryGuide& guide, const TemporalData::Controls& c, Float3 forward, Float3 right,
              Float3 up, double& x, double& y, float& depth)
@@ -113,8 +124,10 @@ bool TemporalDenoise(const TemporalData::Controls& c, const std::vector<Temporal
                         if (!(weight > 0) || sx < 0 || sy < 0 || sx >= int(c.Width) || sy >= int(c.Height))
                             continue;
                         const size_t tap = size_t(sy) * c.Width + sx;
-                        if (!Compatible(guide, oldGeometry[tap], depth, c))
+                        if (!Compatible(guide, oldGeometry[tap], depth, c, true))
+                        {
                             continue;
+                        }
                         const Arvo::RayTracing::Cpu::Color value = Wide(previous[tap].Radiance);
                         for (size_t channel = 0; channel < history.size(); ++channel)
                             history[channel] += weight * value[channel];
@@ -131,8 +144,10 @@ bool TemporalDenoise(const TemporalData::Controls& c, const std::vector<Temporal
                             if (sx < 0 || sy < 0 || sx >= int(c.Width) || sy >= int(c.Height))
                                 continue;
                             const size_t tap = size_t(sy) * c.Width + sx;
-                            if (!Compatible(guide, geometry[tap], guide.CameraDepth, c))
+                            if (!Compatible(guide, geometry[tap], guide.CameraDepth, c, false))
+                            {
                                 continue;
+                            }
                             const Arvo::RayTracing::Cpu::Color value = Wide(current[tap].Radiance);
                             for (size_t channel = 0; channel < low.size(); ++channel)
                             {

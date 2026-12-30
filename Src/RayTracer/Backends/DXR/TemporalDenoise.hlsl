@@ -55,19 +55,30 @@ float PeakTemporal(float3 v)
 {
     return max(max(v.x, v.y), v.z);
 }
-bool VisibilityCompatible(GuidePixel center, GuidePixel neighbor, float expectedDepth)
+bool VisibilityCompatible(GuidePixel center, GuidePixel neighbor, float expectedDepth, bool checkAxialDepth)
 {
     if (center.Flags & SkyFlag)
+    {
         return (neighbor.Flags & SkyFlag) != 0;
+    }
     if (!(neighbor.Flags & SurfaceFlag) || neighbor.Flags != center.Flags ||
-        neighbor.Material != center.Material || neighbor.Primitive != center.Primitive ||
+        neighbor.Material != center.Material ||
         dot(center.Normal, neighbor.Normal) < NormalThreshold)
+    {
         return false;
+    }
     float limit = DepthAbsolute + DepthRelative * max(expectedDepth, neighbor.CameraDepth);
     float3 difference = neighbor.Point - center.Point;
     float normalDistance = max(abs(dot(difference, center.Normal)), abs(dot(difference, neighbor.Normal)));
-    return isfinite(normalDistance) && normalDistance <= limit &&
-           abs(neighbor.CameraDepth - expectedDepth) <= limit;
+    if (!isfinite(normalDistance) || normalDistance > limit)
+    {
+        return false;
+    }
+    if (checkAxialDepth && abs(neighbor.CameraDepth - expectedDepth) > limit)
+    {
+        return false;
+    }
+    return true;
 }
 bool PreviousRaster(GuidePixel pixel, out float x, out float y, out float depth)
 {
@@ -134,8 +145,10 @@ uint EncodeTemporalDisplay(float3 rgb)
             if (weight <= 0 || x < 0 || y < 0 || x >= int(FilmWidth) || y >= int(FilmHeight))
                 continue;
             uint from = uint(y) * FilmWidth + uint(x);
-            if (!VisibilityCompatible(guide, PriorGuides[from], depth))
+            if (!VisibilityCompatible(guide, PriorGuides[from], depth, true))
+            {
                 continue;
+            }
             weights[tap] = weight;
             sources[tap] = from;
             support += weight;
@@ -161,8 +174,10 @@ uint EncodeTemporalDisplay(float3 rgb)
                     if (nx < 0 || ny < 0 || nx >= int(FilmWidth) || ny >= int(FilmHeight))
                         continue;
                     uint neighbor = uint(ny) * FilmWidth + uint(nx);
-                    if (!VisibilityCompatible(guide, Guides[neighbor], guide.CameraDepth))
+                    if (!VisibilityCompatible(guide, Guides[neighbor], guide.CameraDepth, false))
+                    {
                         continue;
+                    }
                     lower = min(lower, Radiance[neighbor].Color);
                     upper = max(upper, Radiance[neighbor].Color);
                 }

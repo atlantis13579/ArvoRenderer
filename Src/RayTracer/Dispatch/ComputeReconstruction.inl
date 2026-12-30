@@ -92,7 +92,7 @@ bool ComputeShaderRayTracingRHI::Impl::ReconstructTemporalNative(
     clear.Reset();
     for (Microsoft::WRL::ComPtr<ID3D12Resource>& upload : uploads)
         upload.Reset();
-    constexpr uint32_t Batch = 16384, Threads = 64;
+    constexpr uint32_t Batch = 262144, Threads = 64;
     ID3D12DescriptorHeap* heaps[] = {heap.Get()};
     for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
     {
@@ -250,7 +250,7 @@ bool ComputeShaderRayTracingRHI::Impl::GeometryGuideStage(GeometryGuideData::Con
     zero.Reset();
     rayUpload.Reset();
     hitUpload.Reset();
-    constexpr uint32_t Threads = 64, Batch = 16384;
+    constexpr uint32_t Threads = 64, Batch = 262144;
     ID3D12DescriptorHeap* heaps[]{heap.Get()};
     for (controls.Begin = 0; controls.Begin < count; controls.Begin += Batch)
     {
@@ -338,7 +338,7 @@ bool ComputeShaderRayTracingRHI::Impl::AllocateDenoisedNative(const std::vector<
     if (!ExecuteCommands(error))
         return false;
     staging.Reset();
-    constexpr uint32_t Batch = 16384, Threads = 64;
+    constexpr uint32_t Batch = 262144, Threads = 64;
     const uint32_t pixels = uint32_t(input.size());
     for (controls.Begin = 0; controls.Begin < pixels; controls.Begin += Batch)
     {
@@ -504,7 +504,7 @@ bool ComputeShaderRayTracingRHI::Impl::ReconstructNative(const LinearFilm &film,
                             options.RelativePlaneScale};
     if (guides)
         controls.Flags |= Data::GeometryGuidance;
-    constexpr uint32_t Batch = 16384, Threads = 64;
+    constexpr uint32_t Batch = 262144, Threads = 64;
     for (controls.Pass = 0; controls.Pass < options.Passes; ++controls.Pass)
     {
         CreateStructuredSrv(PreviousSlot, previous, pixels, sizeof(Vec4), heap.Get());

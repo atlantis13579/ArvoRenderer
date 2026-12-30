@@ -13,11 +13,11 @@ namespace
 // Resolution/projection/backend changes are checked by temporal reconstruction.
 bool SameTransport(const RenderSettings& a, const RenderSettings& b)
 {
+    // View-dependent dicing changes subdivision rates across camera poses;
+    // reprojection validates geometric correspondence without resetting content.
     const bool sameDicing =
         a.Micropolygons == b.Micropolygons &&
-        ((!a.DicingPlan && !b.DicingPlan) ||
-         (a.DicingPlan && b.DicingPlan && a.DicingPlan->Fingerprint == b.DicingPlan->Fingerprint &&
-          a.DicingPlan->Components == b.DicingPlan->Components));
+        bool(a.DicingPlan) == bool(b.DicingPlan);
     return a.Integrator == b.Integrator && a.Radiometry == b.Radiometry && sameDicing &&
            a.Transport == b.Transport && a.Sampling == b.Sampling && a.SamplingSeed == b.SamplingSeed &&
            a.Adaptive == b.Adaptive && a.Metropolis == b.Metropolis && a.Photons == b.Photons &&

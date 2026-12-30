@@ -92,21 +92,6 @@ public:
             SceneSnapshot snapshot = *request.Scene;
             std::shared_ptr<Ray::Scene> candidate = std::make_shared<Ray::Scene>(
                 *BuildOfflineScene(snapshot, request.Settings.Geometry));
-            for (Arvo::RayTracing::Material& material : candidate->Materials)
-            {
-                if (!boundedTransport)
-                {
-                    material.MicrofacetSlope = 0;
-                }
-            }
-            if (!boundedTransport)
-            {
-                for (const Arvo::RayTracing::RectAreaLight& area : candidate->RectAreaLights)
-                {
-                    candidate->PointLights.push_back({area.Position, area.Color, area.Intensity, area.CastShadows});
-                }
-                candidate->RectAreaLights.clear();
-            }
             if (boundedTransport)
             {
                 // Cache low-frequency incident color once per immutable scene.
@@ -175,9 +160,21 @@ public:
         settings.Width = std::max(1u, request.Settings.Width);
         settings.Height = std::max(1u, request.Settings.Height);
         settings.Progress = request.Progress;
+        const bool hasRoughSpecular = std::any_of(
+            scene->Materials.begin(),
+            scene->Materials.end(),
+            [](const Ray::Material& material)
+            {
+                const bool matched = material.Model == Ray::MaterialModel::Dielectric &&
+                    material.ExteriorIndex == material.InteriorIndex;
+                return (material.Model == Ray::MaterialModel::Conductor ||
+                        material.Model == Ray::MaterialModel::Dielectric) &&
+                    material.MicrofacetSlope != 0.0f && !matched;
+            });
         const bool sponza = request.Scene->Demo == DemoId::SponzaAtrium;
-        settings.Integrator = boundedTransport ? Ray::Algorithm::DistributedRayTracing :
-            (sponza ? Ray::Algorithm::PathTracing : Ray::Algorithm::RayTracing);
+        settings.Integrator = boundedTransport
+            ? Ray::Algorithm::DistributedRayTracing
+            : ((sponza || hasRoughSpecular) ? Ray::Algorithm::PathTracing : Ray::Algorithm::RayTracing);
         settings.SamplesPerPixel = PreviewSamples;
         const bool hasGlass = std::any_of(scene->Materials.begin(), scene->Materials.end(),
             [](const Ray::Material& material) { return material.Model == Ray::MaterialModel::Dielectric; });

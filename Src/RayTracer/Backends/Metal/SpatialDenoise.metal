@@ -25,10 +25,11 @@ struct DenoiseControls
     float NormalScale, RelativePlaneScale;
 };
 static_assert(sizeof(DenoisePixel) == 80 && sizeof(DenoiseControls) == 48, "Metal denoising upload ABI");
-constant uint DenoiseMomentBit = 1, DenoiseGeometryBit = 2, DenoiseMaximumLevels = 5;
+constant uint DenoiseMomentBit = 1, DenoiseGeometryBit = 2, DenoiseFinalPassBit = 4, DenoiseMaximumLevels = 5;
 constant uint DenoiseConfigurationError = 1, DenoiseNumericalError = 2;
 constant int DenoiseRadius = 2;
 constant float DenoiseRed = 0.2126f, DenoiseGreen = 0.7152f, DenoiseBlue = 0.0722f;
+constant float DenoiseAlbedoFloor = 0.01f;
 float DenoiseLuma(float3 value)
 {
     return value.x * DenoiseRed + value.y * DenoiseGreen + value.z * DenoiseBlue;
@@ -45,23 +46,41 @@ float DenoiseKernel(int displacement)
         return 1;
     }
 }
-float DenoiseNoise(DenoisePixel pixel, uint flags, float scale)
+void DenoiseReadState(device const DenoisePixel* raw, device const float4* previous,
+                      uint address, uint level, uint flags, thread float3& color, thread float& noise)
 {
-    if (!(flags & DenoiseMomentBit) || pixel.Samples < 2)
-        return 0;
+    if (level != 0u)
+    {
+        const float4 prev = previous[address];
+        color = prev.xyz;
+        noise = prev.w;
+        return;
+    }
+    const DenoisePixel pixel = raw[address];
+    color = float3(pixel.Radiance);
     // Taking the square root before rescaling retains large/small HDR ranges.
-    return sqrt(pixel.M2) / sqrt(float(pixel.Samples)) / sqrt(float(pixel.Samples - 1)) / scale;
+    noise = ((flags & DenoiseMomentBit) != 0u && pixel.Samples >= 2u)
+        ? (sqrt(pixel.M2) / sqrt(float(pixel.Samples)) / sqrt(float(pixel.Samples - 1u)))
+        : 0.0f;
+    if ((flags & DenoiseGeometryBit) != 0u && pixel.DiffuseAlbedo.x >= 0.0f)
+    {
+        const float3 albedo = max(float3(pixel.DiffuseAlbedo), float3(DenoiseAlbedoFloor));
+        color /= albedo;
+        noise /= DenoiseLuma(albedo);
+    }
 }
 float DenoiseHypot(float a, float b)
 {
     const float scale = max(a, b);
     if (scale == 0)
+    {
         return 0;
+    }
     a /= scale;
     b /= scale;
     return scale * sqrt(a * a + b * b);
 }
-float DenoiseWeight(float3 a, float3 b, DenoisePixel rawA, DenoisePixel rawB,
+float DenoiseWeight(float3 a, float3 b, float noiseA, float noiseB,
                     constant DenoiseControls& controls)
 {
     const float3 magnitude = max(abs(a), abs(b));
@@ -70,27 +89,41 @@ float DenoiseWeight(float3 a, float3 b, DenoisePixel rawA, DenoisePixel rawB,
     b /= unit;
     const float sigma =
         controls.AbsoluteScale / unit + controls.RelativeScale * max(abs(DenoiseLuma(a)), abs(DenoiseLuma(b))) +
-        controls.NoiseScale *
-            DenoiseHypot(DenoiseNoise(rawA, controls.Flags, unit), DenoiseNoise(rawB, controls.Flags, unit));
+        controls.NoiseScale * DenoiseHypot(noiseA / unit, noiseB / unit);
     const float3 delta = a - b;
     if (sigma == 0)
+    {
         return all(delta == float3(0)) ? 1.0f : 0.0f;
+    }
     const float3 normalized = delta / sigma;
     return exp(-dot(normalized, normalized) / 2);
 }
-float DenoiseGeometry(DenoisePixel a, DenoisePixel b, constant DenoiseControls& controls)
+float DenoiseGeometry(DenoisePixel a, DenoisePixel b, bool samePixel, float noiseA, float noiseB,
+                      constant DenoiseControls& controls)
 {
     if (!(controls.Flags & DenoiseGeometryBit))
+    {
         return 1;
+    }
     constexpr uint SurfaceFlag = 1;
     const bool firstSurface = (a.GuideFlags & SurfaceFlag) != 0;
     const bool secondSurface = (b.GuideFlags & SurfaceFlag) != 0;
     if (firstSurface != secondSurface)
+    {
         return 0;
+    }
     if (!firstSurface)
+    {
+        if (!samePixel && noiseA == 0.0f && noiseB == 0.0f)
+        {
+            return 0;
+        }
         return 1;
+    }
     if (a.GuideMaterial != b.GuideMaterial)
+    {
         return 0;
+    }
     const float3 firstNormal = float3(a.GuideNormal), secondNormal = float3(b.GuideNormal);
     const float3 dn = (firstNormal - secondNormal) / controls.NormalScale;
     const float3 p = float3(a.GuidePosition), q = float3(b.GuidePosition);
@@ -103,7 +136,9 @@ float DenoiseGeometry(DenoisePixel a, DenoisePixel b, constant DenoiseControls& 
     const float plane = max(abs(dot(displacement, firstNormal)), abs(dot(displacement, secondNormal)));
     const float scaledDepth = depth / scale;
     if (plane > 0 && !(scaledDepth > 0))
+    {
         return 0;
+    }
     const float normalizedPlane = plane > 0 ? (plane / scaledDepth) / controls.RelativePlaneScale : 0;
     return exp(-(dot(dn, dn) + normalizedPlane * normalizedPlane) / 2);
 }
@@ -119,7 +154,9 @@ uint DenoiseDisplay(float3 color, uint gamma)
     {
         float value = clamp(color[channel], 0.0f, 1.0f);
         if (gamma)
+        {
             value = value <= Threshold ? value * LinearSlope : PowerScale * pow(value, Exponent) - Offset;
+        }
         encoded |= uint(value * ByteMaximum + 0.5f) << (channel * BitsPerChannel);
     }
     return encoded;
@@ -131,13 +168,15 @@ kernel void ArvoSpatialDenoise(device const DenoisePixel* raw [[buffer(0)]],
                                device uint* display [[buffer(5)]], uint lane [[thread_position_in_grid]])
 {
     if (lane >= controls.Count)
+    {
         return;
+    }
     constexpr uint MaximumExtent = 16384;
     if (!controls.Width || !controls.Height || controls.Width > MaximumExtent ||
         controls.Height > MaximumExtent || controls.Level >= DenoiseMaximumLevels ||
         controls.Begin > controls.Width * controls.Height ||
         controls.Count > controls.Width * controls.Height - controls.Begin ||
-        (controls.Flags & ~(DenoiseMomentBit | DenoiseGeometryBit)) || !(controls.AbsoluteScale > 0) ||
+        (controls.Flags & ~(DenoiseMomentBit | DenoiseGeometryBit | DenoiseFinalPassBit)) || !(controls.AbsoluteScale > 0) ||
         ((controls.Flags & DenoiseGeometryBit) && (!(controls.NormalScale > 0) || !(controls.RelativePlaneScale > 0))))
     {
         atomic_fetch_or_explicit(errors, DenoiseConfigurationError, memory_order_relaxed);
@@ -145,32 +184,61 @@ kernel void ArvoSpatialDenoise(device const DenoisePixel* raw [[buffer(0)]],
     }
     const uint pixel = controls.Begin + lane;
     const int x = int(pixel % controls.Width), y = int(pixel / controls.Width), step = 1 << controls.Level;
-    const float3 center = controls.Level ? previous[pixel].xyz : float3(raw[pixel].Radiance);
+    float3 center = float3(0);
+    float centerNoise = 0.0f;
+    DenoiseReadState(raw, previous, pixel, controls.Level, controls.Flags, center, centerNoise);
     float3 mean = float3(0);
-    const bool diffuse = raw[pixel].DiffuseAlbedo.x >= 0;
-    float3 albedoSum = 0;
-    float accumulated = 0;
+    const bool diffuse = (controls.Flags & DenoiseGeometryBit) != 0u && raw[pixel].DiffuseAlbedo.x >= 0.0f;
+    float accumulated = 0.0f;
+    float noisePeak = 0.0f;
+    float scaledVarSum = 0.0f;
     for (int dy = -DenoiseRadius; dy <= DenoiseRadius; ++dy)
     {
         const int yy = y + dy * step;
         if (yy < 0 || yy >= int(controls.Height))
+        {
             continue;
+        }
         for (int dx = -DenoiseRadius; dx <= DenoiseRadius; ++dx)
         {
             const int xx = x + dx * step;
             if (xx < 0 || xx >= int(controls.Width))
+            {
                 continue;
+            }
             const uint address = uint(yy) * controls.Width + uint(xx);
-            if (diffuse != (raw[address].DiffuseAlbedo.x >= 0))
+            const bool neighborDiffuse = (controls.Flags & DenoiseGeometryBit) != 0u &&
+                raw[address].DiffuseAlbedo.x >= 0.0f;
+            if (diffuse != neighborDiffuse)
+            {
                 continue;
-            const float3 color = controls.Level ? previous[address].xyz : float3(raw[address].Radiance);
+            }
+            float3 color = float3(0);
+            float neighborNoise = 0.0f;
+            DenoiseReadState(raw, previous, address, controls.Level, controls.Flags, color, neighborNoise);
             const float weight = DenoiseKernel(dx) * DenoiseKernel(dy) *
-                                 DenoiseWeight(center, color, raw[pixel], raw[address], controls) *
-                                 DenoiseGeometry(raw[pixel], raw[address], controls);
-            if (!(weight > 0))
+                                 DenoiseWeight(center, color, centerNoise, neighborNoise, controls) *
+                                 DenoiseGeometry(raw[pixel], raw[address], pixel == address,
+                                                 centerNoise, neighborNoise, controls);
+            if (!(weight > 0.0f))
+            {
                 continue;
-            if (diffuse)
-                albedoSum += weight * float3(raw[address].DiffuseAlbedo);
+            }
+            const float term = weight * neighborNoise;
+            if (term > 0.0f)
+            {
+                if (term > noisePeak)
+                {
+                    const float ratio = noisePeak / term;
+                    scaledVarSum = scaledVarSum * (ratio * ratio) + 1.0f;
+                    noisePeak = term;
+                }
+                else
+                {
+                    const float ratio = term / noisePeak;
+                    scaledVarSum += ratio * ratio;
+                }
+            }
             const float previousWeight = accumulated;
             accumulated += weight;
             const float retained = previousWeight / accumulated, incoming = weight / accumulated;
@@ -180,29 +248,42 @@ kernel void ArvoSpatialDenoise(device const DenoisePixel* raw [[buffer(0)]],
                 // their difference. Otherwise anchor at the heavier endpoint
                 // and retain the small weight without a 1 - blend subtraction.
                 if ((mean[channel] < 0) != (color[channel] < 0))
+                {
                     mean[channel] = mean[channel] * retained + color[channel] * incoming;
+                }
                 else if (weight > previousWeight)
+                {
                     mean[channel] = color[channel] + (mean[channel] - color[channel]) * retained;
+                }
                 else
+                {
                     mean[channel] += (color[channel] - mean[channel]) * incoming;
+                }
             }
         }
     }
-    if (diffuse && accumulated > 0)
+    const bool finalPass = (controls.Flags & DenoiseFinalPassBit) != 0u;
+    if (finalPass && diffuse && accumulated > 0.0f)
     {
-        constexpr float AlbedoFloor = 0.001;
-        const float3 ratio = (float3(raw[pixel].DiffuseAlbedo) + AlbedoFloor) /
-                              (albedoSum / accumulated + AlbedoFloor);
-        const float3 adjusted = mean * ratio;
+        const float3 albedo = max(float3(raw[pixel].DiffuseAlbedo), float3(DenoiseAlbedoFloor));
+        const float3 adjusted = mean * albedo;
         for (uint channel = 0; channel < 3; ++channel)
-            if (isfinite(float(adjusted[channel])))
+        {
+            if (isfinite(adjusted[channel]))
+            {
                 mean[channel] = adjusted[channel];
+            }
+        }
     }
-    if (!(accumulated > 0) || !all(isfinite(mean)))
+    if (!(accumulated > 0.0f) || !all(isfinite(mean)))
     {
         atomic_fetch_or_explicit(errors, DenoiseNumericalError, memory_order_relaxed);
         return;
     }
-    next[pixel] = float4(mean, 0);
-    display[pixel] = DenoiseDisplay(mean, controls.GammaCorrection);
+    const float nextNoise = (noisePeak / accumulated) * sqrt(scaledVarSum);
+    next[pixel] = float4(mean, isfinite(nextNoise) ? nextNoise : 0.0f);
+    if (finalPass)
+    {
+        display[pixel] = DenoiseDisplay(mean, controls.GammaCorrection);
+    }
 }
